@@ -1,0 +1,23 @@
+[package]
+name = "nimt-bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nimt-core.workspace = true
+nimt-diff.workspace = true
+nimt-pretty.workspace = true
+criterion.workspace = true
+similar.workspace = true
+
+[[bench]]
+name = "parse"
+harness = false
+
+[[bench]]
+name = "diff"
+harness = false
+
+[[bench]]
+name = "format"
+harness = false
