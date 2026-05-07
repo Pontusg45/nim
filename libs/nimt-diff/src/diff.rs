@@ -1,0 +1,144 @@
+use nimt_core::format::AstFile;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeRef {
+    pub kind: String,
+    pub identity: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Edit {
+    Insert { parent: NodeRef, node: NodeRef },
+    Delete { node: NodeRef },
+    Update { node: NodeRef, old: NodeRef },
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffResult {
+    pub edits: Vec<Edit>,
+}
+
+impl std::fmt::Display for Edit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Edit::Insert { parent, node } => {
+                write!(
+                    f,
+                    "  + {} {}",
+                    node.kind,
+                    node.identity.as_deref().unwrap_or("")
+                )?;
+                if let Some(name) = &parent.identity {
+                    write!(f, " (in {name})")?;
+                }
+                Ok(())
+            }
+            Edit::Delete { node } => {
+                write!(
+                    f,
+                    "  - {} {}",
+                    node.kind,
+                    node.identity.as_deref().unwrap_or("")
+                )
+            }
+            Edit::Update { node, .. } => {
+                write!(
+                    f,
+                    "  ~ {} {}",
+                    node.kind,
+                    node.identity.as_deref().unwrap_or("")
+                )
+            }
+        }
+    }
+}
+
+pub fn diff(old: &AstFile, new: &AstFile) -> DiffResult {
+    let mut edits = Vec::new();
+
+    if old.nodes.is_empty() && new.nodes.is_empty() {
+        return DiffResult { edits };
+    }
+
+    if old.nodes.is_empty() {
+        edits.push(Edit::Insert {
+            parent: NodeRef {
+                kind: "root".into(),
+                identity: None,
+            },
+            node: node_ref(new, 0),
+        });
+        return DiffResult { edits };
+    }
+
+    if new.nodes.is_empty() {
+        edits.push(Edit::Delete {
+            node: node_ref(old, 0),
+        });
+        return DiffResult { edits };
+    }
+
+    diff_nodes(old, 0, new, 0, &mut edits);
+    DiffResult { edits }
+}
+
+fn diff_nodes(old: &AstFile, old_idx: u32, new: &AstFile, new_idx: u32, edits: &mut Vec<Edit>) {
+    let (Some(old_node), Some(new_node)) = (old.node(old_idx), new.node(new_idx)) else {
+        return;
+    };
+
+    if old_node.subtree_hash == new_node.subtree_hash {
+        return;
+    }
+
+    let old_children: Vec<u32> = old.children(old_idx).collect();
+    let new_children: Vec<u32> = new.children(new_idx).collect();
+
+    let mut matched_new = vec![false; new_children.len()];
+
+    for &old_child in &old_children {
+        let old_ref = node_ref(old, old_child);
+        let mut found = false;
+
+        for (j, &new_child) in new_children.iter().enumerate() {
+            if matched_new[j] {
+                continue;
+            }
+            let new_ref = node_ref(new, new_child);
+
+            if old_ref.kind == new_ref.kind && old_ref.identity == new_ref.identity {
+                matched_new[j] = true;
+                found = true;
+                diff_nodes(old, old_child, new, new_child, edits);
+                break;
+            }
+        }
+
+        if !found {
+            edits.push(Edit::Delete { node: old_ref });
+        }
+    }
+
+    let parent_ref = node_ref(new, new_idx);
+    for (j, &new_child) in new_children.iter().enumerate() {
+        if !matched_new[j] {
+            edits.push(Edit::Insert {
+                parent: parent_ref.clone(),
+                node: node_ref(new, new_child),
+            });
+        }
+    }
+}
+
+fn node_ref(ast: &AstFile, idx: u32) -> NodeRef {
+    let Some(node) = ast.node(idx) else {
+        return NodeRef {
+            kind: "unknown".into(),
+            identity: None,
+        };
+    };
+    NodeRef {
+        kind: ast.kind_str(node).unwrap_or("unknown").to_string(),
+        identity: ast.identity_str(node).map(|s| s.to_string()),
+    }
+}
