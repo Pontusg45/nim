@@ -1,0 +1,69 @@
+---
+source: libs/nimt-core/tests/parser_test.rs
+expression: render_simple(&ast)
+---
+program
+  interface_declaration: User
+    type_identifier: User
+    interface_body
+      property_signature: id
+        property_identifier: id
+        type_annotation
+          predefined_type: number
+      property_signature: name
+        property_identifier: name
+        type_annotation
+          predefined_type: string
+      property_signature: email
+        property_identifier: email
+        type_annotation
+          predefined_type: string
+  function_declaration: getUser
+    identifier: getUser
+    formal_parameters
+      required_parameter
+        identifier: id
+        type_annotation
+          predefined_type: number
+    type_annotation
+      type_identifier: User
+    statement_block
+      return_statement
+        object
+          shorthand_property_identifier: id
+          pair
+            property_identifier: name
+            string
+              string_fragment: Alice
+          pair
+            property_identifier: email
+            string
+              string_fragment: alice@example.com
+  function_declaration: formatUser
+    identifier: formatUser
+    formal_parameters
+      required_parameter
+        identifier: user
+        type_annotation
+          type_identifier: User
+    type_annotation
+      predefined_type: string
+    statement_block
+      return_statement
+        template_string
+          template_substitution
+            member_expression
+              identifier: user
+              property_identifier: name
+          string_fragment:  <
+          template_substitution
+            member_expression
+              identifier: user
+              property_identifier: email
+          string_fragment: >
+  export_statement
+    export_clause
+      export_specifier: getUser
+        identifier: getUser
+      export_specifier: formatUser
+        identifier: formatUser

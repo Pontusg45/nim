@@ -1,0 +1,78 @@
+---
+source: libs/nimt-core/tests/parser_test.rs
+expression: render_simple(&ast)
+---
+program
+  interface_declaration: User
+    type_identifier: User
+    interface_body
+      property_signature: id
+        property_identifier: id
+        type_annotation
+          predefined_type: number
+      property_signature: name
+        property_identifier: name
+        type_annotation
+          predefined_type: string
+      property_signature: email
+        property_identifier: email
+        type_annotation
+          predefined_type: string
+      property_signature: role
+        property_identifier: role
+        type_annotation
+          predefined_type: string
+  function_declaration: getUser
+    identifier: getUser
+    formal_parameters
+      required_parameter
+        identifier: id
+        type_annotation
+          predefined_type: number
+      required_parameter
+        identifier: includeEmail
+        type_annotation
+          predefined_type: boolean
+    type_annotation
+      type_identifier: User
+    statement_block
+      return_statement
+        object
+          shorthand_property_identifier: id
+          pair
+            property_identifier: name
+            string
+              string_fragment: Alice
+          pair
+            property_identifier: email
+            ternary_expression
+              identifier: includeEmail
+              string
+                string_fragment: alice@example.com
+              string: ""
+          pair
+            property_identifier: role
+            string
+              string_fragment: admin
+  function_declaration: getUserById
+    identifier: getUserById
+    formal_parameters
+      required_parameter
+        identifier: id
+        type_annotation
+          predefined_type: number
+    type_annotation
+      type_identifier: User
+    statement_block
+      return_statement
+        call_expression
+          identifier: getUser
+          arguments
+            identifier: id
+            true: true
+  export_statement
+    export_clause
+      export_specifier: getUser
+        identifier: getUser
+      export_specifier: getUserById
+        identifier: getUserById
