@@ -1,0 +1,94 @@
+---
+source: libs/nimt-diff/tests/diff_test.rs
+expression: result.edits
+---
+[
+    Insert {
+        parent: NodeRef {
+            kind: "interface_body",
+            identity: None,
+        },
+        node: NodeRef {
+            kind: "property_signature",
+            identity: Some(
+                "role",
+            ),
+        },
+    },
+    Insert {
+        parent: NodeRef {
+            kind: "formal_parameters",
+            identity: None,
+        },
+        node: NodeRef {
+            kind: "required_parameter",
+            identity: None,
+        },
+    },
+    Delete {
+        node: NodeRef {
+            kind: "string",
+            identity: None,
+        },
+    },
+    Insert {
+        parent: NodeRef {
+            kind: "pair",
+            identity: None,
+        },
+        node: NodeRef {
+            kind: "ternary_expression",
+            identity: None,
+        },
+    },
+    Insert {
+        parent: NodeRef {
+            kind: "object",
+            identity: None,
+        },
+        node: NodeRef {
+            kind: "pair",
+            identity: None,
+        },
+    },
+    Delete {
+        node: NodeRef {
+            kind: "function_declaration",
+            identity: Some(
+                "formatUser",
+            ),
+        },
+    },
+    Delete {
+        node: NodeRef {
+            kind: "export_specifier",
+            identity: Some(
+                "formatUser",
+            ),
+        },
+    },
+    Insert {
+        parent: NodeRef {
+            kind: "export_clause",
+            identity: None,
+        },
+        node: NodeRef {
+            kind: "export_specifier",
+            identity: Some(
+                "getUserById",
+            ),
+        },
+    },
+    Insert {
+        parent: NodeRef {
+            kind: "program",
+            identity: None,
+        },
+        node: NodeRef {
+            kind: "function_declaration",
+            identity: Some(
+                "getUserById",
+            ),
+        },
+    },
+]
