@@ -247,35 +247,6 @@ impl<'a> Iterator for ChildIter<'a> {
 }
 
 impl AstFile {
-    pub fn node(&self, idx: u32) -> Option<&Node> {
-        self.nodes.get(idx as usize)
-    }
-
-    pub fn children(&self, idx: u32) -> ChildIter<'_> {
-        let first = self
-            .nodes
-            .get(idx as usize)
-            .map(|n| n.first_child)
-            .unwrap_or(NULL_INDEX);
-        ChildIter {
-            ast: self,
-            next: first,
-        }
-    }
-
-    pub fn identity_str(&self, node: &Node) -> Option<&str> {
-        if node.identity == NULL_INDEX {
-            return None;
-        }
-        self.strings.get(node.identity)
-    }
-
-    pub fn kind_str(&self, node: &Node) -> Option<&str> {
-        self.kind_table.get(node.kind)
-    }
-}
-
-impl AstFile {
     pub fn new(language: u16, source_hash: [u8; 32]) -> Self {
         Self {
             language,
@@ -344,5 +315,32 @@ impl AstFile {
             strings,
             kind_table,
         })
+    }
+
+    pub fn node(&self, idx: u32) -> Option<&Node> {
+        self.nodes.get(idx as usize)
+    }
+
+    pub fn children(&self, idx: u32) -> ChildIter<'_> {
+        let first = self
+            .nodes
+            .get(idx as usize)
+            .map(|n| n.first_child)
+            .unwrap_or(NULL_INDEX);
+        ChildIter {
+            ast: self,
+            next: first,
+        }
+    }
+
+    pub fn identity_str(&self, node: &Node) -> Option<&str> {
+        if node.identity == NULL_INDEX {
+            return None;
+        }
+        self.strings.get(node.identity)
+    }
+
+    pub fn kind_str(&self, node: &Node) -> Option<&str> {
+        self.kind_table.get(node.kind)
     }
 }
