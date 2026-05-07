@@ -152,7 +152,7 @@ impl StringTable {
 
 #[derive(Debug, Clone, Default)]
 pub struct KindTable {
-    entries: Vec<String>,
+    pub(crate) entries: Vec<String>,
     index: HashMap<String, u16>,
 }
 
@@ -308,13 +308,15 @@ impl AstFile {
         let kind_table = KindTable::read_from(r)?;
         let strings = StringTable::read_from(r)?;
 
-        Ok(AstFile {
+        let ast = AstFile {
             language,
             source_hash,
             nodes,
             strings,
             kind_table,
-        })
+        };
+        ast.validate()?;
+        Ok(ast)
     }
 
     pub fn node(&self, idx: u32) -> Option<&Node> {
@@ -342,5 +344,50 @@ impl AstFile {
 
     pub fn kind_str(&self, node: &Node) -> Option<&str> {
         self.kind_table.get(node.kind)
+    }
+
+    pub fn validate(&self) -> crate::Result<()> {
+        let node_count = self.nodes.len() as u32;
+        let string_count = self.strings.len() as u32;
+        let kind_count = self.kind_table.entries.len() as u16;
+
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.kind >= kind_count {
+                return Err(crate::Error::Validation(format!(
+                    "node {i}: kind index {} out of bounds (max {})",
+                    node.kind,
+                    kind_count.saturating_sub(1)
+                )));
+            }
+            if node.identity != NULL_INDEX && node.identity >= string_count {
+                return Err(crate::Error::Validation(format!(
+                    "node {i}: identity index {} out of bounds (max {})",
+                    node.identity,
+                    string_count.saturating_sub(1)
+                )));
+            }
+            if node.parent != NULL_INDEX && node.parent >= node_count {
+                return Err(crate::Error::Validation(format!(
+                    "node {i}: parent index {} out of bounds (max {})",
+                    node.parent,
+                    node_count.saturating_sub(1)
+                )));
+            }
+            if node.first_child != NULL_INDEX && node.first_child >= node_count {
+                return Err(crate::Error::Validation(format!(
+                    "node {i}: first_child index {} out of bounds (max {})",
+                    node.first_child,
+                    node_count.saturating_sub(1)
+                )));
+            }
+            if node.next_sibling != NULL_INDEX && node.next_sibling >= node_count {
+                return Err(crate::Error::Validation(format!(
+                    "node {i}: next_sibling index {} out of bounds (max {})",
+                    node.next_sibling,
+                    node_count.saturating_sub(1)
+                )));
+            }
+        }
+        Ok(())
     }
 }

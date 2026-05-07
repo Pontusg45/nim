@@ -102,3 +102,51 @@ fn children_iterates_multiple_siblings() {
     let children: Vec<u32> = ast.children(0).collect();
     assert_eq!(children, vec![1, 2]);
 }
+
+#[test]
+fn validate_passes_for_valid_ast() {
+    let source = include_str!("../../../fixtures/sample.ts");
+    let ast = nimt_core::parser::parse(source, LANG_TYPESCRIPT).unwrap();
+    assert!(ast.validate().is_ok());
+}
+
+#[test]
+fn validate_catches_bad_first_child() {
+    let mut ast = sample_ast();
+    ast.nodes[0].first_child = 999;
+    assert!(ast.validate().is_err());
+}
+
+#[test]
+fn validate_catches_bad_next_sibling() {
+    let mut ast = sample_ast();
+    ast.nodes[1].next_sibling = 999;
+    assert!(ast.validate().is_err());
+}
+
+#[test]
+fn validate_catches_bad_parent() {
+    let mut ast = sample_ast();
+    ast.nodes[1].parent = 999;
+    assert!(ast.validate().is_err());
+}
+
+#[test]
+fn validate_catches_bad_identity_index() {
+    let mut ast = sample_ast();
+    ast.nodes[1].identity = 999;
+    assert!(ast.validate().is_err());
+}
+
+#[test]
+fn validate_catches_bad_kind_index() {
+    let mut ast = sample_ast();
+    ast.nodes[0].kind = 999;
+    assert!(ast.validate().is_err());
+}
+
+#[test]
+fn validate_accepts_null_indices() {
+    let ast = sample_ast();
+    assert!(ast.validate().is_ok());
+}
