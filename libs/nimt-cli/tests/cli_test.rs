@@ -1,0 +1,92 @@
+use assert_cmd::Command;
+use predicates::prelude::*;
+use std::fs;
+
+fn nimt() -> Command {
+    Command::cargo_bin("nimt").unwrap()
+}
+
+fn fixture_path(name: &str) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    root.join("fixtures").join(name).to_str().unwrap().to_string()
+}
+
+#[test]
+fn parse_creates_ast_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("sample.ast");
+
+    nimt()
+        .args(["parse", &fixture_path("sample.ts"), "-o", output.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Parsed"))
+        .stdout(predicate::str::contains("nodes"));
+
+    assert!(output.exists());
+    assert!(fs::metadata(&output).unwrap().len() > 0);
+}
+
+#[test]
+fn print_shows_tree() {
+    nimt()
+        .args(["print", &fixture_path("sample.ts")])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("program"));
+}
+
+#[test]
+fn diff_shows_changes() {
+    nimt()
+        .args(["diff", &fixture_path("sample.ts"), &fixture_path("sample_modified.ts")])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty().not());
+}
+
+#[test]
+fn diff_identical_shows_no_changes() {
+    nimt()
+        .args(["diff", &fixture_path("sample.ts"), &fixture_path("sample.ts")])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No structural changes"));
+}
+
+#[test]
+fn parse_nonexistent_file_fails() {
+    nimt()
+        .args(["parse", "nonexistent.ts"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn print_ast_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let ast_path = dir.path().join("test.ast");
+
+    nimt()
+        .args(["parse", &fixture_path("sample.ts"), "-o", ast_path.to_str().unwrap()])
+        .assert()
+        .success();
+
+    nimt()
+        .args(["print", ast_path.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("program"));
+}
+
+#[test]
+fn no_subcommand_shows_help() {
+    nimt()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Usage"));
+}

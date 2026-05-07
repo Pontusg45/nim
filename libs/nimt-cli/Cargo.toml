@@ -1,0 +1,20 @@
+[package]
+name = "nimt-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "nimt"
+path = "src/main.rs"
+
+[dependencies]
+nimt-core.workspace = true
+nimt-diff.workspace = true
+nimt-pretty.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true
