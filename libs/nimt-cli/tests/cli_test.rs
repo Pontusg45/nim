@@ -118,3 +118,21 @@ fn no_subcommand_shows_help() {
         .failure()
         .stderr(predicate::str::contains("Usage"));
 }
+
+#[test]
+fn diff_with_invalid_ref_shows_error() {
+    nimt()
+        .args(["diff", "nonexistent_ref:src/foo.ts", "HEAD:src/foo.ts"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not found"));
+}
+
+#[test]
+fn diff_ref_range_with_invalid_ref_shows_error() {
+    nimt()
+        .args(["diff", "nonexistent..alsononexistent"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not found"));
+}

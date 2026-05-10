@@ -12,6 +12,7 @@ nimt-core.workspace = true
 nimt-diff.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+git2.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true

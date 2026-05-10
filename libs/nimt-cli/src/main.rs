@@ -1,3 +1,5 @@
+mod git;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -36,9 +38,9 @@ fn cli() -> Command {
         )
         .subcommand(
             Command::new("diff")
-                .about("Structural diff between two files")
-                .arg(Arg::new("old").required(true).help("Old file (.ts or .ast)"))
-                .arg(Arg::new("new").required(true).help("New file (.ts or .ast)")),
+                .about("Structural diff between two files or git revisions")
+                .arg(Arg::new("old").required(true).help("Old file, ref:path, or ref1..ref2"))
+                .arg(Arg::new("new").help("New file or ref:path")),
         )
         .subcommand(
             Command::new("print")
@@ -83,14 +85,46 @@ fn cmd_parse(matches: &ArgMatches) -> Result<()> {
 }
 
 fn cmd_diff(matches: &ArgMatches) -> Result<()> {
-    let old_path = PathBuf::from(matches.get_one::<String>("old").unwrap());
-    let new_path = PathBuf::from(matches.get_one::<String>("new").unwrap());
+    let old_arg = matches.get_one::<String>("old").unwrap();
+    let new_arg_opt = matches.get_one::<String>("new");
 
-    let old_ast = load_ast(&old_path)?;
-    let new_ast = load_ast(&new_path)?;
+    // Check for ref1..ref2 multi-file syntax
+    if let Some(dots_pos) = old_arg.find("..") {
+        let old_rev = &old_arg[..dots_pos];
+        let new_rev = &old_arg[dots_pos + 2..];
+        if !old_rev.is_empty() && !new_rev.is_empty() {
+            return cmd_diff_refs(old_rev, new_rev);
+        }
+    }
 
-    let result = nimt_diff::diff(&old_ast, &new_ast);
+    let new_arg = new_arg_opt.with_context(|| "missing <new> argument")?;
 
+    // Check for ref:path syntax
+    if let (Some((old_rev, old_path)), Some((new_rev, new_path))) =
+        (git::parse_ref_path(old_arg), git::parse_ref_path(new_arg))
+    {
+        let repo = git::discover_repo()?;
+        let old_source = git::resolve_file(&repo, old_rev, std::path::Path::new(old_path))?;
+        let new_source = git::resolve_file(&repo, new_rev, std::path::Path::new(new_path))?;
+        let lang = nimt_core::Language::from_extension(std::path::Path::new(old_path));
+        let old_ast = nimt_core::parser::parse(&old_source, lang)
+            .with_context(|| format!("parsing {old_rev}:{old_path}"))?;
+        let new_ast = nimt_core::parser::parse(&new_source, lang)
+            .with_context(|| format!("parsing {new_rev}:{new_path}"))?;
+        diff_and_print(&old_ast, &new_ast);
+    } else {
+        let old_path = PathBuf::from(old_arg);
+        let new_path = PathBuf::from(new_arg);
+        let old_ast = load_ast(&old_path)?;
+        let new_ast = load_ast(&new_path)?;
+        diff_and_print(&old_ast, &new_ast);
+    }
+
+    Ok(())
+}
+
+fn diff_and_print(old_ast: &nimt_core::format::AstFile, new_ast: &nimt_core::format::AstFile) {
+    let result = nimt_diff::diff(old_ast, new_ast);
     if result.edits.is_empty() {
         println!("No structural changes");
     } else {
@@ -98,7 +132,53 @@ fn cmd_diff(matches: &ArgMatches) -> Result<()> {
             println!("{edit}");
         }
     }
+}
 
+fn cmd_diff_refs(old_rev: &str, new_rev: &str) -> Result<()> {
+    let repo = git::discover_repo()?;
+    let changed = git::changed_files(&repo, old_rev, new_rev)?;
+
+    if changed.is_empty() {
+        println!("No TypeScript files changed between {old_rev} and {new_rev}");
+        return Ok(());
+    }
+
+    let mut total_edits = 0;
+    let mut files_with_changes = 0;
+
+    for path in &changed {
+        let old_source = git::resolve_file(&repo, old_rev, path).unwrap_or_default();
+        let new_source = git::resolve_file(&repo, new_rev, path).unwrap_or_default();
+        let lang = nimt_core::Language::from_extension(path);
+
+        let old_ast = if old_source.is_empty() {
+            nimt_core::format::AstFile::new(lang.id(), [0u8; 32])
+        } else {
+            nimt_core::parser::parse(&old_source, lang)
+                .with_context(|| format!("parsing {old_rev}:{}", path.display()))?
+        };
+
+        let new_ast = if new_source.is_empty() {
+            nimt_core::format::AstFile::new(lang.id(), [0u8; 32])
+        } else {
+            nimt_core::parser::parse(&new_source, lang)
+                .with_context(|| format!("parsing {new_rev}:{}", path.display()))?
+        };
+
+        let result = nimt_diff::diff(&old_ast, &new_ast);
+
+        if !result.edits.is_empty() {
+            files_with_changes += 1;
+            println!("{}:", path.display());
+            for edit in &result.edits {
+                println!("{edit}");
+            }
+            total_edits += result.edits.len();
+            println!();
+        }
+    }
+
+    println!("{files_with_changes} file(s) changed, {total_edits} edit(s)");
     Ok(())
 }
 
