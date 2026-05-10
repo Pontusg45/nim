@@ -18,6 +18,8 @@ export interface AstResult {
 export interface NodeRef {
   kind: string
   identity: string | null
+  spanStart: number
+  spanEnd: number
 }
 
 export interface Edit {

@@ -112,6 +112,19 @@ describe("NAPI diff contract", () => {
     expect(result.summary.updates).toBe(0)
   })
 
+  it("edit node refs include span information", () => {
+    const result = diff(
+      "function foo() {}",
+      "function foo() {}\nfunction bar() {}",
+      "ts",
+    )
+    const insert = result.edits.find((e: any) => e.editType === "insert")
+    expect(insert).toBeDefined()
+    expect(insert!.node).toHaveProperty("spanStart")
+    expect(insert!.node).toHaveProperty("spanEnd")
+    expect(insert!.node.spanEnd).toBeGreaterThan(insert!.node.spanStart)
+  })
+
   it("modified function produces update edit", () => {
     const result = diff(
       "function greet() { return 'hello'; }",
