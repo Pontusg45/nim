@@ -84,43 +84,78 @@ fn cmd_parse(matches: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn cmd_diff(matches: &ArgMatches) -> Result<()> {
-    let old_arg = matches.get_one::<String>("old").unwrap();
-    let new_arg_opt = matches.get_one::<String>("new");
+enum DiffInput {
+    Files { old: PathBuf, new: PathBuf },
+    GitPair { old_rev: String, old_path: String, new_rev: String, new_path: String },
+    GitRange { old_rev: String, new_rev: String },
+}
 
-    // Check for ref1..ref2 multi-file syntax
+fn resolve_diff_input(matches: &ArgMatches) -> Result<DiffInput> {
+    let old_arg = matches.get_one::<String>("old").unwrap();
+
+    // Check for ref1..ref2 multi-file syntax first
     if let Some(dots_pos) = old_arg.find("..") {
         let old_rev = &old_arg[..dots_pos];
         let new_rev = &old_arg[dots_pos + 2..];
         if !old_rev.is_empty() && !new_rev.is_empty() {
-            return cmd_diff_refs(old_rev, new_rev);
+            return Ok(DiffInput::GitRange {
+                old_rev: old_rev.to_string(),
+                new_rev: new_rev.to_string(),
+            });
         }
     }
 
-    let new_arg = new_arg_opt.with_context(|| "missing <new> argument")?;
+    let new_arg = matches
+        .get_one::<String>("new")
+        .with_context(|| "missing <new> argument")?;
 
-    // Check for ref:path syntax
+    // Check for ref:path syntax on both args
     if let (Some((old_rev, old_path)), Some((new_rev, new_path))) =
         (git::parse_ref_path(old_arg), git::parse_ref_path(new_arg))
     {
-        let repo = git::discover_repo()?;
-        let old_source = git::resolve_file(&repo, old_rev, std::path::Path::new(old_path))?;
-        let new_source = git::resolve_file(&repo, new_rev, std::path::Path::new(new_path))?;
-        let lang = nimt_core::Language::from_extension(std::path::Path::new(old_path));
-        let old_ast = nimt_core::parser::parse(&old_source, lang)
-            .with_context(|| format!("parsing {old_rev}:{old_path}"))?;
-        let new_ast = nimt_core::parser::parse(&new_source, lang)
-            .with_context(|| format!("parsing {new_rev}:{new_path}"))?;
-        diff_and_print(&old_ast, &new_ast);
-    } else {
-        let old_path = PathBuf::from(old_arg);
-        let new_path = PathBuf::from(new_arg);
-        let old_ast = load_ast(&old_path)?;
-        let new_ast = load_ast(&new_path)?;
-        diff_and_print(&old_ast, &new_ast);
+        return Ok(DiffInput::GitPair {
+            old_rev: old_rev.to_string(),
+            old_path: old_path.to_string(),
+            new_rev: new_rev.to_string(),
+            new_path: new_path.to_string(),
+        });
     }
 
+    // Fall back to file paths
+    Ok(DiffInput::Files {
+        old: PathBuf::from(old_arg),
+        new: PathBuf::from(new_arg),
+    })
+}
+
+fn execute_diff(input: DiffInput) -> Result<()> {
+    match input {
+        DiffInput::Files { old, new } => {
+            let old_ast = load_ast(&old)?;
+            let new_ast = load_ast(&new)?;
+            diff_and_print(&old_ast, &new_ast);
+        }
+        DiffInput::GitPair { old_rev, old_path, new_rev, new_path } => {
+            let repo = git::discover_repo()?;
+            let old_source = git::resolve_file(&repo, &old_rev, std::path::Path::new(&old_path))?;
+            let new_source = git::resolve_file(&repo, &new_rev, std::path::Path::new(&new_path))?;
+            let lang = nimt_core::Language::from_extension(std::path::Path::new(&old_path));
+            let old_ast = nimt_core::parser::parse(&old_source, lang)
+                .with_context(|| format!("parsing {old_rev}:{old_path}"))?;
+            let new_ast = nimt_core::parser::parse(&new_source, lang)
+                .with_context(|| format!("parsing {new_rev}:{new_path}"))?;
+            diff_and_print(&old_ast, &new_ast);
+        }
+        DiffInput::GitRange { old_rev, new_rev } => {
+            execute_diff_range(&old_rev, &new_rev)?;
+        }
+    }
     Ok(())
+}
+
+fn cmd_diff(matches: &ArgMatches) -> Result<()> {
+    let input = resolve_diff_input(matches)?;
+    execute_diff(input)
 }
 
 fn diff_and_print(old_ast: &nimt_core::format::AstFile, new_ast: &nimt_core::format::AstFile) {
@@ -134,7 +169,7 @@ fn diff_and_print(old_ast: &nimt_core::format::AstFile, new_ast: &nimt_core::for
     }
 }
 
-fn cmd_diff_refs(old_rev: &str, new_rev: &str) -> Result<()> {
+fn execute_diff_range(old_rev: &str, new_rev: &str) -> Result<()> {
     let repo = git::discover_repo()?;
     let changed = git::changed_files(&repo, old_rev, new_rev)?;
 
