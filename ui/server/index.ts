@@ -1,5 +1,6 @@
 import { Elysia, t } from "elysia"
 import { parse, diff } from "@nimt/napi"
+import { ErrorCodes } from "../src/types/nimt"
 
 const MAX_SOURCE_SIZE = parseInt(
   process.env.NIMT_MAX_SOURCE_SIZE ?? "1048576",
@@ -8,15 +9,15 @@ const MAX_SOURCE_SIZE = parseInt(
 const languageSchema = t.Union([t.Literal("ts"), t.Literal("tsx")])
 
 const ERROR_STATUS: Record<string, number> = {
-  IO_ERROR: 500,
-  INTERNAL_ERROR: 500,
+  [ErrorCodes.IO_ERROR]: 500,
+  [ErrorCodes.INTERNAL_ERROR]: 500,
 }
 
 const app = new Elysia()
   .onError(({ error, set }) => {
     const message = error.message
     const codeMatch = message.match(/^\[(\w+)\]\s*/)
-    const code = codeMatch ? codeMatch[1] : "INTERNAL_ERROR"
+    const code = codeMatch ? codeMatch[1] : ErrorCodes.INTERNAL_ERROR
     set.status = ERROR_STATUS[code] ?? 400
     return {
       error: {

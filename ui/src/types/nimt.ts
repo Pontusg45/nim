@@ -44,6 +44,7 @@ export const ErrorCodes = {
   UNSUPPORTED_LANGUAGE: "UNSUPPORTED_LANGUAGE",
   VALIDATION_ERROR: "VALIDATION_ERROR",
   IO_ERROR: "IO_ERROR",
+  INTERNAL_ERROR: "INTERNAL_ERROR",
 } as const
 
 export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes]
