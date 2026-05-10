@@ -9,34 +9,46 @@ expression: result.edits
             identity: Some(
                 "User",
             ),
+            span_start: 0,
+            span_end: 81,
         },
         old: NodeRef {
             kind: "interface_declaration",
             identity: Some(
                 "User",
             ),
+            span_start: 0,
+            span_end: 65,
         },
     },
     Update {
         node: NodeRef {
             kind: "interface_body",
             identity: None,
+            span_start: 15,
+            span_end: 81,
         },
         old: NodeRef {
             kind: "interface_body",
             identity: None,
+            span_start: 15,
+            span_end: 65,
         },
     },
     Insert {
         parent: NodeRef {
             kind: "interface_body",
             identity: None,
+            span_start: 15,
+            span_end: 81,
         },
         node: NodeRef {
             kind: "property_signature",
             identity: Some(
                 "role",
             ),
+            span_start: 66,
+            span_end: 78,
         },
     },
     Update {
@@ -45,98 +57,136 @@ expression: result.edits
             identity: Some(
                 "getUser",
             ),
+            span_start: 83,
+            span_end: 258,
         },
         old: NodeRef {
             kind: "function_declaration",
             identity: Some(
                 "getUser",
             ),
+            span_start: 67,
+            span_end: 180,
         },
     },
     Update {
         node: NodeRef {
             kind: "formal_parameters",
             identity: None,
+            span_start: 99,
+            span_end: 134,
         },
         old: NodeRef {
             kind: "formal_parameters",
             identity: None,
+            span_start: 83,
+            span_end: 95,
         },
     },
     Insert {
         parent: NodeRef {
             kind: "formal_parameters",
             identity: None,
+            span_start: 99,
+            span_end: 134,
         },
         node: NodeRef {
             kind: "required_parameter",
             identity: None,
+            span_start: 112,
+            span_end: 133,
         },
     },
     Update {
         node: NodeRef {
             kind: "statement_block",
             identity: None,
+            span_start: 141,
+            span_end: 258,
         },
         old: NodeRef {
             kind: "statement_block",
             identity: None,
+            span_start: 102,
+            span_end: 180,
         },
     },
     Update {
         node: NodeRef {
             kind: "return_statement",
             identity: None,
+            span_start: 145,
+            span_end: 256,
         },
         old: NodeRef {
             kind: "return_statement",
             identity: None,
+            span_start: 106,
+            span_end: 178,
         },
     },
     Update {
         node: NodeRef {
             kind: "object",
             identity: None,
+            span_start: 152,
+            span_end: 255,
         },
         old: NodeRef {
             kind: "object",
             identity: None,
+            span_start: 113,
+            span_end: 177,
         },
     },
     Update {
         node: NodeRef {
             kind: "pair",
             identity: None,
+            span_start: 185,
+            span_end: 231,
         },
         old: NodeRef {
             kind: "pair",
             identity: None,
+            span_start: 146,
+            span_end: 172,
         },
     },
     Delete {
         node: NodeRef {
             kind: "string",
             identity: None,
+            span_start: 153,
+            span_end: 172,
         },
     },
     Insert {
         parent: NodeRef {
             kind: "pair",
             identity: None,
+            span_start: 185,
+            span_end: 231,
         },
         node: NodeRef {
             kind: "ternary_expression",
             identity: None,
+            span_start: 192,
+            span_end: 231,
         },
     },
     Insert {
         parent: NodeRef {
             kind: "object",
             identity: None,
+            span_start: 152,
+            span_end: 255,
         },
         node: NodeRef {
             kind: "pair",
             identity: None,
+            span_start: 237,
+            span_end: 250,
         },
     },
     Delete {
@@ -145,26 +195,36 @@ expression: result.edits
             identity: Some(
                 "formatUser",
             ),
+            span_start: 182,
+            span_end: 266,
         },
     },
     Update {
         node: NodeRef {
             kind: "export_statement",
             identity: None,
+            span_start: 332,
+            span_end: 364,
         },
         old: NodeRef {
             kind: "export_statement",
             identity: None,
+            span_start: 268,
+            span_end: 299,
         },
     },
     Update {
         node: NodeRef {
             kind: "export_clause",
             identity: None,
+            span_start: 339,
+            span_end: 363,
         },
         old: NodeRef {
             kind: "export_clause",
             identity: None,
+            span_start: 275,
+            span_end: 298,
         },
     },
     Update {
@@ -173,12 +233,16 @@ expression: result.edits
             identity: Some(
                 "getUser",
             ),
+            span_start: 341,
+            span_end: 348,
         },
         old: NodeRef {
             kind: "export_specifier",
             identity: Some(
                 "getUser",
             ),
+            span_start: 277,
+            span_end: 284,
         },
     },
     Delete {
@@ -187,30 +251,40 @@ expression: result.edits
             identity: Some(
                 "formatUser",
             ),
+            span_start: 286,
+            span_end: 296,
         },
     },
     Insert {
         parent: NodeRef {
             kind: "export_clause",
             identity: None,
+            span_start: 339,
+            span_end: 363,
         },
         node: NodeRef {
             kind: "export_specifier",
             identity: Some(
                 "getUserById",
             ),
+            span_start: 350,
+            span_end: 361,
         },
     },
     Insert {
         parent: NodeRef {
             kind: "program",
             identity: None,
+            span_start: 0,
+            span_end: 365,
         },
         node: NodeRef {
             kind: "function_declaration",
             identity: Some(
                 "getUserById",
             ),
+            span_start: 260,
+            span_end: 330,
         },
     },
 ]

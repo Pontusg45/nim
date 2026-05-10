@@ -27,6 +27,8 @@ pub struct NapiAstResult {
 pub struct NapiNodeRef {
     pub kind: String,
     pub identity: Option<String>,
+    pub span_start: u32,
+    pub span_end: u32,
 }
 
 #[napi(object)]
@@ -89,10 +91,14 @@ fn edit_to_napi(edit: &nimt_diff::Edit) -> NapiEdit {
             node: NapiNodeRef {
                 kind: node.kind.clone(),
                 identity: node.identity.clone(),
+                span_start: node.span_start,
+                span_end: node.span_end,
             },
             parent: Some(NapiNodeRef {
                 kind: parent.kind.clone(),
                 identity: parent.identity.clone(),
+                span_start: parent.span_start,
+                span_end: parent.span_end,
             }),
             old_node: None,
         },
@@ -101,6 +107,8 @@ fn edit_to_napi(edit: &nimt_diff::Edit) -> NapiEdit {
             node: NapiNodeRef {
                 kind: node.kind.clone(),
                 identity: node.identity.clone(),
+                span_start: node.span_start,
+                span_end: node.span_end,
             },
             parent: None,
             old_node: None,
@@ -110,11 +118,15 @@ fn edit_to_napi(edit: &nimt_diff::Edit) -> NapiEdit {
             node: NapiNodeRef {
                 kind: node.kind.clone(),
                 identity: node.identity.clone(),
+                span_start: node.span_start,
+                span_end: node.span_end,
             },
             parent: None,
             old_node: Some(NapiNodeRef {
                 kind: old.kind.clone(),
                 identity: old.identity.clone(),
+                span_start: old.span_start,
+                span_end: old.span_end,
             }),
         },
     }

@@ -72,16 +72,21 @@ fn diff_display_format() {
         parent: nimt_diff::NodeRef {
             kind: "program".into(),
             identity: None,
+            span_start: 0,
+            span_end: 100,
         },
         node: nimt_diff::NodeRef {
             kind: "function_declaration".into(),
             identity: Some("foo".into()),
+            span_start: 10,
+            span_end: 50,
         },
     };
     let display = format!("{insert}");
     assert!(display.contains("+"));
     assert!(display.contains("function_declaration"));
     assert!(display.contains("foo"));
+    assert!(display.contains("[10..50]"));
 }
 
 #[test]
@@ -204,4 +209,44 @@ fn diff_unnamed_nodes_match_positionally() {
     assert!(result.edits.iter().any(|e| matches!(e, Edit::Insert { .. })));
     let delete_count = result.edits.iter().filter(|e| matches!(e, Edit::Delete { .. })).count();
     assert_eq!(delete_count, 0, "existing params should not be deleted");
+}
+
+#[test]
+fn insert_edit_has_nonzero_span() {
+    let old_source = "function foo() {}";
+    let new_source = "function foo() {}\nfunction bar() {}";
+    let old = parse(old_source, Language::TypeScript).unwrap();
+    let new = parse(new_source, Language::TypeScript).unwrap();
+    let result = diff(&old, &new);
+    let insert = result.edits.iter().find(|e| matches!(e, Edit::Insert { node, .. } if node.identity.as_deref() == Some("bar"))).unwrap();
+    if let Edit::Insert { node, .. } = insert {
+        assert!(node.span_end > node.span_start, "insert span should be nonzero");
+    }
+}
+
+#[test]
+fn delete_edit_has_nonzero_span() {
+    let old_source = "function foo() {}\nfunction bar() {}";
+    let new_source = "function foo() {}";
+    let old = parse(old_source, Language::TypeScript).unwrap();
+    let new = parse(new_source, Language::TypeScript).unwrap();
+    let result = diff(&old, &new);
+    let delete = result.edits.iter().find(|e| matches!(e, Edit::Delete { node } if node.identity.as_deref() == Some("bar"))).unwrap();
+    if let Edit::Delete { node } = delete {
+        assert!(node.span_end > node.span_start, "delete span should be nonzero");
+    }
+}
+
+#[test]
+fn update_edit_has_spans_on_both_refs() {
+    let old_source = "function greet() { return 'hello'; }";
+    let new_source = "function greet() { return 'goodbye'; }";
+    let old = parse(old_source, Language::TypeScript).unwrap();
+    let new = parse(new_source, Language::TypeScript).unwrap();
+    let result = diff(&old, &new);
+    let update = result.edits.iter().find(|e| matches!(e, Edit::Update { node, .. } if node.identity.as_deref() == Some("greet"))).unwrap();
+    if let Edit::Update { node, old: old_ref } = update {
+        assert!(node.span_end > node.span_start);
+        assert!(old_ref.span_end > old_ref.span_start);
+    }
 }

@@ -6,6 +6,8 @@ use nimt_core::format::AstFile;
 pub struct NodeRef {
     pub kind: String,
     pub identity: Option<String>,
+    pub span_start: u32,
+    pub span_end: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,22 +35,26 @@ impl std::fmt::Display for Edit {
                 if let Some(name) = &parent.identity {
                     write!(f, " (in {name})")?;
                 }
-                Ok(())
+                write!(f, " [{}..{}]", node.span_start, node.span_end)
             }
             Edit::Delete { node } => {
                 write!(
                     f,
-                    "  - {} {}",
+                    "  - {} {} [{}..{}]",
                     node.kind,
-                    node.identity.as_deref().unwrap_or("")
+                    node.identity.as_deref().unwrap_or(""),
+                    node.span_start,
+                    node.span_end
                 )
             }
             Edit::Update { node, .. } => {
                 write!(
                     f,
-                    "  ~ {} {}",
+                    "  ~ {} {} [{}..{}]",
                     node.kind,
-                    node.identity.as_deref().unwrap_or("")
+                    node.identity.as_deref().unwrap_or(""),
+                    node.span_start,
+                    node.span_end
                 )
             }
         }
@@ -67,6 +73,8 @@ pub fn diff(old: &AstFile, new: &AstFile) -> DiffResult {
             parent: NodeRef {
                 kind: "root".into(),
                 identity: None,
+                span_start: 0,
+                span_end: 0,
             },
             node: node_ref(new, 0),
         });
@@ -151,10 +159,14 @@ fn node_ref(ast: &AstFile, idx: u32) -> NodeRef {
         return NodeRef {
             kind: "unknown".into(),
             identity: None,
+            span_start: 0,
+            span_end: 0,
         };
     };
     NodeRef {
         kind: ast.kind_str(node).unwrap_or("unknown").to_string(),
         identity: ast.identity_str(node).map(|s| s.to_string()),
+        span_start: node.span_start,
+        span_end: node.span_end,
     }
 }
