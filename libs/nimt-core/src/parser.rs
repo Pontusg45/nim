@@ -27,18 +27,26 @@ pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
     Ok(ast)
 }
 
+fn extract_identity(
+    strings: &mut crate::format::StringTable,
+    ts_node: &tree_sitter::Node,
+    source: &[u8],
+) -> u32 {
+    if let Some(name_node) = ts_node.child_by_field_name("name") {
+        let name = name_node.utf8_text(source).unwrap_or_default();
+        return strings.intern(name);
+    }
+    if ts_node.named_child_count() == 0 {
+        let text = ts_node.utf8_text(source).unwrap_or_default();
+        return strings.intern(text);
+    }
+    NULL_INDEX
+}
+
 fn build_node(ast: &mut AstFile, ts_node: &tree_sitter::Node, parent: u32, source: &[u8]) -> u32 {
     let kind_id = ast.kind_table.intern(ts_node.kind());
 
-    let identity = if let Some(name_node) = ts_node.child_by_field_name("name") {
-        let name = name_node.utf8_text(source).unwrap_or_default();
-        ast.strings.intern(name)
-    } else if ts_node.named_child_count() == 0 {
-        let text = ts_node.utf8_text(source).unwrap_or_default();
-        ast.strings.intern(text)
-    } else {
-        NULL_INDEX
-    };
+    let identity = extract_identity(&mut ast.strings, ts_node, source);
 
     let node_idx = ast.nodes.len() as u32;
     ast.nodes.push(Node {
