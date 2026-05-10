@@ -1,51 +1,7 @@
 import { useState } from "react"
 import type { Edit, DiffSummary } from "../types/nimt"
-
-type SpanType = "add" | "del" | "mod"
-
-interface HighlightSpan {
-  start: number
-  end: number
-  type: SpanType
-}
-
-function buildSpans(edits: Edit[], target: "old" | "new"): HighlightSpan[] {
-  const spans: HighlightSpan[] = []
-
-  for (const edit of edits) {
-    if (edit.editType === "insert" && target === "new") {
-      spans.push({
-        start: edit.node.spanStart,
-        end: edit.node.spanEnd,
-        type: "add",
-      })
-    } else if (edit.editType === "delete" && target === "old") {
-      spans.push({
-        start: edit.node.spanStart,
-        end: edit.node.spanEnd,
-        type: "del",
-      })
-    } else if (edit.editType === "update") {
-      if (target === "new") {
-        spans.push({
-          start: edit.node.spanStart,
-          end: edit.node.spanEnd,
-          type: "mod",
-        })
-      } else if (target === "old" && edit.oldNode) {
-        spans.push({
-          start: edit.oldNode.spanStart,
-          end: edit.oldNode.spanEnd,
-          type: "mod",
-        })
-      }
-    }
-  }
-
-  // Sort by start position, then by end position descending (longer spans first)
-  spans.sort((a, b) => a.start - b.start || b.end - a.end)
-  return spans
-}
+import { buildSpans, type HighlightSpan } from "../utils/diff"
+import { DiffSummaryBar } from "./DiffSummaryBar"
 
 function HighlightedSource({
   source,
@@ -127,17 +83,7 @@ export function SourceDiffView({
   return (
     <div className="source-diff-view">
       <div className="diff-toolbar">
-        <div className="diff-summary">
-          {summary.inserts > 0 && (
-            <span className="diff-add">+{summary.inserts}</span>
-          )}
-          {summary.deletes > 0 && (
-            <span className="diff-del">-{summary.deletes}</span>
-          )}
-          {summary.updates > 0 && (
-            <span className="diff-mod">~{summary.updates}</span>
-          )}
-        </div>
+        <DiffSummaryBar summary={summary} />
         <div className="view-toggle">
           <button
             className={viewMode === "side-by-side" ? "active" : ""}
