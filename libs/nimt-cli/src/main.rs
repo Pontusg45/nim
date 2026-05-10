@@ -11,6 +11,7 @@ fn main() -> Result<()> {
         Some(("parse", sub)) => cmd_parse(sub),
         Some(("diff", sub)) => cmd_diff(sub),
         Some(("print", sub)) => cmd_print(sub),
+        Some(("search", sub)) => cmd_search(sub),
         _ => {
             cli().print_help()?;
             Ok(())
@@ -43,6 +44,13 @@ fn cli() -> Command {
             Command::new("print")
                 .about("Display AST structure from a file")
                 .arg(Arg::new("input").required(true).help("File to display (.ts or .ast)")),
+        )
+        .subcommand(
+            Command::new("search")
+                .about("Search AST for matching nodes")
+                .arg(Arg::new("input").required(true).help("File to search (.ts or .ast)"))
+                .arg(Arg::new("kind").short('k').long("kind").help("Filter by node kind"))
+                .arg(Arg::new("identity").short('i').long("identity").help("Filter by identity (substring match)")),
         )
 }
 
@@ -102,6 +110,26 @@ fn cmd_print(matches: &ArgMatches) -> Result<()> {
     let output = nimt_core::render::render_tree(&ast);
     print!("{output}");
 
+    Ok(())
+}
+
+fn cmd_search(matches: &ArgMatches) -> Result<()> {
+    let input = PathBuf::from(matches.get_one::<String>("input").unwrap());
+    let ast = load_ast(&input)?;
+    let query = nimt_core::search::SearchQuery {
+        kind: matches.get_one::<String>("kind").cloned(),
+        identity: matches.get_one::<String>("identity").cloned(),
+    };
+    let results = nimt_core::search::search(&ast, &query);
+    if results.is_empty() {
+        println!("No matches");
+    } else {
+        for m in &results {
+            let id = m.identity.as_deref().unwrap_or("");
+            println!("{}: {} [{}..{}]", m.kind, id, m.span_start, m.span_end);
+        }
+        println!("\n{} match(es)", results.len());
+    }
     Ok(())
 }
 

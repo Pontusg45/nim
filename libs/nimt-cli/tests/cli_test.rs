@@ -84,6 +84,34 @@ fn print_ast_file() {
 }
 
 #[test]
+fn search_by_kind() {
+    nimt()
+        .args(["search", &fixture_path("sample.ts"), "-k", "function_declaration"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("function_declaration"))
+        .stdout(predicate::str::contains("match"));
+}
+
+#[test]
+fn search_by_identity() {
+    nimt()
+        .args(["search", &fixture_path("sample.ts"), "-i", "User"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("User"));
+}
+
+#[test]
+fn search_no_matches() {
+    nimt()
+        .args(["search", &fixture_path("sample.ts"), "-k", "class_declaration"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No matches"));
+}
+
+#[test]
 fn no_subcommand_shows_help() {
     nimt()
         .assert()
