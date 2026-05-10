@@ -175,6 +175,5 @@ pub fn render_tree(source: String, language: String) -> Result<String> {
         .parse()
         .map_err(|e| Error::new(Status::InvalidArg, format!("{e}")))?;
     let ast = nimt_core::parser::parse(&source, lang).map_err(to_napi_error)?;
-    let config = nimt_pretty::config::RenderConfig::default();
-    Ok(nimt_pretty::render_tree(&ast, &config))
+    Ok(nimt_core::render::render_tree(&ast))
 }

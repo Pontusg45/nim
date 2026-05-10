@@ -1,13 +1,12 @@
 use nimt_core::Language;
 use nimt_core::parser::parse;
-use nimt_pretty::config::RenderConfig;
-use nimt_pretty::render_tree;
+use nimt_core::render::render_tree;
 
 #[test]
 fn render_sample() {
     let source = include_str!("../../../fixtures/sample.ts");
     let ast = parse(source, Language::TypeScript).unwrap();
-    let output = render_tree(&ast, &RenderConfig::default());
+    let output = render_tree(&ast);
     assert!(!output.is_empty());
     insta::assert_snapshot!("render_sample", output);
 }
@@ -16,7 +15,7 @@ fn render_sample() {
 fn render_sample_modified() {
     let source = include_str!("../../../fixtures/sample_modified.ts");
     let ast = parse(source, Language::TypeScript).unwrap();
-    let output = render_tree(&ast, &RenderConfig::default());
+    let output = render_tree(&ast);
     assert!(!output.is_empty());
     insta::assert_snapshot!("render_sample_modified", output);
 }
@@ -24,7 +23,7 @@ fn render_sample_modified() {
 #[test]
 fn render_empty_ast() {
     let ast = nimt_core::format::AstFile::new(Language::TypeScript.id(), [0u8; 32]);
-    let output = render_tree(&ast, &RenderConfig::default());
+    let output = render_tree(&ast);
     assert!(output.is_empty());
 }
 
@@ -32,7 +31,7 @@ fn render_empty_ast() {
 fn render_indent_depth_matches_tree_depth() {
     let source = include_str!("../../../fixtures/sample.ts");
     let ast = parse(source, Language::TypeScript).unwrap();
-    let output = render_tree(&ast, &RenderConfig::default());
+    let output = render_tree(&ast);
 
     for line in output.lines() {
         let leading_spaces = line.len() - line.trim_start().len();
@@ -44,7 +43,7 @@ fn render_indent_depth_matches_tree_depth() {
 fn render_root_has_no_indent() {
     let source = "let x = 1;";
     let ast = parse(source, Language::TypeScript).unwrap();
-    let output = render_tree(&ast, &RenderConfig::default());
+    let output = render_tree(&ast);
     let first_line = output.lines().next().unwrap();
     assert!(!first_line.starts_with(' '), "root should have no indent");
 }

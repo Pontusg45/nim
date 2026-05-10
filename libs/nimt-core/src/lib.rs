@@ -2,6 +2,7 @@ pub mod error;
 pub mod format;
 pub mod language;
 pub mod parser;
+pub mod render;
 
 pub use error::Error;
 pub use language::Language;

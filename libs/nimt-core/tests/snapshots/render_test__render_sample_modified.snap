@@ -1,5 +1,5 @@
 ---
-source: libs/nimt-pretty/tests/render_test.rs
+source: libs/nimt-core/tests/render_test.rs
 expression: output
 ---
 program
@@ -18,6 +18,10 @@ program
         property_identifier: email
         type_annotation
           predefined_type: string
+      property_signature: role
+        property_identifier: role
+        type_annotation
+          predefined_type: string
   function_declaration: getUser
     identifier: getUser
     formal_parameters
@@ -25,6 +29,10 @@ program
         identifier: id
         type_annotation
           predefined_type: number
+      required_parameter
+        identifier: includeEmail
+        type_annotation
+          predefined_type: boolean
     type_annotation
       type_identifier: User
     statement_block
@@ -37,33 +45,34 @@ program
               string_fragment: Alice
           pair
             property_identifier: email
+            ternary_expression
+              identifier: includeEmail
+              string
+                string_fragment: alice@example.com
+              string: ""
+          pair
+            property_identifier: role
             string
-              string_fragment: alice@example.com
-  function_declaration: formatUser
-    identifier: formatUser
+              string_fragment: admin
+  function_declaration: getUserById
+    identifier: getUserById
     formal_parameters
       required_parameter
-        identifier: user
+        identifier: id
         type_annotation
-          type_identifier: User
+          predefined_type: number
     type_annotation
-      predefined_type: string
+      type_identifier: User
     statement_block
       return_statement
-        template_string
-          template_substitution
-            member_expression
-              identifier: user
-              property_identifier: name
-          string_fragment:  <
-          template_substitution
-            member_expression
-              identifier: user
-              property_identifier: email
-          string_fragment: >
+        call_expression
+          identifier: getUser
+          arguments
+            identifier: id
+            true: true
   export_statement
     export_clause
       export_specifier: getUser
         identifier: getUser
-      export_specifier: formatUser
-        identifier: formatUser
+      export_specifier: getUserById
+        identifier: getUserById

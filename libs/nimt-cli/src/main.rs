@@ -99,8 +99,7 @@ fn cmd_print(matches: &ArgMatches) -> Result<()> {
 
     let ast = load_ast(&input)?;
 
-    let config = nimt_pretty::config::RenderConfig::default();
-    let output = nimt_pretty::render_tree(&ast, &config);
+    let output = nimt_core::render::render_tree(&ast);
     print!("{output}");
 
     Ok(())

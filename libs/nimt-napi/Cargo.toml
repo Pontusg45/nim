@@ -9,7 +9,6 @@ crate-type = ["cdylib"]
 [dependencies]
 nimt-core.workspace = true
 nimt-diff.workspace = true
-nimt-pretty.workspace = true
 napi.workspace = true
 napi-derive.workspace = true
 hex.workspace = true

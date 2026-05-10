@@ -1,8 +1,6 @@
-use nimt_core::format::AstFile;
+use crate::format::AstFile;
 
-use crate::config::RenderConfig;
-
-pub fn render_tree(ast: &AstFile, _config: &RenderConfig) -> String {
+pub fn render_tree(ast: &AstFile) -> String {
     if ast.nodes.is_empty() {
         return String::new();
     }

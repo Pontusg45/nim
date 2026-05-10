@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "libs/nimt-core",
     "libs/nimt-diff",
-    "libs/nimt-pretty",
     "libs/nimt-cli",
     "libs/nimt-bench",
     "libs/nimt-napi",
@@ -17,7 +16,6 @@ version = "0.1.0"
 thiserror = "2"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 sha2 = "0.10"
 tree-sitter = "0.24"
@@ -26,7 +24,6 @@ clap = "4"
 insta = "1"
 nimt-core = { path = "libs/nimt-core" }
 nimt-diff = { path = "libs/nimt-diff" }
-nimt-pretty = { path = "libs/nimt-pretty" }
 napi = { version = "3", features = ["napi4"] }
 napi-derive = "3"
 hex = "0.4"
