@@ -31,6 +31,19 @@ pub struct Node {
 }
 
 impl Node {
+    pub fn parent_idx(&self) -> Option<u32> {
+        if self.parent == NULL_INDEX { None } else { Some(self.parent) }
+    }
+    pub fn first_child_idx(&self) -> Option<u32> {
+        if self.first_child == NULL_INDEX { None } else { Some(self.first_child) }
+    }
+    pub fn next_sibling_idx(&self) -> Option<u32> {
+        if self.next_sibling == NULL_INDEX { None } else { Some(self.next_sibling) }
+    }
+    pub fn identity_idx(&self) -> Option<u32> {
+        if self.identity == NULL_INDEX { None } else { Some(self.identity) }
+    }
+
     pub fn write_to<W: Write>(&self, w: &mut W) -> std::io::Result<()> {
         w.write_all(&self.kind.to_le_bytes())?;
         w.write_all(&[self.flags])?;
@@ -220,27 +233,16 @@ pub fn compute_subtree_hash(kind: u16, identity_bytes: &[u8], children_hashes: &
 
 pub struct ChildIter<'a> {
     ast: &'a AstFile,
-    next: u32,
+    next: Option<u32>,
 }
 
 impl<'a> Iterator for ChildIter<'a> {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
-        if self.next == NULL_INDEX {
-            return None;
-        }
-        let idx = self.next;
-        match self.ast.nodes.get(idx as usize) {
-            Some(node) => {
-                self.next = node.next_sibling;
-                Some(idx)
-            }
-            None => {
-                self.next = NULL_INDEX;
-                None
-            }
-        }
+        let idx = self.next?;
+        self.next = self.ast.nodes.get(idx as usize).and_then(|n| n.next_sibling_idx());
+        Some(idx)
     }
 }
 
@@ -322,22 +324,12 @@ impl AstFile {
     }
 
     pub fn children(&self, idx: u32) -> ChildIter<'_> {
-        let first = self
-            .nodes
-            .get(idx as usize)
-            .map(|n| n.first_child)
-            .unwrap_or(NULL_INDEX);
-        ChildIter {
-            ast: self,
-            next: first,
-        }
+        let first = self.nodes.get(idx as usize).and_then(|n| n.first_child_idx());
+        ChildIter { ast: self, next: first }
     }
 
     pub fn identity_str(&self, node: &Node) -> Option<&str> {
-        if node.identity == NULL_INDEX {
-            return None;
-        }
-        self.strings.get(node.identity)
+        node.identity_idx().and_then(|id| self.strings.get(id))
     }
 
     pub fn kind_str(&self, node: &Node) -> Option<&str> {
@@ -357,33 +349,37 @@ impl AstFile {
                     kind_count.saturating_sub(1)
                 )));
             }
-            if node.identity != NULL_INDEX && node.identity >= string_count {
-                return Err(crate::Error::Validation(format!(
-                    "node {i}: identity index {} out of bounds (max {})",
-                    node.identity,
-                    string_count.saturating_sub(1)
-                )));
+            if let Some(id) = node.identity_idx() {
+                if id >= string_count {
+                    return Err(crate::Error::Validation(format!(
+                        "node {i}: identity index {id} out of bounds (max {})",
+                        string_count.saturating_sub(1)
+                    )));
+                }
             }
-            if node.parent != NULL_INDEX && node.parent >= node_count {
-                return Err(crate::Error::Validation(format!(
-                    "node {i}: parent index {} out of bounds (max {})",
-                    node.parent,
-                    node_count.saturating_sub(1)
-                )));
+            if let Some(p) = node.parent_idx() {
+                if p >= node_count {
+                    return Err(crate::Error::Validation(format!(
+                        "node {i}: parent index {p} out of bounds (max {})",
+                        node_count.saturating_sub(1)
+                    )));
+                }
             }
-            if node.first_child != NULL_INDEX && node.first_child >= node_count {
-                return Err(crate::Error::Validation(format!(
-                    "node {i}: first_child index {} out of bounds (max {})",
-                    node.first_child,
-                    node_count.saturating_sub(1)
-                )));
+            if let Some(fc) = node.first_child_idx() {
+                if fc >= node_count {
+                    return Err(crate::Error::Validation(format!(
+                        "node {i}: first_child index {fc} out of bounds (max {})",
+                        node_count.saturating_sub(1)
+                    )));
+                }
             }
-            if node.next_sibling != NULL_INDEX && node.next_sibling >= node_count {
-                return Err(crate::Error::Validation(format!(
-                    "node {i}: next_sibling index {} out of bounds (max {})",
-                    node.next_sibling,
-                    node_count.saturating_sub(1)
-                )));
+            if let Some(ns) = node.next_sibling_idx() {
+                if ns >= node_count {
+                    return Err(crate::Error::Validation(format!(
+                        "node {i}: next_sibling index {ns} out of bounds (max {})",
+                        node_count.saturating_sub(1)
+                    )));
+                }
             }
         }
         Ok(())

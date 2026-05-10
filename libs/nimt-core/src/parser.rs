@@ -74,17 +74,16 @@ fn build_node(ast: &mut AstFile, ts_node: &tree_sitter::Node, parent: u32, sourc
 fn compute_hashes(ast: &mut AstFile) {
     for i in (0..ast.nodes.len()).rev() {
         let mut child_hashes = Vec::new();
-        let mut child_idx = ast.nodes[i].first_child;
-        while child_idx != NULL_INDEX {
-            child_hashes.push(ast.nodes[child_idx as usize].subtree_hash);
-            child_idx = ast.nodes[child_idx as usize].next_sibling;
+        let mut child_idx = ast.nodes[i].first_child_idx();
+        while let Some(idx) = child_idx {
+            child_hashes.push(ast.nodes[idx as usize].subtree_hash);
+            child_idx = ast.nodes[idx as usize].next_sibling_idx();
         }
         let node = &ast.nodes[i];
-        let identity_bytes = if node.identity != NULL_INDEX {
-            ast.strings.get(node.identity).map(|s| s.as_bytes()).unwrap_or(b"")
-        } else {
-            b""
-        };
+        let identity_bytes = node.identity_idx()
+            .and_then(|id| ast.strings.get(id))
+            .map(|s| s.as_bytes())
+            .unwrap_or(b"");
         ast.nodes[i].subtree_hash =
             format::compute_subtree_hash(node.kind, identity_bytes, &child_hashes);
     }

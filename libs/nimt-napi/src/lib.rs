@@ -2,7 +2,7 @@
 extern crate napi_derive;
 
 use napi::bindgen_prelude::*;
-use nimt_core::format::{AstFile, NULL_INDEX};
+use nimt_core::format::AstFile;
 
 #[napi(object)]
 pub struct NapiAstNode {
@@ -66,11 +66,7 @@ fn ast_to_napi(ast: &AstFile, lang_str: &str) -> NapiAstResult {
                 index: i as u32,
                 kind: ast.kind_str(node).unwrap_or("unknown").to_string(),
                 identity: ast.identity_str(node).map(|s| s.to_string()),
-                parent_index: if node.parent == NULL_INDEX {
-                    None
-                } else {
-                    Some(node.parent)
-                },
+                parent_index: node.parent_idx(),
                 child_indices,
                 span_start: node.span_start,
                 span_end: node.span_end,

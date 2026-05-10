@@ -151,3 +151,45 @@ fn validate_accepts_null_indices() {
     let ast = sample_ast();
     assert!(ast.validate().is_ok());
 }
+
+#[test]
+fn parent_idx_returns_none_for_root() {
+    let ast = sample_ast();
+    assert_eq!(ast.nodes[0].parent_idx(), None);
+}
+
+#[test]
+fn parent_idx_returns_some_for_child() {
+    let ast = sample_ast();
+    assert_eq!(ast.nodes[1].parent_idx(), Some(0));
+}
+
+#[test]
+fn first_child_idx_returns_none_for_leaf() {
+    let ast = sample_ast();
+    assert_eq!(ast.nodes[1].first_child_idx(), None);
+}
+
+#[test]
+fn first_child_idx_returns_some_for_parent() {
+    let ast = sample_ast();
+    assert_eq!(ast.nodes[0].first_child_idx(), Some(1));
+}
+
+#[test]
+fn next_sibling_idx_returns_none_when_last() {
+    let ast = sample_ast();
+    assert_eq!(ast.nodes[1].next_sibling_idx(), None);
+}
+
+#[test]
+fn identity_idx_returns_none_for_no_identity() {
+    let ast = sample_ast();
+    assert_eq!(ast.nodes[0].identity_idx(), None);
+}
+
+#[test]
+fn identity_idx_returns_some_when_present() {
+    let ast = sample_ast();
+    assert!(ast.nodes[1].identity_idx().is_some());
+}
