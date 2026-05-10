@@ -98,29 +98,63 @@ impl Node {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct StringTable {
-    entries: Vec<String>,
-    index: HashMap<String, u32>,
+/// Trait for intern table ID types (u32 for strings, u16 for node kinds).
+pub trait InternId: Copy + Eq + std::hash::Hash + std::fmt::Debug {
+    fn from_index(n: usize) -> Self;
+    fn to_index(self) -> usize;
 }
 
-impl StringTable {
+impl InternId for u32 {
+    fn from_index(n: usize) -> Self {
+        n as u32
+    }
+    fn to_index(self) -> usize {
+        self as usize
+    }
+}
+
+impl InternId for u16 {
+    fn from_index(n: usize) -> Self {
+        n as u16
+    }
+    fn to_index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Generic intern table that deduplicates strings and assigns sequential IDs.
+#[derive(Debug, Clone)]
+pub struct InternTable<ID: InternId> {
+    entries: Vec<String>,
+    index: HashMap<String, ID>,
+}
+
+impl<ID: InternId> Default for InternTable<ID> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+}
+
+impl<ID: InternId> InternTable<ID> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn intern(&mut self, s: &str) -> u32 {
+    pub fn intern(&mut self, s: &str) -> ID {
         if let Some(&id) = self.index.get(s) {
             return id;
         }
-        let id = self.entries.len() as u32;
+        let id = ID::from_index(self.entries.len());
         self.index.insert(s.to_string(), id);
         self.entries.push(s.to_string());
         id
     }
 
-    pub fn get(&self, id: u32) -> Option<&str> {
-        self.entries.get(id as usize).map(|s| s.as_str())
+    pub fn get(&self, id: ID) -> Option<&str> {
+        self.entries.get(id.to_index()).map(|s| s.as_str())
     }
 
     pub fn len(&self) -> usize {
@@ -130,7 +164,15 @@ impl StringTable {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
 
+/// Type alias preserving backward compatibility.
+pub type StringTable = InternTable<u32>;
+/// Type alias preserving backward compatibility.
+pub type KindTable = InternTable<u16>;
+
+// I/O for StringTable: u32 length prefixes on the wire.
+impl InternTable<u32> {
     pub fn write_to<W: Write>(&self, w: &mut W) -> std::io::Result<()> {
         w.write_all(&(self.entries.len() as u32).to_le_bytes())?;
         for s in &self.entries {
@@ -146,7 +188,7 @@ impl StringTable {
         r.read_exact(&mut buf4)?;
         let count = u32::from_le_bytes(buf4) as usize;
 
-        let mut table = StringTable::new();
+        let mut table = Self::new();
         for _ in 0..count {
             r.read_exact(&mut buf4)?;
             let len = u32::from_le_bytes(buf4) as usize;
@@ -160,31 +202,8 @@ impl StringTable {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct KindTable {
-    pub(crate) entries: Vec<String>,
-    index: HashMap<String, u16>,
-}
-
-impl KindTable {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn intern(&mut self, kind: &str) -> u16 {
-        if let Some(&id) = self.index.get(kind) {
-            return id;
-        }
-        let id = self.entries.len() as u16;
-        self.index.insert(kind.to_string(), id);
-        self.entries.push(kind.to_string());
-        id
-    }
-
-    pub fn get(&self, id: u16) -> Option<&str> {
-        self.entries.get(id as usize).map(|s| s.as_str())
-    }
-
+// I/O for KindTable: u16 length prefixes on the wire.
+impl InternTable<u16> {
     pub fn write_to<W: Write>(&self, w: &mut W) -> std::io::Result<()> {
         w.write_all(&(self.entries.len() as u16).to_le_bytes())?;
         for s in &self.entries {
@@ -200,7 +219,7 @@ impl KindTable {
         r.read_exact(&mut buf2)?;
         let count = u16::from_le_bytes(buf2) as usize;
 
-        let mut table = KindTable::new();
+        let mut table = Self::new();
         for _ in 0..count {
             r.read_exact(&mut buf2)?;
             let len = u16::from_le_bytes(buf2) as usize;
@@ -339,7 +358,7 @@ impl AstFile {
     pub fn validate(&self) -> crate::Result<()> {
         let node_count = self.nodes.len() as u32;
         let string_count = self.strings.len() as u32;
-        let kind_count = self.kind_table.entries.len() as u16;
+        let kind_count = self.kind_table.len() as u16;
 
         for (i, node) in self.nodes.iter().enumerate() {
             if node.kind >= kind_count {
