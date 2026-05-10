@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { useDiff } from "../api/client"
-import { DiffView } from "../components/DiffView"
+import { SourceDiffView } from "../components/SourceDiffView"
 
 const OLD_SAMPLE = `interface User {
   id: number;
@@ -64,7 +64,12 @@ export function DiffPage() {
         <h2>Structural Changes</h2>
         {diff.isError && <div className="error">{diff.error.message}</div>}
         {diff.data && (
-          <DiffView edits={diff.data.edits} summary={diff.data.summary} />
+          <SourceDiffView
+            oldSource={oldSource}
+            newSource={newSource}
+            edits={diff.data.edits}
+            summary={diff.data.summary}
+          />
         )}
       </div>
     </div>
