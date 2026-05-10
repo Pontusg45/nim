@@ -1,10 +1,11 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use nimt_core::format::{AstFile, LANG_TYPESCRIPT};
+use nimt_core::format::AstFile;
+use nimt_core::Language;
 use nimt_core::parser::parse;
 
 fn format_benchmarks(c: &mut Criterion) {
     let large_source = nimt_bench::generate_typescript(800, 20);
-    let ast = parse(&large_source, LANG_TYPESCRIPT).unwrap();
+    let ast = parse(&large_source, Language::TypeScript).unwrap();
 
     let mut serialized = Vec::new();
     ast.write_to(&mut serialized).unwrap();

@@ -1,5 +1,5 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
-use nimt_core::format::LANG_TYPESCRIPT;
+use nimt_core::Language;
 use nimt_core::parser::parse;
 
 fn parse_benchmarks(c: &mut Criterion) {
@@ -14,14 +14,14 @@ fn parse_benchmarks(c: &mut Criterion) {
     let mut group = c.benchmark_group("parse");
 
     group.bench_function("small", |b| {
-        b.iter(|| parse(black_box(small), LANG_TYPESCRIPT).unwrap());
+        b.iter(|| parse(black_box(small), Language::TypeScript).unwrap());
     });
 
     group.bench_with_input(
         BenchmarkId::new("medium", format!("~{medium_lines} lines")),
         &medium,
         |b, source| {
-            b.iter(|| parse(black_box(source), LANG_TYPESCRIPT).unwrap());
+            b.iter(|| parse(black_box(source), Language::TypeScript).unwrap());
         },
     );
 
@@ -29,7 +29,7 @@ fn parse_benchmarks(c: &mut Criterion) {
         BenchmarkId::new("large", format!("~{large_lines} lines")),
         &large,
         |b, source| {
-            b.iter(|| parse(black_box(source), LANG_TYPESCRIPT).unwrap());
+            b.iter(|| parse(black_box(source), Language::TypeScript).unwrap());
         },
     );
 

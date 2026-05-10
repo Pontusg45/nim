@@ -1,24 +1,24 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use nimt_core::format::LANG_TYPESCRIPT;
+use nimt_core::Language;
 use nimt_core::parser::parse;
 use nimt_diff::diff;
 use similar::TextDiff;
 
 fn diff_benchmarks(c: &mut Criterion) {
     let large_source = nimt_bench::generate_typescript(800, 20);
-    let large_ast = parse(&large_source, LANG_TYPESCRIPT).unwrap();
+    let large_ast = parse(&large_source, Language::TypeScript).unwrap();
 
     let (source_1pct, modified_1pct) = nimt_bench::generate_with_modifications(800, 20, 1);
-    let ast_1pct_old = parse(&source_1pct, LANG_TYPESCRIPT).unwrap();
-    let ast_1pct_new = parse(&modified_1pct, LANG_TYPESCRIPT).unwrap();
+    let ast_1pct_old = parse(&source_1pct, Language::TypeScript).unwrap();
+    let ast_1pct_new = parse(&modified_1pct, Language::TypeScript).unwrap();
 
     let (source_10pct, modified_10pct) = nimt_bench::generate_with_modifications(800, 20, 10);
-    let ast_10pct_old = parse(&source_10pct, LANG_TYPESCRIPT).unwrap();
-    let ast_10pct_new = parse(&modified_10pct, LANG_TYPESCRIPT).unwrap();
+    let ast_10pct_old = parse(&source_10pct, Language::TypeScript).unwrap();
+    let ast_10pct_new = parse(&modified_10pct, Language::TypeScript).unwrap();
 
     let (source_50pct, modified_50pct) = nimt_bench::generate_with_modifications(800, 20, 50);
-    let ast_50pct_old = parse(&source_50pct, LANG_TYPESCRIPT).unwrap();
-    let ast_50pct_new = parse(&modified_50pct, LANG_TYPESCRIPT).unwrap();
+    let ast_50pct_old = parse(&source_50pct, Language::TypeScript).unwrap();
+    let ast_50pct_new = parse(&modified_50pct, Language::TypeScript).unwrap();
 
     let mut group = c.benchmark_group("diff");
 
