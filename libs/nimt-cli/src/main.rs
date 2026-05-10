@@ -105,18 +105,15 @@ fn cmd_print(matches: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn load_ast(path: &PathBuf) -> Result<nimt_core::format::AstFile> {
-    if path.extension().is_some_and(|e| e == "ast") {
-        let mut file =
-            fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        nimt_core::format::AstFile::read_from(&mut file)
-            .with_context(|| format!("reading {}", path.display()))
+fn load_ast(path: &std::path::Path) -> Result<nimt_core::format::AstFile> {
+    let format = if path.extension().is_some_and(|e| e == "ast") {
+        nimt_core::load::SourceFormat::AstBinary
     } else {
-        let source =
-            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let language = nimt_core::Language::from_extension(path);
-        nimt_core::parser::parse(&source, language)
-            .with_context(|| format!("parsing {}", path.display()))
-    }
+        nimt_core::load::SourceFormat::Source(nimt_core::Language::from_extension(path))
+    };
+    let mut file =
+        fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    nimt_core::load::load_ast(&mut file, format)
+        .with_context(|| format!("loading {}", path.display()))
 }
 

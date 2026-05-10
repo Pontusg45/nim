@@ -1,6 +1,7 @@
 pub mod error;
 pub mod format;
 pub mod language;
+pub mod load;
 pub mod parser;
 pub mod render;
 
