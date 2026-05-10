@@ -3,6 +3,8 @@ use crate::format::AstFile;
 pub struct SearchQuery {
     pub kind: Option<String>,
     pub identity: Option<String>,
+    pub max_depth: Option<usize>,
+    pub max_results: Option<usize>,
 }
 
 pub struct SearchMatch {
@@ -15,6 +17,7 @@ pub struct SearchMatch {
 
 pub fn search(ast: &AstFile, query: &SearchQuery) -> Vec<SearchMatch> {
     let mut matches = Vec::new();
+    let max_results = query.max_results.unwrap_or(usize::MAX);
 
     if ast.nodes.is_empty() {
         return matches;
@@ -24,6 +27,16 @@ pub fn search(ast: &AstFile, query: &SearchQuery) -> Vec<SearchMatch> {
     let mut stack: Vec<(u32, usize)> = vec![(0, 0)];
 
     while let Some((idx, depth)) = stack.pop() {
+        if matches.len() >= max_results {
+            break;
+        }
+
+        if let Some(max_d) = query.max_depth {
+            if depth > max_d {
+                continue;
+            }
+        }
+
         let Some(node) = ast.node(idx) else { continue };
 
         let kind_str = ast.kind_str(node).unwrap_or("").to_string();

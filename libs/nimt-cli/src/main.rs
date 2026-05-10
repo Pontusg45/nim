@@ -52,7 +52,9 @@ fn cli() -> Command {
                 .about("Search AST for matching nodes")
                 .arg(Arg::new("input").required(true).help("File to search (.ts or .ast)"))
                 .arg(Arg::new("kind").short('k').long("kind").help("Filter by node kind"))
-                .arg(Arg::new("identity").short('i').long("identity").help("Filter by identity (substring match)")),
+                .arg(Arg::new("identity").short('i').long("identity").help("Filter by identity (substring match)"))
+                .arg(Arg::new("depth").short('d').long("depth").help("Maximum tree depth to search"))
+                .arg(Arg::new("max").short('n').long("max").help("Maximum number of results")),
         )
 }
 
@@ -234,6 +236,12 @@ fn cmd_search(matches: &ArgMatches) -> Result<()> {
     let query = nimt_core::search::SearchQuery {
         kind: matches.get_one::<String>("kind").cloned(),
         identity: matches.get_one::<String>("identity").cloned(),
+        max_depth: matches.get_one::<String>("depth")
+            .map(|s| s.parse::<usize>()).transpose()
+            .with_context(|| "invalid --depth value")?,
+        max_results: matches.get_one::<String>("max")
+            .map(|s| s.parse::<usize>()).transpose()
+            .with_context(|| "invalid --max value")?,
     };
     let results = nimt_core::search::search(&ast, &query);
     if results.is_empty() {
@@ -241,7 +249,8 @@ fn cmd_search(matches: &ArgMatches) -> Result<()> {
     } else {
         for m in &results {
             let id = m.identity.as_deref().unwrap_or("");
-            println!("{}: {} [{}..{}]", m.kind, id, m.span_start, m.span_end);
+            let indent = "  ".repeat(m.depth);
+            println!("{indent}{}: {} [{}..{}]", m.kind, id, m.span_start, m.span_end);
         }
         println!("\n{} match(es)", results.len());
     }
