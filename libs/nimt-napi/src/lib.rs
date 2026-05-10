@@ -2,7 +2,7 @@
 extern crate napi_derive;
 
 use napi::bindgen_prelude::*;
-use nimt_core::format::{self, AstFile, NULL_INDEX};
+use nimt_core::format::{AstFile, NULL_INDEX};
 
 #[napi(object)]
 pub struct NapiAstNode {
@@ -48,17 +48,6 @@ pub struct NapiDiffSummary {
 pub struct NapiDiffResult {
     pub edits: Vec<NapiEdit>,
     pub summary: NapiDiffSummary,
-}
-
-fn lang_from_str(language: &str) -> Result<u16> {
-    match language {
-        "ts" => Ok(format::LANG_TYPESCRIPT),
-        "tsx" => Ok(format::LANG_TSX),
-        _ => Err(Error::new(
-            Status::InvalidArg,
-            format!("unsupported language: {language}"),
-        )),
-    }
 }
 
 fn to_napi_error(e: nimt_core::Error) -> Error {
@@ -143,14 +132,18 @@ fn edit_to_napi(edit: &nimt_diff::Edit) -> NapiEdit {
 
 #[napi]
 pub fn parse(source: String, language: String) -> Result<NapiAstResult> {
-    let lang = lang_from_str(&language)?;
+    let lang: nimt_core::Language = language
+        .parse()
+        .map_err(|e| Error::new(Status::InvalidArg, format!("{e}")))?;
     let ast = nimt_core::parser::parse(&source, lang).map_err(to_napi_error)?;
     Ok(ast_to_napi(&ast, &language))
 }
 
 #[napi]
 pub fn diff(old_source: String, new_source: String, language: String) -> Result<NapiDiffResult> {
-    let lang = lang_from_str(&language)?;
+    let lang: nimt_core::Language = language
+        .parse()
+        .map_err(|e| Error::new(Status::InvalidArg, format!("{e}")))?;
     let old_ast = nimt_core::parser::parse(&old_source, lang).map_err(to_napi_error)?;
     let new_ast = nimt_core::parser::parse(&new_source, lang).map_err(to_napi_error)?;
     let result = nimt_diff::diff(&old_ast, &new_ast);
@@ -178,7 +171,9 @@ pub fn diff(old_source: String, new_source: String, language: String) -> Result<
 
 #[napi]
 pub fn render_tree(source: String, language: String) -> Result<String> {
-    let lang = lang_from_str(&language)?;
+    let lang: nimt_core::Language = language
+        .parse()
+        .map_err(|e| Error::new(Status::InvalidArg, format!("{e}")))?;
     let ast = nimt_core::parser::parse(&source, lang).map_err(to_napi_error)?;
     let config = nimt_pretty::config::RenderConfig::default();
     Ok(nimt_pretty::render_tree(&ast, &config))

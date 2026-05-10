@@ -1,4 +1,4 @@
-use nimt_core::format::LANG_TYPESCRIPT;
+use nimt_core::Language;
 use nimt_core::parser::parse;
 
 fn render_simple(ast: &nimt_core::format::AstFile) -> String {
@@ -23,7 +23,7 @@ fn render_node(ast: &nimt_core::format::AstFile, idx: u32, depth: usize, out: &m
 #[test]
 fn parse_sample_ts() {
     let source = include_str!("../../../fixtures/sample.ts");
-    let ast = parse(source, LANG_TYPESCRIPT).unwrap();
+    let ast = parse(source, Language::TypeScript).unwrap();
     assert!(ast.nodes.len() > 0);
     assert_eq!(ast.kind_str(&ast.nodes[0]), Some("program"));
     insta::assert_snapshot!("sample_tree", render_simple(&ast));
@@ -32,7 +32,7 @@ fn parse_sample_ts() {
 #[test]
 fn parse_sample_modified_ts() {
     let source = include_str!("../../../fixtures/sample_modified.ts");
-    let ast = parse(source, LANG_TYPESCRIPT).unwrap();
+    let ast = parse(source, Language::TypeScript).unwrap();
     assert!(ast.nodes.len() > 0);
     insta::assert_snapshot!("sample_modified_tree", render_simple(&ast));
 }
@@ -40,7 +40,7 @@ fn parse_sample_modified_ts() {
 #[test]
 fn parse_extracts_identities() {
     let source = include_str!("../../../fixtures/sample.ts");
-    let ast = parse(source, LANG_TYPESCRIPT).unwrap();
+    let ast = parse(source, Language::TypeScript).unwrap();
     let identities: Vec<&str> = ast
         .nodes
         .iter()
@@ -57,21 +57,21 @@ fn parse_tsx_content() {
         const App = () => <div>Hello</div>;
         export default App;
     "#;
-    let ast = parse(source, nimt_core::format::LANG_TSX).unwrap();
+    let ast = parse(source, Language::Tsx).unwrap();
     assert!(ast.nodes.len() > 0);
-    assert_eq!(ast.language, nimt_core::format::LANG_TSX);
+    assert_eq!(ast.language, Language::Tsx.id());
 }
 
 #[test]
 fn parse_empty_source() {
-    let ast = parse("", LANG_TYPESCRIPT).unwrap();
+    let ast = parse("", Language::TypeScript).unwrap();
     assert!(ast.nodes.len() > 0);
     assert_eq!(ast.kind_str(&ast.nodes[0]), Some("program"));
 }
 
 #[test]
-fn parse_unsupported_language() {
-    let result = parse("let x = 1;", 99);
+fn unsupported_language_id_rejected() {
+    let result = Language::from_id(99);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(err.contains("unsupported language"));

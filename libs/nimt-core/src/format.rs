@@ -6,9 +6,6 @@ use xxhash_rust::xxh3::xxh3_64;
 pub const MAGIC: [u8; 4] = *b"AST\x01";
 pub const FORMAT_VERSION: u16 = 1;
 
-pub const LANG_TYPESCRIPT: u16 = 1;
-pub const LANG_TSX: u16 = 2;
-
 pub const NULL_INDEX: u32 = u32::MAX;
 
 #[derive(Debug, Clone)]

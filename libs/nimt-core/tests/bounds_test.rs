@@ -1,7 +1,8 @@
-use nimt_core::format::{AstFile, Node, NULL_INDEX, LANG_TYPESCRIPT};
+use nimt_core::format::{AstFile, Node, NULL_INDEX};
+use nimt_core::Language;
 
 fn sample_ast() -> AstFile {
-    let mut ast = AstFile::new(LANG_TYPESCRIPT, [0u8; 32]);
+    let mut ast = AstFile::new(Language::TypeScript.id(), [0u8; 32]);
     ast.kind_table.intern("program");
     ast.kind_table.intern("function_declaration");
     let name_id = ast.strings.intern("main");
@@ -79,7 +80,7 @@ fn kind_str_returns_kind_name() {
 
 #[test]
 fn children_iterates_multiple_siblings() {
-    let mut ast = AstFile::new(LANG_TYPESCRIPT, [0u8; 32]);
+    let mut ast = AstFile::new(Language::TypeScript.id(), [0u8; 32]);
     ast.kind_table.intern("program");
     ast.kind_table.intern("function_declaration");
     let foo = ast.strings.intern("foo");
@@ -106,7 +107,7 @@ fn children_iterates_multiple_siblings() {
 #[test]
 fn validate_passes_for_valid_ast() {
     let source = include_str!("../../../fixtures/sample.ts");
-    let ast = nimt_core::parser::parse(source, LANG_TYPESCRIPT).unwrap();
+    let ast = nimt_core::parser::parse(source, Language::TypeScript).unwrap();
     assert!(ast.validate().is_ok());
 }
 

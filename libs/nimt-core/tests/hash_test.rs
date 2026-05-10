@@ -1,7 +1,8 @@
 use nimt_core::format::{
-    compute_source_hash, compute_subtree_hash, AstFile, KindTable, StringTable, LANG_TYPESCRIPT,
+    compute_source_hash, compute_subtree_hash, KindTable, StringTable,
     NULL_INDEX,
 };
+use nimt_core::Language;
 use nimt_core::parser::parse;
 
 #[test]
@@ -91,8 +92,8 @@ fn subtree_hash_changes_with_kind() {
 #[test]
 fn parsed_root_hash_same_for_same_source() {
     let source = include_str!("../../../fixtures/sample.ts");
-    let ast1 = parse(source, LANG_TYPESCRIPT).unwrap();
-    let ast2 = parse(source, LANG_TYPESCRIPT).unwrap();
+    let ast1 = parse(source, Language::TypeScript).unwrap();
+    let ast2 = parse(source, Language::TypeScript).unwrap();
     assert_eq!(ast1.nodes[0].subtree_hash, ast2.nodes[0].subtree_hash);
 }
 
@@ -100,7 +101,7 @@ fn parsed_root_hash_same_for_same_source() {
 fn parsed_root_hash_differs_for_different_source() {
     let source1 = include_str!("../../../fixtures/sample.ts");
     let source2 = include_str!("../../../fixtures/sample_modified.ts");
-    let ast1 = parse(source1, LANG_TYPESCRIPT).unwrap();
-    let ast2 = parse(source2, LANG_TYPESCRIPT).unwrap();
+    let ast1 = parse(source1, Language::TypeScript).unwrap();
+    let ast2 = parse(source2, Language::TypeScript).unwrap();
     assert_ne!(ast1.nodes[0].subtree_hash, ast2.nodes[0].subtree_hash);
 }

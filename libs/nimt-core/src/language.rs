@@ -1,0 +1,66 @@
+use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
+
+/// Supported source languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Language {
+    TypeScript,
+    Tsx,
+}
+
+impl Language {
+    /// Numeric ID stored in the binary `.ast` format.
+    pub fn id(self) -> u16 {
+        match self {
+            Language::TypeScript => 1,
+            Language::Tsx => 2,
+        }
+    }
+
+    /// Reconstruct a `Language` from its binary ID.
+    pub fn from_id(id: u16) -> crate::Result<Self> {
+        match id {
+            1 => Ok(Language::TypeScript),
+            2 => Ok(Language::Tsx),
+            _ => Err(crate::Error::UnsupportedLanguage(format!(
+                "language id {id}"
+            ))),
+        }
+    }
+
+    /// Detect language from a file extension.
+    ///
+    /// Files with a `.tsx` extension map to `Tsx`; everything else
+    /// (including no extension) defaults to `TypeScript`.
+    pub fn from_extension(path: &Path) -> Self {
+        if path.extension().is_some_and(|e| e == "tsx") {
+            Language::Tsx
+        } else {
+            Language::TypeScript
+        }
+    }
+}
+
+impl FromStr for Language {
+    type Err = crate::Error;
+
+    fn from_str(s: &str) -> crate::Result<Self> {
+        match s {
+            "ts" | "typescript" => Ok(Language::TypeScript),
+            "tsx" => Ok(Language::Tsx),
+            _ => Err(crate::Error::UnsupportedLanguage(format!(
+                "unknown language: {s}"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for Language {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Language::TypeScript => write!(f, "ts"),
+            Language::Tsx => write!(f, "tsx"),
+        }
+    }
+}

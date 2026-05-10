@@ -1,11 +1,11 @@
-use nimt_core::format::LANG_TYPESCRIPT;
+use nimt_core::Language;
 use nimt_core::parser::parse;
 use nimt_diff::{diff, Edit};
 
 #[test]
 fn identical_files_produce_no_edits() {
     let source = include_str!("../../../fixtures/sample.ts");
-    let ast = parse(source, LANG_TYPESCRIPT).unwrap();
+    let ast = parse(source, Language::TypeScript).unwrap();
     let result = diff(&ast, &ast);
     assert!(result.edits.is_empty());
 }
@@ -14,12 +14,12 @@ fn identical_files_produce_no_edits() {
 fn diff_fixtures_produces_edits() {
     let old = parse(
         include_str!("../../../fixtures/sample.ts"),
-        LANG_TYPESCRIPT,
+        Language::TypeScript,
     )
     .unwrap();
     let new = parse(
         include_str!("../../../fixtures/sample_modified.ts"),
-        LANG_TYPESCRIPT,
+        Language::TypeScript,
     )
     .unwrap();
     let result = diff(&old, &new);
@@ -31,8 +31,8 @@ fn diff_fixtures_produces_edits() {
 fn adding_function_produces_insert() {
     let old_source = "function foo() {}";
     let new_source = "function foo() {}\nfunction bar() {}";
-    let old = parse(old_source, LANG_TYPESCRIPT).unwrap();
-    let new = parse(new_source, LANG_TYPESCRIPT).unwrap();
+    let old = parse(old_source, Language::TypeScript).unwrap();
+    let new = parse(new_source, Language::TypeScript).unwrap();
     let result = diff(&old, &new);
     assert!(result.edits.iter().any(|e| matches!(e, Edit::Insert { node, .. } if node.identity.as_deref() == Some("bar"))));
 }
@@ -41,16 +41,16 @@ fn adding_function_produces_insert() {
 fn removing_function_produces_delete() {
     let old_source = "function foo() {}\nfunction bar() {}";
     let new_source = "function foo() {}";
-    let old = parse(old_source, LANG_TYPESCRIPT).unwrap();
-    let new = parse(new_source, LANG_TYPESCRIPT).unwrap();
+    let old = parse(old_source, Language::TypeScript).unwrap();
+    let new = parse(new_source, Language::TypeScript).unwrap();
     let result = diff(&old, &new);
     assert!(result.edits.iter().any(|e| matches!(e, Edit::Delete { node } if node.identity.as_deref() == Some("bar"))));
 }
 
 #[test]
 fn both_empty_produces_no_edits() {
-    let old = parse("", LANG_TYPESCRIPT).unwrap();
-    let new = parse("", LANG_TYPESCRIPT).unwrap();
+    let old = parse("", Language::TypeScript).unwrap();
+    let new = parse("", Language::TypeScript).unwrap();
     let result = diff(&old, &new);
     assert!(result.edits.is_empty());
 }
@@ -59,8 +59,8 @@ fn both_empty_produces_no_edits() {
 fn adding_interface_field_produces_insert() {
     let old_source = "interface Foo { a: number; }";
     let new_source = "interface Foo { a: number; b: string; }";
-    let old = parse(old_source, LANG_TYPESCRIPT).unwrap();
-    let new = parse(new_source, LANG_TYPESCRIPT).unwrap();
+    let old = parse(old_source, Language::TypeScript).unwrap();
+    let new = parse(new_source, Language::TypeScript).unwrap();
     let result = diff(&old, &new);
     assert!(!result.edits.is_empty());
     assert!(result.edits.iter().any(|e| matches!(e, Edit::Insert { .. })));

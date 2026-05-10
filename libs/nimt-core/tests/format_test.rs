@@ -1,10 +1,11 @@
-use nimt_core::format::{AstFile, LANG_TYPESCRIPT, MAGIC, FORMAT_VERSION};
+use nimt_core::format::{AstFile, MAGIC};
+use nimt_core::Language;
 use nimt_core::parser::parse;
 
 #[test]
 fn round_trip_preserves_data() {
     let source = include_str!("../../../fixtures/sample.ts");
-    let original = parse(source, LANG_TYPESCRIPT).unwrap();
+    let original = parse(source, Language::TypeScript).unwrap();
 
     let mut buf = Vec::new();
     original.write_to(&mut buf).unwrap();
@@ -21,7 +22,7 @@ fn round_trip_preserves_data() {
 #[test]
 fn round_trip_modified_sample() {
     let source = include_str!("../../../fixtures/sample_modified.ts");
-    let original = parse(source, LANG_TYPESCRIPT).unwrap();
+    let original = parse(source, Language::TypeScript).unwrap();
 
     let mut buf = Vec::new();
     original.write_to(&mut buf).unwrap();
@@ -56,7 +57,7 @@ fn bad_version_rejected() {
 #[test]
 fn truncated_file_returns_error() {
     let source = include_str!("../../../fixtures/sample.ts");
-    let original = parse(source, LANG_TYPESCRIPT).unwrap();
+    let original = parse(source, Language::TypeScript).unwrap();
 
     let mut buf = Vec::new();
     original.write_to(&mut buf).unwrap();
@@ -69,7 +70,7 @@ fn truncated_file_returns_error() {
 #[test]
 fn read_from_validates_indices() {
     let source = include_str!("../../../fixtures/sample.ts");
-    let original = parse(source, LANG_TYPESCRIPT).unwrap();
+    let original = parse(source, Language::TypeScript).unwrap();
 
     let mut buf = Vec::new();
     original.write_to(&mut buf).unwrap();
@@ -89,11 +90,11 @@ fn read_from_validates_indices() {
 
 #[test]
 fn empty_ast_round_trips() {
-    let original = AstFile::new(LANG_TYPESCRIPT, [42u8; 32]);
+    let original = AstFile::new(Language::TypeScript.id(), [42u8; 32]);
     let mut buf = Vec::new();
     original.write_to(&mut buf).unwrap();
     let restored = AstFile::read_from(&mut buf.as_slice()).unwrap();
     assert_eq!(restored.nodes.len(), 0);
-    assert_eq!(restored.language, LANG_TYPESCRIPT);
+    assert_eq!(restored.language, Language::TypeScript.id());
     assert_eq!(restored.source_hash, [42u8; 32]);
 }
