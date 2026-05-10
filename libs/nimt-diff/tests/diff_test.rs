@@ -145,3 +145,63 @@ fn unchanged_function_produces_no_update() {
     let result = diff(&ast, &ast);
     assert!(result.edits.is_empty());
 }
+
+#[test]
+fn diff_many_functions_detects_insert_at_end() {
+    let old_funcs: Vec<String> = (0..50)
+        .map(|i| format!("function f{i}() {{}}"))
+        .collect();
+    let old_source = old_funcs.join("\n");
+
+    let mut new_funcs = old_funcs.clone();
+    new_funcs.push("function f50() {}".to_string());
+    let new_source = new_funcs.join("\n");
+
+    let old = parse(&old_source, Language::TypeScript).unwrap();
+    let new = parse(&new_source, Language::TypeScript).unwrap();
+    let result = diff(&old, &new);
+
+    assert!(result.edits.iter().any(|e| matches!(
+        e,
+        Edit::Insert { node, .. } if node.identity.as_deref() == Some("f50")
+    )));
+    let delete_count = result.edits.iter().filter(|e| matches!(e, Edit::Delete { .. })).count();
+    assert_eq!(delete_count, 0, "no functions should be deleted");
+}
+
+#[test]
+fn diff_many_functions_detects_delete_in_middle() {
+    let old_funcs: Vec<String> = (0..50)
+        .map(|i| format!("function f{i}() {{}}"))
+        .collect();
+    let old_source = old_funcs.join("\n");
+
+    let new_funcs: Vec<String> = (0..50)
+        .filter(|i| *i != 25)
+        .map(|i| format!("function f{i}() {{}}"))
+        .collect();
+    let new_source = new_funcs.join("\n");
+
+    let old = parse(&old_source, Language::TypeScript).unwrap();
+    let new = parse(&new_source, Language::TypeScript).unwrap();
+    let result = diff(&old, &new);
+
+    assert!(result.edits.iter().any(|e| matches!(
+        e,
+        Edit::Delete { node } if node.identity.as_deref() == Some("f25")
+    )));
+    let insert_count = result.edits.iter().filter(|e| matches!(e, Edit::Insert { .. })).count();
+    assert_eq!(insert_count, 0, "no functions should be inserted");
+}
+
+#[test]
+fn diff_unnamed_nodes_match_positionally() {
+    let old_source = "function foo(a: number, b: string) {}";
+    let new_source = "function foo(a: number, b: string, c: boolean) {}";
+    let old = parse(old_source, Language::TypeScript).unwrap();
+    let new = parse(new_source, Language::TypeScript).unwrap();
+    let result = diff(&old, &new);
+    assert!(result.edits.iter().any(|e| matches!(e, Edit::Insert { .. })));
+    let delete_count = result.edits.iter().filter(|e| matches!(e, Edit::Delete { .. })).count();
+    assert_eq!(delete_count, 0, "existing params should not be deleted");
+}

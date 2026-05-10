@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use nimt_core::format::AstFile;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,37 +96,41 @@ fn diff_nodes(old: &AstFile, old_idx: u32, new: &AstFile, new_idx: u32, edits: &
     let old_children: Vec<u32> = old.children(old_idx).collect();
     let new_children: Vec<u32> = new.children(new_idx).collect();
 
+    // Build HashMap of new children keyed by (kind, identity) for O(1) lookup
+    let mut new_lookup: HashMap<(String, Option<String>), Vec<usize>> = HashMap::new();
+    for (j, &new_child) in new_children.iter().enumerate() {
+        let r = node_ref(new, new_child);
+        new_lookup
+            .entry((r.kind, r.identity))
+            .or_default()
+            .push(j);
+    }
+
     let mut matched_new = vec![false; new_children.len()];
 
     for &old_child in &old_children {
         let old_ref = node_ref(old, old_child);
-        let mut found = false;
+        let key = (old_ref.kind.clone(), old_ref.identity.clone());
 
-        for (j, &new_child) in new_children.iter().enumerate() {
-            if matched_new[j] {
-                continue;
+        let matched = new_lookup
+            .get(&key)
+            .and_then(|candidates| candidates.iter().find(|&&j| !matched_new[j]).copied());
+
+        if let Some(j) = matched {
+            matched_new[j] = true;
+            let new_child = new_children[j];
+
+            let old_child_node = old.node(old_child).unwrap();
+            let new_child_node = new.node(new_child).unwrap();
+            if old_child_node.subtree_hash != new_child_node.subtree_hash {
+                edits.push(Edit::Update {
+                    node: node_ref(new, new_child),
+                    old: old_ref,
+                });
             }
-            let new_ref = node_ref(new, new_child);
 
-            if old_ref.kind == new_ref.kind && old_ref.identity == new_ref.identity {
-                matched_new[j] = true;
-                found = true;
-
-                let old_child_node = old.node(old_child).unwrap();
-                let new_child_node = new.node(new_child).unwrap();
-                if old_child_node.subtree_hash != new_child_node.subtree_hash {
-                    edits.push(Edit::Update {
-                        node: new_ref,
-                        old: old_ref.clone(),
-                    });
-                }
-
-                diff_nodes(old, old_child, new, new_child, edits);
-                break;
-            }
-        }
-
-        if !found {
+            diff_nodes(old, old_child, new, new_child, edits);
+        } else {
             edits.push(Edit::Delete { node: old_ref });
         }
     }
