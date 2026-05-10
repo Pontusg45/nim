@@ -207,10 +207,11 @@ pub fn compute_source_hash(source: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-pub fn compute_subtree_hash(kind: u16, identity: u32, children_hashes: &[u64]) -> u64 {
+pub fn compute_subtree_hash(kind: u16, identity_bytes: &[u8], children_hashes: &[u64]) -> u64 {
     let mut data = Vec::new();
     data.extend_from_slice(&kind.to_le_bytes());
-    data.extend_from_slice(&identity.to_le_bytes());
+    data.extend_from_slice(&(identity_bytes.len() as u32).to_le_bytes());
+    data.extend_from_slice(identity_bytes);
     for &h in children_hashes {
         data.extend_from_slice(&h.to_le_bytes());
     }

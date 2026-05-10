@@ -80,7 +80,12 @@ fn compute_hashes(ast: &mut AstFile) {
             child_idx = ast.nodes[child_idx as usize].next_sibling;
         }
         let node = &ast.nodes[i];
+        let identity_bytes = if node.identity != NULL_INDEX {
+            ast.strings.get(node.identity).map(|s| s.as_bytes()).unwrap_or(b"")
+        } else {
+            b""
+        };
         ast.nodes[i].subtree_hash =
-            format::compute_subtree_hash(node.kind, node.identity, &child_hashes);
+            format::compute_subtree_hash(node.kind, identity_bytes, &child_hashes);
     }
 }

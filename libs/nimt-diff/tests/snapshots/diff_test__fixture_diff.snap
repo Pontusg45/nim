@@ -3,6 +3,30 @@ source: libs/nimt-diff/tests/diff_test.rs
 expression: result.edits
 ---
 [
+    Update {
+        node: NodeRef {
+            kind: "interface_declaration",
+            identity: Some(
+                "User",
+            ),
+        },
+        old: NodeRef {
+            kind: "interface_declaration",
+            identity: Some(
+                "User",
+            ),
+        },
+    },
+    Update {
+        node: NodeRef {
+            kind: "interface_body",
+            identity: None,
+        },
+        old: NodeRef {
+            kind: "interface_body",
+            identity: None,
+        },
+    },
     Insert {
         parent: NodeRef {
             kind: "interface_body",
@@ -15,6 +39,30 @@ expression: result.edits
             ),
         },
     },
+    Update {
+        node: NodeRef {
+            kind: "function_declaration",
+            identity: Some(
+                "getUser",
+            ),
+        },
+        old: NodeRef {
+            kind: "function_declaration",
+            identity: Some(
+                "getUser",
+            ),
+        },
+    },
+    Update {
+        node: NodeRef {
+            kind: "formal_parameters",
+            identity: None,
+        },
+        old: NodeRef {
+            kind: "formal_parameters",
+            identity: None,
+        },
+    },
     Insert {
         parent: NodeRef {
             kind: "formal_parameters",
@@ -22,6 +70,46 @@ expression: result.edits
         },
         node: NodeRef {
             kind: "required_parameter",
+            identity: None,
+        },
+    },
+    Update {
+        node: NodeRef {
+            kind: "statement_block",
+            identity: None,
+        },
+        old: NodeRef {
+            kind: "statement_block",
+            identity: None,
+        },
+    },
+    Update {
+        node: NodeRef {
+            kind: "return_statement",
+            identity: None,
+        },
+        old: NodeRef {
+            kind: "return_statement",
+            identity: None,
+        },
+    },
+    Update {
+        node: NodeRef {
+            kind: "object",
+            identity: None,
+        },
+        old: NodeRef {
+            kind: "object",
+            identity: None,
+        },
+    },
+    Update {
+        node: NodeRef {
+            kind: "pair",
+            identity: None,
+        },
+        old: NodeRef {
+            kind: "pair",
             identity: None,
         },
     },
@@ -56,6 +144,40 @@ expression: result.edits
             kind: "function_declaration",
             identity: Some(
                 "formatUser",
+            ),
+        },
+    },
+    Update {
+        node: NodeRef {
+            kind: "export_statement",
+            identity: None,
+        },
+        old: NodeRef {
+            kind: "export_statement",
+            identity: None,
+        },
+    },
+    Update {
+        node: NodeRef {
+            kind: "export_clause",
+            identity: None,
+        },
+        old: NodeRef {
+            kind: "export_clause",
+            identity: None,
+        },
+    },
+    Update {
+        node: NodeRef {
+            kind: "export_specifier",
+            identity: Some(
+                "getUser",
+            ),
+        },
+        old: NodeRef {
+            kind: "export_specifier",
+            identity: Some(
+                "getUser",
             ),
         },
     },

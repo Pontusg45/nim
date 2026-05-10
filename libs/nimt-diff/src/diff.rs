@@ -109,6 +109,16 @@ fn diff_nodes(old: &AstFile, old_idx: u32, new: &AstFile, new_idx: u32, edits: &
             if old_ref.kind == new_ref.kind && old_ref.identity == new_ref.identity {
                 matched_new[j] = true;
                 found = true;
+
+                let old_child_node = old.node(old_child).unwrap();
+                let new_child_node = new.node(new_child).unwrap();
+                if old_child_node.subtree_hash != new_child_node.subtree_hash {
+                    edits.push(Edit::Update {
+                        node: new_ref,
+                        old: old_ref.clone(),
+                    });
+                }
+
                 diff_nodes(old, old_child, new, new_child, edits);
                 break;
             }

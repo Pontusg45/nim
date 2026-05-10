@@ -1,6 +1,5 @@
 use nimt_core::format::{
     compute_source_hash, compute_subtree_hash, KindTable, StringTable,
-    NULL_INDEX,
 };
 use nimt_core::Language;
 use nimt_core::parser::parse;
@@ -70,22 +69,22 @@ fn source_hash_differs_for_different_input() {
 
 #[test]
 fn subtree_hash_deterministic() {
-    let h1 = compute_subtree_hash(0, NULL_INDEX, &[1, 2, 3]);
-    let h2 = compute_subtree_hash(0, NULL_INDEX, &[1, 2, 3]);
+    let h1 = compute_subtree_hash(0, b"", &[1, 2, 3]);
+    let h2 = compute_subtree_hash(0, b"", &[1, 2, 3]);
     assert_eq!(h1, h2);
 }
 
 #[test]
 fn subtree_hash_changes_with_children() {
-    let h1 = compute_subtree_hash(0, NULL_INDEX, &[1, 2, 3]);
-    let h2 = compute_subtree_hash(0, NULL_INDEX, &[1, 2, 4]);
+    let h1 = compute_subtree_hash(0, b"", &[1, 2, 3]);
+    let h2 = compute_subtree_hash(0, b"", &[1, 2, 4]);
     assert_ne!(h1, h2);
 }
 
 #[test]
 fn subtree_hash_changes_with_kind() {
-    let h1 = compute_subtree_hash(0, NULL_INDEX, &[1]);
-    let h2 = compute_subtree_hash(1, NULL_INDEX, &[1]);
+    let h1 = compute_subtree_hash(0, b"", &[1]);
+    let h2 = compute_subtree_hash(1, b"", &[1]);
     assert_ne!(h1, h2);
 }
 

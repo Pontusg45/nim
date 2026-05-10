@@ -83,3 +83,60 @@ fn diff_display_format() {
     assert!(display.contains("function_declaration"));
     assert!(display.contains("foo"));
 }
+
+#[test]
+fn modifying_function_body_produces_update() {
+    let old_source = "function greet() { return 'hello'; }";
+    let new_source = "function greet() { return 'goodbye'; }";
+    let old = parse(old_source, Language::TypeScript).unwrap();
+    let new = parse(new_source, Language::TypeScript).unwrap();
+    let result = diff(&old, &new);
+    assert!(
+        result.edits.iter().any(|e| matches!(
+            e,
+            Edit::Update { node, .. } if node.identity.as_deref() == Some("greet")
+        )),
+        "expected Update for greet, got: {:?}",
+        result.edits
+    );
+}
+
+#[test]
+fn modifying_interface_field_produces_update() {
+    let old_source = "interface Foo { a: number; }";
+    let new_source = "interface Foo { a: string; }";
+    let old = parse(old_source, Language::TypeScript).unwrap();
+    let new = parse(new_source, Language::TypeScript).unwrap();
+    let result = diff(&old, &new);
+    assert!(
+        result.edits.iter().any(|e| matches!(
+            e,
+            Edit::Update { node, .. } if node.identity.as_deref() == Some("Foo")
+        )),
+        "expected Update for Foo, got: {:?}",
+        result.edits
+    );
+}
+
+#[test]
+fn update_includes_both_old_and_new_refs() {
+    let old_source = "function greet() { return 'hello'; }";
+    let new_source = "function greet() { return 'goodbye'; }";
+    let old = parse(old_source, Language::TypeScript).unwrap();
+    let new = parse(new_source, Language::TypeScript).unwrap();
+    let result = diff(&old, &new);
+    let update = result.edits.iter().find(|e| matches!(e, Edit::Update { .. }));
+    assert!(update.is_some(), "expected at least one Update edit");
+    if let Some(Edit::Update { node, old: old_ref }) = update {
+        assert_eq!(node.kind, old_ref.kind);
+        assert_eq!(node.identity, old_ref.identity);
+    }
+}
+
+#[test]
+fn unchanged_function_produces_no_update() {
+    let source = "function greet() { return 'hello'; }";
+    let ast = parse(source, Language::TypeScript).unwrap();
+    let result = diff(&ast, &ast);
+    assert!(result.edits.is_empty());
+}
