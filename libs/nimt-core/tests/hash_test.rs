@@ -89,6 +89,13 @@ fn subtree_hash_changes_with_kind() {
 }
 
 #[test]
+fn subtree_hash_changes_with_identity() {
+    let h1 = compute_subtree_hash(0, b"foo", &[]);
+    let h2 = compute_subtree_hash(0, b"bar", &[]);
+    assert_ne!(h1, h2);
+}
+
+#[test]
 fn parsed_root_hash_same_for_same_source() {
     let source = include_str!("../../../fixtures/sample.ts");
     let ast1 = parse(source, Language::TypeScript).unwrap();

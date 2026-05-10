@@ -119,17 +119,22 @@ fn modifying_interface_field_produces_update() {
 }
 
 #[test]
-fn update_includes_both_old_and_new_refs() {
+fn update_populates_both_node_and_old_ref() {
     let old_source = "function greet() { return 'hello'; }";
     let new_source = "function greet() { return 'goodbye'; }";
     let old = parse(old_source, Language::TypeScript).unwrap();
     let new = parse(new_source, Language::TypeScript).unwrap();
     let result = diff(&old, &new);
-    let update = result.edits.iter().find(|e| matches!(e, Edit::Update { .. }));
-    assert!(update.is_some(), "expected at least one Update edit");
+    let update = result.edits.iter().find(|e| matches!(
+        e,
+        Edit::Update { node, .. } if node.identity.as_deref() == Some("greet")
+    ));
+    assert!(update.is_some(), "expected Update for greet");
     if let Some(Edit::Update { node, old: old_ref }) = update {
-        assert_eq!(node.kind, old_ref.kind);
-        assert_eq!(node.identity, old_ref.identity);
+        assert_eq!(node.kind, "function_declaration");
+        assert_eq!(old_ref.kind, "function_declaration");
+        assert!(node.identity.is_some());
+        assert!(old_ref.identity.is_some());
     }
 }
 
