@@ -17,3 +17,19 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
+
+impl Error {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Error::Parse(_) => "PARSE_ERROR",
+            Error::InvalidFormat(_) => "INVALID_FORMAT",
+            Error::UnsupportedLanguage(_) => "UNSUPPORTED_LANGUAGE",
+            Error::Validation(_) => "VALIDATION_ERROR",
+            Error::Io(_) => "IO_ERROR",
+        }
+    }
+
+    pub fn is_server_error(&self) -> bool {
+        matches!(self, Error::Io(_))
+    }
+}

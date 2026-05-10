@@ -38,9 +38,19 @@ export interface DiffResult {
   summary: DiffSummary
 }
 
+export const ErrorCodes = {
+  PARSE_ERROR: "PARSE_ERROR",
+  INVALID_FORMAT: "INVALID_FORMAT",
+  UNSUPPORTED_LANGUAGE: "UNSUPPORTED_LANGUAGE",
+  VALIDATION_ERROR: "VALIDATION_ERROR",
+  IO_ERROR: "IO_ERROR",
+} as const
+
+export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes]
+
 export interface ApiError {
   error: {
-    code: string
+    code: ErrorCode | string
     message: string
   }
 }

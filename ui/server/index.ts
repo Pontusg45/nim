@@ -7,16 +7,21 @@ const MAX_SOURCE_SIZE = parseInt(
 
 const languageSchema = t.Union([t.Literal("ts"), t.Literal("tsx")])
 
+const ERROR_STATUS: Record<string, number> = {
+  IO_ERROR: 500,
+  INTERNAL_ERROR: 500,
+}
+
 const app = new Elysia()
   .onError(({ error, set }) => {
     const message = error.message
-    const codeMatch = message.match(/^\[(\w+)\]/)
+    const codeMatch = message.match(/^\[(\w+)\]\s*/)
     const code = codeMatch ? codeMatch[1] : "INTERNAL_ERROR"
-    set.status = code === "IO_ERROR" || code === "INTERNAL_ERROR" ? 500 : 400
+    set.status = ERROR_STATUS[code] ?? 400
     return {
       error: {
         code,
-        message: codeMatch ? message.slice(codeMatch[0].length + 1) : message,
+        message: codeMatch ? message.slice(codeMatch[0].length) : message,
       },
     }
   })

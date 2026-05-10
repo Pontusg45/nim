@@ -51,13 +51,7 @@ pub struct NapiDiffResult {
 }
 
 fn to_napi_error(e: nimt_core::Error) -> Error {
-    let code = match &e {
-        nimt_core::Error::Parse(_) => "PARSE_ERROR",
-        nimt_core::Error::InvalidFormat(_) => "INVALID_FORMAT",
-        nimt_core::Error::UnsupportedLanguage(_) => "UNSUPPORTED_LANGUAGE",
-        nimt_core::Error::Validation(_) => "VALIDATION_ERROR",
-        nimt_core::Error::Io(_) => "IO_ERROR",
-    };
+    let code = e.error_code();
     Error::new(Status::GenericFailure, format!("[{code}] {e}"))
 }
 
