@@ -243,6 +243,7 @@ Instead of storing diffs of text lines, store diffs of **abstract syntax tree no
 - **jj (Jujutsu) integration** -- AST-aware split, squash, rebase, revset predicates
 - **Content-addressed store** -- commit graph with .ast snapshots + .asd deltas
 - **Multi-language support** -- tree-sitter parsers for 200+ languages
+- **Native editor + AST-native VCS (draft)** -- gpui editor and a `.nimt/` store that diffs, merges and blames syntax nodes, falling back to text where code doesn't parse. See [the design draft](docs/superpowers/specs/2026-11-16-editor-and-ast-vcs-design.md)
 
 ## Prior Art
 
