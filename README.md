@@ -398,6 +398,19 @@ git ast merge-check   # preview conflicts structurally
 
 ---
 
+## 10. Draft: Native Editor (gpui) + AST-Native VCS
+
+> Status: design draft, not implemented. Full spec: [`docs/superpowers/specs/2026-11-16-editor-and-ast-vcs-design.md`](docs/superpowers/specs/2026-11-16-editor-and-ast-vcs-design.md)
+
+- **Source of truth: text plus versioned structure.** File text is stored as blobs. Diff, merge, blame and history operate on syntax nodes. Merge output is built by splicing source spans, so no pretty-printer is needed.
+- **AST when possible.** Fallback to text is per subtree: only the declaration that contains a parse error is handled as text (line-based 3-way merge).
+- **Stable node identity.** Declaration-level nodes ("anchors") get a `NodeId` that survives renames and moves, including moves between files. This makes symbol-level blame cheap.
+- **jj-style model.** Stable change IDs, a working copy that is auto-committed on save, first-class conflict objects, and an operation log. Git import/export provides interop.
+- **Editor (`nimt-editor`, gpui).** Text-first editing with syntax awareness: tree-sitter highlighting, expand/shrink selection by node, an outline, a gutter showing structural changes against HEAD, per-symbol history and a structural conflict view. Rename and move commands record the exact edit into the working change.
+- **New crates:** `nimt-store` (object store and VCS operations) and `nimt-editor`. **Extended crates:** `nimt-core`, `nimt-diff` and `nimt-cli`.
+
+---
+
 ## Prior Art & Related Work
 
 - **Unison** — language where code is stored as content-addressed AST
