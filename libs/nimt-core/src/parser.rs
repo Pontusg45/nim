@@ -1,6 +1,6 @@
 use tree_sitter::Parser;
 
-use crate::format::{self, AstFile, Node, NULL_INDEX};
+use crate::format::{self, AstFile, Node, Token, NULL_INDEX};
 use crate::Language;
 
 pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
@@ -21,7 +21,21 @@ pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
     let mut ast = AstFile::new(language.id(), source_hash);
 
     let root = tree.root_node();
-    build_node(&mut ast, &root, NULL_INDEX, source.as_bytes());
+    let mut ctx = TokenCtx { source, prev_end: 0, ok: true, tokens: Vec::new() };
+    build_node(&mut ast, &root, NULL_INDEX, &mut ctx);
+    if ctx.ok {
+        let trailing = &source[ctx.prev_end..];
+        ast.trailing = if trailing.is_empty() { NULL_INDEX } else { ast.strings.intern(trailing) };
+        ast.tokens = ctx
+            .tokens
+            .into_iter()
+            .map(|(mut t, kind)| {
+                t.kind = ast.kind_table.intern(kind);
+                t
+            })
+            .collect();
+        ast.lossless = true;
+    }
     compute_hashes(&mut ast);
 
     Ok(ast)
@@ -43,7 +57,37 @@ fn extract_identity(
     NULL_INDEX
 }
 
-fn build_node(ast: &mut AstFile, ts_node: &tree_sitter::Node, parent: u32, source: &[u8]) -> u32 {
+struct TokenCtx<'a> {
+    source: &'a str,
+    prev_end: usize,
+    ok: bool,
+    /// Token kinds are interned after the named-node pass so named kind ids
+    /// (which feed `subtree_hash`) stay identical to the pre-token layout.
+    tokens: Vec<(Token, &'static str)>,
+}
+
+fn push_token(ast: &mut AstFile, ts_node: &tree_sitter::Node, owner: u32, ctx: &mut TokenCtx) {
+    if !ctx.ok {
+        return;
+    }
+    let (start, end) = (ts_node.start_byte(), ts_node.end_byte());
+    if start < ctx.prev_end
+        || !ctx.source.is_char_boundary(start)
+        || !ctx.source.is_char_boundary(end)
+    {
+        ctx.ok = false;
+        ctx.tokens.clear();
+        return;
+    }
+    let leading = ast.strings.intern(&ctx.source[ctx.prev_end..start]);
+    let text = ast.strings.intern(&ctx.source[start..end]);
+    let token = Token { owner, kind: 0, named: ts_node.is_named(), leading, text };
+    ctx.tokens.push((token, ts_node.kind()));
+    ctx.prev_end = end;
+}
+
+fn build_node(ast: &mut AstFile, ts_node: &tree_sitter::Node, parent: u32, ctx: &mut TokenCtx) -> u32 {
+    let source = ctx.source.as_bytes();
     let kind_id = ast.kind_table.intern(ts_node.kind());
 
     let identity = extract_identity(&mut ast.strings, ts_node, source);
@@ -61,22 +105,41 @@ fn build_node(ast: &mut AstFile, ts_node: &tree_sitter::Node, parent: u32, sourc
         span_end: ts_node.end_byte() as u32,
     });
 
-    let mut prev_child = NULL_INDEX;
-    let child_count = ts_node.named_child_count();
-
-    for i in 0..child_count {
-        if let Some(child) = ts_node.named_child(i) {
-            let child_idx = build_node(ast, &child, node_idx, source);
-            if prev_child == NULL_INDEX {
-                ast.nodes[node_idx as usize].first_child = child_idx;
-            } else {
-                ast.nodes[prev_child as usize].next_sibling = child_idx;
-            }
-            prev_child = child_idx;
-        }
+    if ts_node.child_count() == 0 {
+        push_token(ast, ts_node, node_idx, ctx);
+    } else {
+        let mut prev_child = NULL_INDEX;
+        visit_children(ast, ts_node, node_idx, &mut prev_child, ctx);
     }
 
     node_idx
+}
+
+/// Walk all children (named and anonymous) in document order. Named children
+/// become AstFile nodes linked under `owner`; leaves become tokens.
+fn visit_children(
+    ast: &mut AstFile,
+    ts_node: &tree_sitter::Node,
+    owner: u32,
+    prev_child: &mut u32,
+    ctx: &mut TokenCtx,
+) {
+    for i in 0..ts_node.child_count() {
+        let Some(child) = ts_node.child(i) else { continue };
+        if child.is_named() {
+            let child_idx = build_node(ast, &child, owner, ctx);
+            if *prev_child == NULL_INDEX {
+                ast.nodes[owner as usize].first_child = child_idx;
+            } else {
+                ast.nodes[*prev_child as usize].next_sibling = child_idx;
+            }
+            *prev_child = child_idx;
+        } else if child.child_count() == 0 {
+            push_token(ast, &child, owner, ctx);
+        } else {
+            visit_children(ast, &child, owner, prev_child, ctx);
+        }
+    }
 }
 
 fn compute_hashes(ast: &mut AstFile) {

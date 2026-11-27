@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use xxhash_rust::xxh3::xxh3_64;
 
 pub const MAGIC: [u8; 4] = *b"AST\x01";
-pub const FORMAT_VERSION: u16 = 1;
+pub const FORMAT_VERSION: u16 = 2;
 
 pub const NULL_INDEX: u32 = u32::MAX;
 
@@ -15,6 +15,23 @@ pub struct AstFile {
     pub nodes: Vec<Node>,
     pub strings: StringTable,
     pub kind_table: KindTable,
+    /// All leaf tokens (named and anonymous) in document order.
+    pub tokens: Vec<Token>,
+    /// String id of the bytes after the last token, or `NULL_INDEX`.
+    pub trailing: u32,
+    /// True when `tokens` + `trailing` reproduce the source exactly.
+    pub lossless: bool,
+}
+
+/// A leaf token with the whitespace/trivia that precedes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Token {
+    /// Index into `AstFile.nodes` of the nearest named node (itself for a named leaf).
+    pub owner: u32,
+    pub kind: u16,
+    pub named: bool,
+    pub leading: u32,
+    pub text: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -273,6 +290,9 @@ impl AstFile {
             nodes: Vec::new(),
             strings: StringTable::new(),
             kind_table: KindTable::new(),
+            tokens: Vec::new(),
+            trailing: NULL_INDEX,
+            lossless: false,
         }
     }
 
@@ -290,6 +310,17 @@ impl AstFile {
         self.kind_table.write_to(w)?;
         self.strings.write_to(w)?;
 
+        w.write_all(&[self.lossless as u8])?;
+        w.write_all(&(self.tokens.len() as u32).to_le_bytes())?;
+        for t in &self.tokens {
+            w.write_all(&t.owner.to_le_bytes())?;
+            w.write_all(&t.kind.to_le_bytes())?;
+            w.write_all(&[t.named as u8])?;
+            w.write_all(&t.leading.to_le_bytes())?;
+            w.write_all(&t.text.to_le_bytes())?;
+        }
+        w.write_all(&self.trailing.to_le_bytes())?;
+
         Ok(())
     }
 
@@ -303,7 +334,7 @@ impl AstFile {
         let mut buf2 = [0u8; 2];
         r.read_exact(&mut buf2)?;
         let version = u16::from_le_bytes(buf2);
-        if version != FORMAT_VERSION {
+        if version != 1 && version != FORMAT_VERSION {
             return Err(crate::Error::InvalidFormat(format!(
                 "unsupported version {version}"
             )));
@@ -327,12 +358,41 @@ impl AstFile {
         let kind_table = KindTable::read_from(r)?;
         let strings = StringTable::read_from(r)?;
 
+        let mut tokens = Vec::new();
+        let mut trailing = NULL_INDEX;
+        let mut lossless = false;
+        if version >= 2 {
+            let mut b1 = [0u8; 1];
+            r.read_exact(&mut b1)?;
+            lossless = b1[0] != 0;
+            r.read_exact(&mut buf4)?;
+            let count = u32::from_le_bytes(buf4) as usize;
+            for _ in 0..count {
+                r.read_exact(&mut buf4)?;
+                let owner = u32::from_le_bytes(buf4);
+                r.read_exact(&mut buf2)?;
+                let kind = u16::from_le_bytes(buf2);
+                r.read_exact(&mut b1)?;
+                let named = b1[0] != 0;
+                r.read_exact(&mut buf4)?;
+                let leading = u32::from_le_bytes(buf4);
+                r.read_exact(&mut buf4)?;
+                let text = u32::from_le_bytes(buf4);
+                tokens.push(Token { owner, kind, named, leading, text });
+            }
+            r.read_exact(&mut buf4)?;
+            trailing = u32::from_le_bytes(buf4);
+        }
+
         let ast = AstFile {
             language,
             source_hash,
             nodes,
             strings,
             kind_table,
+            tokens,
+            trailing,
+            lossless,
         };
         ast.validate()?;
         Ok(ast)
@@ -400,6 +460,25 @@ impl AstFile {
                     )));
                 }
             }
+        }
+        for (i, t) in self.tokens.iter().enumerate() {
+            if t.owner >= node_count {
+                return Err(crate::Error::Validation(format!(
+                    "token {i}: owner index {} out of bounds",
+                    t.owner
+                )));
+            }
+            if t.kind >= kind_count || t.leading >= string_count || t.text >= string_count {
+                return Err(crate::Error::Validation(format!(
+                    "token {i}: kind or string index out of bounds"
+                )));
+            }
+        }
+        if self.trailing != NULL_INDEX && self.trailing >= string_count {
+            return Err(crate::Error::Validation(format!(
+                "trailing string index {} out of bounds",
+                self.trailing
+            )));
         }
         Ok(())
     }
