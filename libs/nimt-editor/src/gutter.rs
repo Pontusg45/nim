@@ -1,7 +1,7 @@
 use nimt_core::parser::parse;
 use nimt_core::Language;
 use nimt_diff::{diff, Edit, NodeRef};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MarkKind {
@@ -39,6 +39,8 @@ pub fn gutter_marks(head: Option<&str>, current: &str, lang: Language) -> Vec<Gu
             })
             .collect();
     };
+    // `parse` only errs if tree-sitter fails to load the grammar or aborts
+    // (cancellation/timeout); syntax errors still yield a tree. Show no marks then.
     let (Ok(old), Ok(new)) = (parse(head, lang), parse(current, lang)) else {
         return Vec::new();
     };
@@ -54,9 +56,21 @@ pub fn gutter_marks(head: Option<&str>, current: &str, lang: Language) -> Vec<Gu
         })
         .collect();
 
-    // Precedence: Added > Modified > Deleted (derived Ord, smaller wins).
+    // Precedence: Added > Modified > Deleted, except a line with both an
+    // Added (Insert) and a Deleted mark is a leaf replacement: Modified.
     let mut marks: BTreeMap<usize, MarkKind> = BTreeMap::new();
+    let mut had_added: BTreeSet<usize> = BTreeSet::new();
+    let mut had_deleted: BTreeSet<usize> = BTreeSet::new();
     let mut put = |line: usize, kind: MarkKind| {
+        match kind {
+            MarkKind::Added => {
+                had_added.insert(line);
+            }
+            MarkKind::Deleted => {
+                had_deleted.insert(line);
+            }
+            MarkKind::Modified => {}
+        }
         let e = marks.entry(line).or_insert(kind);
         if kind < *e {
             *e = kind;
@@ -85,6 +99,9 @@ pub fn gutter_marks(head: Option<&str>, current: &str, lang: Language) -> Vec<Gu
                 put(l, MarkKind::Deleted);
             }
         }
+    }
+    for l in had_added.intersection(&had_deleted) {
+        marks.insert(*l, MarkKind::Modified);
     }
     marks
         .into_iter()

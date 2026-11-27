@@ -97,3 +97,24 @@ fn boundaries_respect_multibyte() {
     assert_eq!(b.prev_boundary(2), 0);
     assert_eq!(b.next_boundary(2), 2);
 }
+
+#[test]
+fn undo_of_nonempty_replace_restores_text() {
+    let mut b = Buffer::from_text("hello world");
+    b.replace(0..5, "bye");
+    assert_eq!(b.undo(), Some(5));
+    assert_eq!(b.text(), "hello world");
+    assert_eq!(b.redo(), Some(3));
+    assert_eq!(b.text(), "bye world");
+}
+
+#[test]
+fn with_path_save_writes_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("new.ts");
+    let mut b = Buffer::from_text("let a;").with_path(&p);
+    b.replace(6..6, "\n");
+    b.save().unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "let a;\n");
+    assert!(!b.is_dirty());
+}

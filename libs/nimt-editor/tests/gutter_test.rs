@@ -35,8 +35,8 @@ fn modified_body_marks_only_inner() {
     let head = "function f() {\n  return 1;\n}\n";
     let cur = "function f() {\n  return 2;\n}\n";
     let marks = gutter_marks(Some(head), cur, L);
-    assert!(!marks.is_empty());
-    assert!(marks.iter().all(|k| k.line == 1), "{marks:?}");
+    assert_eq!(marks, vec![m(1, MarkKind::Modified)]);
+    assert!(marks.iter().all(|k| k.line != 0));
 }
 
 #[test]
