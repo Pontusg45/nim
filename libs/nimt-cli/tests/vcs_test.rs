@@ -94,3 +94,42 @@ fn not_a_repo_fails() {
         .failure()
         .stderr(predicate::str::contains("not a nimt repository"));
 }
+
+fn repo_with_a(d: &Path) {
+    nimt(d).args(["vcs", "init"]).assert().success();
+    fs::write(d.join("a.ts"), b"let a = 1;\n").unwrap();
+    nimt(d).args(["vcs", "commit", "-m", "a"]).assert().success();
+}
+
+#[test]
+fn cat_missing_path_fails() {
+    let d = tempfile::tempdir().unwrap();
+    repo_with_a(d.path());
+    nimt(d.path())
+        .args(["vcs", "cat", "nope.ts"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("path not found at"));
+}
+
+#[test]
+fn cat_unknown_rev_fails() {
+    let d = tempfile::tempdir().unwrap();
+    repo_with_a(d.path());
+    nimt(d.path())
+        .args(["vcs", "cat", "--rev", "deadbeef", "a.ts"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn cat_parent_relative_path() {
+    let d = tempfile::tempdir().unwrap();
+    repo_with_a(d.path());
+    fs::create_dir(d.path().join("src")).unwrap();
+    nimt(&d.path().join("src"))
+        .args(["vcs", "cat", "../a.ts"])
+        .assert()
+        .success()
+        .stdout("let a = 1;\n");
+}

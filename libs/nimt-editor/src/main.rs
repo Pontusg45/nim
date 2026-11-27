@@ -9,25 +9,45 @@ use std::path::{Path, PathBuf};
 mod view;
 use view::*;
 
+/// `None`: no gutter (no repo, or HEAD lookup failed with a warning).
+/// `Some(None)`: in a repo but the file is not in HEAD (every line is Added).
 fn load_head(file: &Path) -> Option<Option<String>> {
     let parent = match file.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
     let repo = Repo::open(&parent).ok()?;
-    let abs = std::fs::canonicalize(&parent).ok()?.join(file.file_name()?);
-    let rel = abs.strip_prefix(repo.root()).ok()?;
+    let warn = |what: &str| eprintln!("nimt-editor: no gutter: {what}");
+    let abs = match std::fs::canonicalize(&parent) {
+        Ok(p) => p.join(file.file_name()?),
+        Err(e) => {
+            warn(&format!("cannot resolve {}: {e}", parent.display()));
+            return None;
+        }
+    };
+    let Ok(rel) = abs.strip_prefix(repo.root()) else {
+        warn("file is outside the repository root");
+        return None;
+    };
     let rel = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/");
-    let head = repo
-        .read_file(None, &rel)
-        .ok()
-        .flatten()
-        .and_then(|b| String::from_utf8(b).ok());
-    Some(head)
+    match repo.read_file(None, &rel) {
+        Ok(None) => Some(None),
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(s) => Some(Some(s)),
+            Err(_) => {
+                warn("HEAD version is not valid UTF-8");
+                None
+            }
+        },
+        Err(e) => {
+            warn(&format!("reading HEAD failed: {e}"));
+            None
+        }
+    }
 }
 
 fn main() {

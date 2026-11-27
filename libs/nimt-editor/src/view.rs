@@ -391,6 +391,7 @@ impl EditorView {
         let runs = self.line_runs(start, text.len());
         let mut row = div()
             .relative()
+            .overflow_hidden()
             .flex()
             .flex_row()
             .h(px(LINE_HEIGHT))
@@ -400,9 +401,10 @@ impl EditorView {
                 cx.listener(move |this, e, w, cx| this.mouse_down(ix, adv, e, w, cx)),
             )
             .on_mouse_move(cx.listener(move |this, e, _, cx| this.mouse_move(ix, adv, e, cx)))
-            .child(div().w(px(BAR_W)).h_full().bg(rgb(bar.unwrap_or(0x1e2227))))
+            .child(div().flex_none().w(px(BAR_W)).h_full().bg(rgb(bar.unwrap_or(0x1e2227))))
             .child(
                 div()
+                    .flex_none()
                     .w(px(NUM_W))
                     .h_full()
                     .pr_2()
@@ -423,7 +425,7 @@ impl EditorView {
             );
         }
         if !text.is_empty() {
-            row = row.child(div().child(StyledText::new(text.clone()).with_highlights(runs)));
+            row = row.child(div().flex_none().whitespace_nowrap().child(StyledText::new(text.clone()).with_highlights(runs)));
         }
         if let Some(c) = cursor_col {
             row = row.child(
