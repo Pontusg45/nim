@@ -1,0 +1,25 @@
+[package]
+name = "nimt-editor"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "nimt_editor"
+
+[[bin]]
+name = "nimt-editor"
+path = "src/main.rs"
+
+[dependencies]
+nimt-core.workspace = true
+nimt-diff.workspace = true
+ropey.workspace = true
+tree-sitter.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-javascript.workspace = true
+streaming-iterator.workspace = true
+nimt-store.workspace = true
+gpui = "=0.2.2"
+
+[dev-dependencies]
+tempfile.workspace = true

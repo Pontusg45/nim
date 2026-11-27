@@ -1,4 +1,5 @@
 mod git;
+mod vcs;
 
 use std::fs;
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ fn main() -> Result<()> {
         Some(("diff", sub)) => cmd_diff(sub),
         Some(("print", sub)) => cmd_print(sub),
         Some(("search", sub)) => cmd_search(sub),
+        Some(("vcs", sub)) => vcs::run(sub),
         _ => {
             cli().print_help()?;
             Ok(())
@@ -25,6 +27,7 @@ fn cli() -> Command {
     Command::new("nimt")
         .about("AST-based version control system")
         .subcommand_required(true)
+        .subcommand(vcs::command())
         .subcommand(
             Command::new("parse")
                 .about("Parse a TypeScript file into .ast format")

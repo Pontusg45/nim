@@ -29,6 +29,15 @@ impl Language {
         }
     }
 
+    /// Strictly detect a language from a path's extension.
+    pub fn detect(path: &Path) -> Option<Language> {
+        match path.extension()?.to_str()? {
+            "ts" | "mts" | "cts" => Some(Language::TypeScript),
+            "tsx" => Some(Language::Tsx),
+            _ => None,
+        }
+    }
+
     /// Detect language from a file extension.
     ///
     /// Files with a `.tsx` extension map to `Tsx`; everything else

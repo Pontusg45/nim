@@ -1,7 +1,7 @@
 # nimt Editor (gpui) + AST-Native Version Control — Design Draft
 
-**Status:** Draft, not approved. Nothing here is implemented.
-**Goal:** A native code editor built on [gpui](https://www.gpui.rs/) and a version control system (`nimt vcs`) that tracks, diffs, merges and blames **syntax nodes** wherever a file parses, and falls back to text where it doesn't.
+**Status:** Draft. The four open questions were decided on 2026-11-28 (see §10). The data model in §3 still needs sign-off before any plan is written. Nothing here is implemented.
+**Goal:** A native code editor built on [gpui](https://www.gpui.rs/) and a version control system (`nimt vcs`) that stores, diffs, merges and blames a **lossless concrete syntax tree (CST)** wherever a file parses, and falls back to opaque text where it doesn't.
 
 ---
 
@@ -11,8 +11,8 @@ What already exists and gets reused:
 
 | Piece | Location | Reused as |
 |---|---|---|
-| tree-sitter → flat `AstFile` (kind, identity, parent/child/sibling, Merkle `subtree_hash`, byte spans) | `nimt-core/src/parser.rs`, `format.rs` | Node index for every file snapshot |
-| `InternTable<ID>` string/kind interning | `nimt-core/src/format.rs` | Unchanged |
+| tree-sitter → flat `AstFile` (kind, identity, parent/child/sibling, Merkle `subtree_hash`, byte spans) | `nimt-core/src/parser.rs`, `format.rs` | Extended into the lossless CST (§3.2). It stays the in-memory and NAPI view |
+| `InternTable<ID>` string/kind interning | `nimt-core/src/format.rs` | Unchanged. It also interns token text |
 | Hash-pruned structural diff (`Insert/Delete/Update`, match by `(kind, identity)`) | `nimt-diff/src/diff.rs` | Starting point for the matcher in §4.2 |
 | Node search by kind/identity | `nimt-core/src/search.rs` | Outline panel and symbol queries |
 | git2 file resolution | `nimt-cli/src/git.rs` | Git import in §6 |
@@ -30,15 +30,15 @@ Gaps that block a real VCS:
 
 | Option | Lossless | Needs pretty-printer | Merge quality | Effort |
 |---|---|---|---|---|
-| A. Pure AST (Unison style), text is regenerated | Only with a perfect printer | **Yes (high risk, per README §4)** | Best | Very high |
-| B. Lossless CST: every token and all trivia are stored as content-addressed nodes | Yes | No (concatenate the leaves) | Very good | High |
-| **C. Text + node overlay (recommended)**: text blob stored, AST derived, *structural metadata versioned* | Yes, by construction | **No (merge splices source spans)** | Very good | Medium |
+| A. Pure AST (Unison style), text is regenerated | Only with a perfect printer | Yes (high risk, per README §4) | Best | Very high |
+| **B. Lossless CST (chosen)**: every token and all trivia are stored as content-addressed nodes | Yes | No (concatenate the leaves) | Very good | High |
+| C. Text + node overlay: text blob stored, AST derived, structural metadata versioned | Yes, by construction | No (merge splices source spans) | Very good | Medium |
 
-**Recommendation: C.** Each file version stores its text blob plus a parsed node index. Every VCS *operation* (diff, merge, blame, history queries, conflict representation) runs on nodes. The *bytes on disk* stay text, so round-tripping is never in question. Merge output is built by **splicing source spans** of the chosen subtrees, which means no pretty-printer is needed. That is the README's hardest problem, and this option avoids it.
+**Decision: B.** The CST *is* the stored file. Text is not stored separately. It is produced by concatenating the tree's leaves (tokens with their trivia) in order. That rebuild is exact, so no pretty-printer is needed, and identical subtrees are shared across files and versions.
 
-"AST when possible" works at **subtree granularity**, not per file. When tree-sitter yields `ERROR`/`MISSING` nodes, only the smallest enclosing *anchor* (see §3.2) is marked `Opaque` and handled as text (line diff3 via `similar`). The rest of the file stays structural.
+**Round-trip invariant.** At every snapshot, `render(cst) == bytes_on_disk` is checked. If it fails (a parser bug, an unusual encoding), that file is stored as a single `Opaque` leaf holding its raw bytes, and a warning is logged. Losing data is never an option.
 
-Option B stays open as an upgrade path, because the overlay format below can grow token leaves later without changing the commit model.
+"AST when possible" works at **subtree granularity**, not per file. tree-sitter `ERROR`/`MISSING` regions stay in the CST as `Opaque` nodes that hold their tokens. They render losslessly and are diffed and merged as text (line diff3 via `similar`). The rest of the file stays structural.
 
 ---
 
@@ -52,10 +52,15 @@ Content-addressed with BLAKE3 (32 bytes) and zstd compression. Small objects are
 type Hash = [u8; 32];
 
 enum Object {
-    Blob(Vec<u8>),              // raw file text
-    Index(IndexObject),         // derived AstFile + anchors, cached, rebuildable
-    Tree(TreeObject),           // directory: name -> (mode, Hash of Blob|Tree)
+    Node(NodeObject),           // one anchor subtree of a CST (see 3.2)
+    File(FileObject),           // one file version: language + root NodeObject, or raw bytes
+    Tree(TreeObject),           // directory: name -> (mode, Hash of File|Tree)
     Change(ChangeObject),       // one commit
+}
+
+enum FileObject {
+    Cst { language: u16, root: Hash },     // render(root) == file bytes
+    Opaque { bytes: Vec<u8> },             // no LanguageSpec, binary, or round-trip failure
 }
 
 struct ChangeObject {
@@ -67,14 +72,48 @@ struct ChangeObject {
     /// Structural changeset vs first parent. Derivable, but stored so that
     /// blame and history never re-diff, and editor-captured intent survives.
     edits: Vec<FileEdits>,
-    /// Anchor identity map for files touched by this change (see 3.2).
+    /// Anchor identity map for files touched by this change (see 3.3).
     identities: Vec<FileIdentities>,
 }
 ```
 
-### 3.2 Anchors and stable node identity
+### 3.2 Lossless CST and content addressing
 
-Diffs, merges and blame operate on **anchors** rather than on every node. An anchor is a declaration-level node: function, class, method, field, interface, type alias, enum, import, top-level statement, and object-literal property. Each language defines its anchor kinds in a `LanguageSpec` table (§5). Below an anchor, changes are reported as span-level updates within it.
+tree-sitter gives every node, named or anonymous, plus *extras* (comments). Whitespace is the gap between tokens. The CST keeps all of it:
+
+```rust
+enum CstNode {
+    /// Interior node: kind + ordered children (child anchors by hash, the rest inline).
+    Inner { kind: u16, named: bool, children: Vec<CstChild> },
+    /// Leaf token. Trivia is attached Roslyn-style: whitespace and comments
+    /// *before* the token are leading trivia. Trailing trivia at EOF goes on a final `Eof` token.
+    Token { kind: u16, leading: Vec<Trivia>, text: StrId },
+    /// ERROR/MISSING region or an unparseable span: raw text, diffed as lines.
+    Opaque { text: StrId },
+}
+
+enum CstChild { Inline(CstNode), Anchor(Hash) }
+
+enum Trivia { Whitespace(StrId), Comment(StrId) }
+```
+
+**Granularity of objects.** Storing every token as its own object would cost about one object per token, which is too many. Instead, each **anchor** subtree (§3.3) is one `NodeObject`. Its non-anchor descendants are serialized inline, and its child anchors are referenced by hash. This gives git-tree-like sharing: editing one function body rewrites only that anchor's object and the chain of anchor objects above it.
+
+**Hashes.**
+- `content_hash` = BLAKE3 over kind, token text *and* trivia. It is the object address, so any byte change changes it.
+- `shape_hash` = xxh3 over kind and token text, with trivia excluded. Used by the matcher and blame, so that reformatting and comment-only edits can be told apart from code changes.
+
+**Relationship to `AstFile`.** `AstFile` is extended rather than replaced. `nodes` stays named-only. A side table `tokens` lists every leaf (named or anonymous) in document order, with its owning named node, its text and its leading text. A `trailing` field holds the bytes after the last token, and `render_source` concatenates them. `nimt-store` builds `NodeObject`s from an `AstFile` and renders them back. Existing consumers (search, diff, the NAPI bindings, the web UI) keep working unchanged.
+
+### 3.3 Anchors and stable node identity
+
+Diffs, merges and blame operate on **anchors**. With the 2026-11-28 decision, anchors include **statements inside bodies**:
+
+- Declarations: function, class, method, field, interface, type alias, enum, import, export, object-literal property.
+- Statements: every statement in a statement list (`statement_block`, class body, program, module body), including nested blocks inside `if`/`for`/`while`/`try`.
+- Not anchors: expressions and sub-statement fragments. Changes there show up as a token-level `Update` of the enclosing statement anchor.
+
+Each language lists its anchor kinds in its `LanguageSpec` (§5).
 
 ```rust
 struct NodeId(u64);             // stable for the lifetime of a logical node
@@ -86,48 +125,58 @@ struct FileIdentities {
 
 struct AnchorEntry {
     id: NodeId,
-    node_idx: u32,              // index into this version's AstFile
-    content_hash: u64,          // existing subtree_hash, extended to cover token text
-    parent: Option<NodeId>,     // enclosing anchor (method -> class)
+    object: Hash,               // the anchor's NodeObject
+    shape_hash: u64,
+    parent: Option<NodeId>,     // enclosing anchor (statement -> function -> class)
 }
 ```
 
-NodeIds are assigned when an anchor first appears and are carried forward by the matcher (§4.2). Rename, move, signature change and move-between-files all keep the same `NodeId`, and that is what makes symbol-level blame and history cheap.
+NodeIds are assigned when an anchor first appears and are carried forward by the matcher (§4.2). Rename, move, signature change and move-between-files all keep the same `NodeId`.
 
-### 3.3 Edits (extends `nimt_diff::Edit`)
+**Size of identity maps.** Statement-level anchors give roughly 5–20× more entries than declaration-level ones. To keep this in check:
+- `identities` is stored **as a delta** against the parent Change, listing only anchors that were added, removed or re-pointed. An unchanged subtree is inherited along with its hash.
+- A full map is checkpointed every N changes (default 64) so lookups stay bounded.
+
+### 3.4 Edits (extends `nimt_diff::Edit`)
 
 ```rust
 enum Edit {
     Insert  { id: NodeId, parent: Option<NodeId>, after: Option<NodeId> },
     Delete  { id: NodeId },
-    Update  { id: NodeId, inner: Vec<SpanChange> },        // body changed
+    Update  { id: NodeId, tokens: Vec<TokenChange>, trivia_only: bool },
     Rename  { id: NodeId, old: String, new: String },
     Move    { id: NodeId, new_parent: Option<NodeId>, after: Option<NodeId>, new_path: Option<PathId> },
-    Opaque  { region: ByteRange, text_hunks: Vec<TextHunk> },  // unparseable fallback
+    Opaque  { id: NodeId, text_hunks: Vec<TextHunk> },   // inside an Opaque node
 }
 ```
 
-### 3.4 Required `nimt-core` changes
+`trivia_only` is set when `content_hash` changed but `shape_hash` did not, meaning a whitespace or comment edit.
 
-- **Hash covers token text.** Today `compute_subtree_hash` ignores anonymous tokens, so `a + b` and `a - b` hash the same. Fold in each anonymous child's kind (and leaf text) while building the tree. Comments are hashed separately (`trivia_hash`), so a comment-only change counts as `Update`, not as nothing.
-- **Error flag.** Set `flags & FLAG_ERROR` on `ERROR`/`MISSING` nodes and propagate it to the enclosing anchor.
-- **Anchor flag.** `flags & FLAG_ANCHOR` is set from the `LanguageSpec`.
+### 3.5 Required `nimt-core` changes
+
+- **Lossless parse.** Emit anonymous tokens and attach whitespace and comment trivia. Add `render(&AstFile) -> Vec<u8>` and a round-trip test over a fixture corpus.
+- **Two hashes.** `content_hash` (BLAKE3, trivia included) and `shape_hash` (xxh3, trivia excluded) replace `subtree_hash`.
+- **Flags.** `FLAG_NAMED`, `FLAG_ERROR` (on `ERROR`/`MISSING`, propagated to the enclosing anchor), `FLAG_ANCHOR` (from the `LanguageSpec`).
 - **Incremental reparse.** `parse_incremental(old_tree, edits)`, so the editor can reparse on every keystroke. Today's `parse` throws away the tree-sitter `Tree`.
+- **Format version bump.** `FORMAT_VERSION` goes to 2. Readers of v1 files stay supported for the web UI.
 
 ---
 
 ## 4. VCS algorithms
 
 ### 4.1 Snapshot (commit)
-Working copy → for each changed file: store Blob → parse → build anchors → match against parent's anchors → assign NodeIds → compute `Edit`s → write Change. Unchanged files reuse the parent's Blob and identities through their hashes, so nothing is reparsed.
+Working copy → for each changed file: parse to CST → check the round-trip → build anchor `NodeObject`s, bottom-up, writing only hashes not already in the store → match against the parent's anchors → assign NodeIds → compute `Edit`s → write the File, Tree and Change objects. Unchanged files are skipped using an mtime+size cache, so nothing is reparsed.
 
 ### 4.2 Matcher (replaces greedy match)
-Applied per container (file root or anchor parent), top-down, in this order:
+Applied per container (file root or parent anchor), top-down, in this order:
 1. **Exact hash.** Same `content_hash` → same NodeId (handles pure moves and reorders).
-2. **Same kind + name** under the matched parent → same NodeId, then `Update` if the hash differs.
-3. **Rename.** Same kind, different name, body similarity ≥ 0.8 (dice coefficient over descendant hashes, as in GumTree's bottom-up phase) → `Rename`.
-4. **Cross-container / cross-file move.** Unmatched deletes against unmatched inserts in the whole change, by hash and then by similarity → `Move`.
-5. Whatever is left → `Insert` / `Delete`.
+2. **Same shape.** Same `shape_hash` → same NodeId, recorded as `Update { trivia_only: true }`.
+3. **Same kind + name** under the matched parent → same NodeId, then `Update` if the hash differs. Nameless statement anchors use *position among unmatched siblings of the same kind* instead of a name.
+4. **Rename / similar.** Same kind, body similarity ≥ 0.8 (dice coefficient over descendant shape hashes, as in GumTree's bottom-up phase) → `Rename`, or an `Update` for nameless statements.
+5. **Cross-container / cross-file move.** Unmatched deletes against unmatched inserts in the whole change, by hash and then by similarity → `Move`.
+6. Whatever is left → `Insert` / `Delete`.
+
+Matching is pruned top-down: an anchor whose `content_hash` matches its parent version's is skipped along with its whole subtree.
 
 ### 4.3 Three-way merge
 Anchors are aligned by NodeId across base / ours / theirs:
@@ -136,18 +185,20 @@ Anchors are aligned by NodeId across base / ours / theirs:
 |---|---|---|
 | unchanged | X | take X |
 | X | X (same hash) | take X |
-| Update | Update | recurse into child anchors. If none or leaf-level, try **text diff3 within the anchor's span**. If that still overlaps → `Conflict` |
-| Rename a→b | Update body | rename *and* new body (splice) |
+| Update | Update | recurse into child anchors. At a leaf statement, merge the **token sequences** (token-level diff3). If tokens still overlap → `Conflict` |
+| trivia-only | Update | take the code change and re-apply ours' trivia where the tokens still align |
+| Rename a→b | Update body | rename *and* new body |
 | Delete | Update | `Conflict` (delete/modify) |
 | Insert | Insert in same container | keep both; order by `after` pointers, ties by ours-first |
+| Opaque | Opaque | line diff3 on the text |
 
-Output text is assembled by walking the merged anchor list and splicing each anchor's source span from whichever side won, with inter-anchor trivia taken from ours. `Conflict` nodes are stored *in the commit* (jj-style first-class conflicts). The editor renders them as structural conflict widgets rather than `<<<<<<<` markers. Markers are written to disk only when exporting to git.
+The merged CST is rendered by concatenating leaves, so the output is exact without splicing or a printer. `Conflict` nodes are stored *in the commit* as a CST node holding the base, ours and theirs children (jj-style first-class conflicts). The editor renders them as structural conflict widgets. Markers are written to disk only when the working copy is materialized for an external tool or exported to git.
 
 ### 4.4 Blame / history
-`blame(NodeId)` walks Changes backwards, following that NodeId's `Edit`s, which is O(changes that touched it) with no re-diffing. `history(symbol)` resolves name → NodeId at HEAD, then does the same walk. Reformatting a file produces `Update`s only where token hashes change, and whitespace-only changes produce **zero edits**.
+`blame(NodeId)` walks Changes backwards, following that NodeId's `Edit`s, which is O(changes that touched it) with no re-diffing. `history(symbol)` resolves name → NodeId at HEAD, then does the same walk. With statement anchors, blame is per statement, and a `trivia_only` update can be hidden with a flag (`--ignore-format`).
 
 ### 4.5 Working copy and op log
-As in jj, the working copy is itself a Change that is auto-amended on save. An **operation log** (`.nimt/oplog`) records every ref/working-copy mutation, which gives `nimt undo`.
+As in jj, the working copy is itself a Change that is auto-amended on save. An **operation log** (`.nimt/oplog`) records every ref/working-copy mutation, which gives `nimt undo`. The files on disk are the rendered CST.
 
 ---
 
@@ -158,20 +209,21 @@ struct LanguageSpec {
     id: u16,
     ts_language: tree_sitter::Language,
     extensions: &'static [&'static str],
-    anchor_kinds: &'static [&'static str],
-    name_field: &'static str,                 // usually "name"
-    highlight_query: &'static str,            // tree-sitter highlights.scm
+    decl_anchor_kinds: &'static [&'static str],
+    stmt_container_kinds: &'static [&'static str],  // children of these are statement anchors
+    name_field: &'static str,                        // usually "name"
+    highlight_query: &'static str,                   // tree-sitter highlights.scm
 }
 ```
 
-The `Language` enum is replaced by a registry of these specs. Phase 1 covers TS/TSX (existing) and adds Rust (dogfooding: the repo versions itself). Any file without a spec is a whole-file `Opaque` that diffs as text and still merges via diff3.
+The `Language` enum is replaced by a registry of these specs. Phase 1 covers TS/TSX (existing) and adds Rust (dogfooding: the repo versions itself). Any file without a spec is `FileObject::Opaque`, which diffs as text and still merges via diff3.
 
 ---
 
 ## 6. Git interop
 
-- **`nimt vcs import <git-repo>`**: replay git history into Changes (blob reuse is 1:1, and identities are computed during replay). This doubles as the benchmark corpus.
-- **`nimt vcs export`**: write Changes back as git commits, with conflicts rendered as markers, so pushing to GitHub works.
+- **`nimt vcs import <git-repo>`**: replay git history into Changes, parsing each blob into a CST and computing identities during replay. This doubles as the benchmark corpus and as the round-trip test at scale.
+- **`nimt vcs export`**: write Changes back as git commits (rendered bytes, with conflicts as markers), so pushing to GitHub works.
 - Using jj-lib directly as the backend (README §8) was considered. It's deferred because its library API is unstable and large. Instead, the `ChangeObject` model copies jj's concepts (change ids, auto-committed working copy, first-class conflicts, op log), so a later move onto jj-lib is mostly mechanical.
 
 ---
@@ -187,18 +239,18 @@ The `Language` enum is replaced by a registry of these specs. Phase 1 covers TS/
 ```
 nimt-editor (gpui App)
 ├── Workspace          Entity: open buffers, project tree, active Change
-├── Buffer             Entity: Rope (ropey) + tree_sitter::Tree + AstFile cache + undo stack
+├── Buffer             Entity: Rope (ropey) + tree_sitter::Tree + CST cache + undo stack
 │     edit() → incremental reparse (<1ms typical) → re-anchor → emit BufferEvent
 ├── EditorView         Render: lines → StyledText runs from highlight query,
 │                      cursor/selection, gutter (structural diff markers vs HEAD)
-├── OutlinePanel       anchors as a tree (identity + kind), click to jump
+├── OutlinePanel       declaration anchors as a tree (identity + kind), click to jump
 ├── ChangesPanel       working Change: list of Edits ("~ fn parse", "→ moved validate")
 ├── HistoryPanel       blame/history for the anchor under the cursor
 ├── ConflictView       side-by-side anchor conflict, pick ours / theirs / both / edit
 └── nimt-store         (no UI) object store + VCS ops, shared with CLI
 ```
 
-gpui specifics: each panel is an `Entity<T>` implementing `Render`. Buffer changes are broadcast with `cx.emit` / `cx.subscribe`. Parsing and diffing for large files run in `cx.background_executor().spawn`, and results are applied back on the main thread. Text is laid out with gpui's `TextSystem` (`shape_line`), and only visible lines are shaped (`uniform_list` for the line viewport). gpui is pinned to a specific git rev of `zed-industries/zed` (or the crates.io `gpui` release if it's current enough at implementation time), because its API moves.
+gpui specifics: each panel is an `Entity<T>` implementing `Render`. Buffer changes are broadcast with `cx.emit` / `cx.subscribe`. Parsing and diffing for large files run in `cx.background_executor().spawn`, and results are applied back on the main thread. Text is laid out with gpui's `TextSystem` (`shape_line`), and only visible lines are shaped (`uniform_list` for the line viewport). **gpui is pinned to the crates.io release `gpui = "0.2.2"`** (decided 2026-11-28). Xcode and the Metal toolchain are required on macOS.
 
 ### 7.3 Features by priority
 
@@ -207,7 +259,7 @@ gpui specifics: each panel is an `Entity<T>` implementing `Render`. Buffer chang
 | 0 | Open/edit/save a file, cursor, selection, scroll, undo | Rope + gpui text |
 | 0 | Syntax highlighting from highlight queries | tree-sitter |
 | 0 | Gutter: anchors changed vs HEAD (added/updated/moved) | matcher §4.2 |
-| 1 | Expand/shrink selection to parent/child node (`alt-↑/↓`) | AstFile parent/child |
+| 1 | Expand/shrink selection to parent/child node (`alt-↑/↓`) | CST parent/child |
 | 1 | Outline panel, go-to-symbol | `search` |
 | 1 | Changes panel, commit, describe | nimt-store |
 | 2 | Symbol history and blame for anchor under cursor | §4.4 |
@@ -221,30 +273,41 @@ gpui specifics: each panel is an `Entity<T>` implementing `Render`. Buffer chang
 
 | Crate | New / existing | Responsibility |
 |---|---|---|
-| `nimt-core` | existing, extended | Parser, `AstFile`, `LanguageSpec` registry, anchors, flags, incremental parse |
-| `nimt-diff` | existing, extended | Matcher (§4.2), `Edit` v2, three-way merge (§4.3) |
-| `nimt-store` | **new** | Object store, Changes, refs, op log, snapshot, blame, git import/export |
+| `nimt-core` | existing, extended | Lossless parser, `AstFile` v2, `render`, `LanguageSpec` registry, anchors, flags, incremental parse |
+| `nimt-diff` | existing, extended | Matcher (§4.2), `Edit` v2, token-level three-way merge (§4.3) |
+| `nimt-store` | **new** | Object store, CST `NodeObject`s, Changes, refs, op log, snapshot, blame, git import/export |
 | `nimt-cli` | existing, extended | `nimt vcs init/status/commit/log/diff/merge/blame/import` |
 | `nimt-editor` | **new** (binary) | gpui app; depends on core/diff/store |
-| `nimt-napi`, `ui/` | existing | Untouched. The web UI keeps working as a viewer |
+| `nimt-napi`, `ui/` | existing | Keep working on the named-only view of `AstFile`. The web UI stays a viewer |
 
 ---
 
 ## 9. Phasing (thin end-to-end slice first)
 
-**Slice 0 (thin slice):** `nimt-store` with Blob/Tree/Change and no identities → `nimt vcs init/commit/log` → `nimt-editor` opens a file with highlighting and saves it, and the gutter shows the existing `nimt_diff::diff` against HEAD. This proves gpui, the store and the parser fit together.
+Option B puts the lossless CST on the critical path, so it moves into Slice 0.
 
-1. **Identity:** core hash/flag fixes (§3.4), anchors, matcher, NodeIds, `Edit` v2, `nimt vcs diff`.
-2. **History:** stored edits, blame/history, plus the editor's History panel and outline.
-3. **Merge:** three-way merge, conflict objects, ConflictView, git export.
+**Slice 0 (thin slice):**
+1. `nimt-core`: lossless parse plus `render`, with a round-trip test over the repo's own TS fixtures.
+2. `nimt-store`: `File`/`Tree`/`Change` objects, with each file stored as a CST `NodeObject` DAG and no identities yet → `nimt vcs init/commit/log/cat`, where `cat` renders a file from the store.
+3. `nimt-editor`: opens a file with highlighting and saves it, and the gutter shows the existing `nimt_diff::diff` against HEAD.
+
+This proves the lossless CST, the store, gpui and the parser fit together.
+
+1. **Identity:** two hashes, flags, statement + declaration anchors, matcher, NodeIds with delta identity maps, `Edit` v2, `nimt vcs diff`.
+2. **History:** stored edits, blame/history (`--ignore-format`), plus the editor's History panel and outline.
+3. **Merge:** token-level three-way merge, conflict nodes, ConflictView, git export.
 4. **Editor depth:** structural selection and commands with intent capture, incremental parse, Rust `LanguageSpec`.
-5. **Scale:** git import of a real repo (benchmarks against git), packfiles.
+5. **Scale:** git import of a real repo (benchmarks against git: store size, commit time, identity map size), packfiles.
 
 ---
 
-## 10. Open questions
+## 10. Decisions (2026-11-28)
 
-1. **Option C vs B.** Is "text is stored, the AST is versioned metadata" AST-native enough for the project's goals, or should Phase 1 go straight to a lossless CST (B)?
-2. **Standalone store vs git/jj overlay.** This draft proposes a standalone `.nimt/` store with git import/export. The README's hybrid alternative (`.git/ast/` sidecar) is cheaper but can't hold first-class conflicts or intent edits.
-3. **Anchor granularity.** Should statements inside function bodies be anchors? That gives finer merges but makes the identity maps larger.
-4. **gpui pinning.** Track Zed's main branch or a crates.io release? Either way the Zed toolchain (macOS: Xcode + Metal) is needed.
+1. **Source of truth: B, lossless CST.** Text is rendered from the tree and checked on every snapshot.
+2. **Store: standalone `.nimt/`**, with git import/export. It can hold first-class conflicts and intent edits.
+3. **Anchor granularity: declarations *and* statements inside bodies.** Identity maps are stored as deltas to keep them small (§3.3).
+4. **gpui: crates.io `gpui = "0.2.2"`.**
+
+### Remaining open questions
+- Trivia attachment: should a comment on its own line before a declaration belong to that declaration (so it moves with it) instead of being leading trivia of its first token? The proposal is yes for doc comments, via a `LanguageSpec` rule.
+- Checkpoint interval for full identity maps (default 64): tune it in Phase 5 from real-repo numbers.

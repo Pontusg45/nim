@@ -5,6 +5,7 @@ pub mod load;
 pub mod parser;
 pub mod render;
 pub mod search;
+pub mod source;
 
 pub use error::Error;
 pub use language::Language;
