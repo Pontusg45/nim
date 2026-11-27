@@ -18,22 +18,17 @@ fn load_head(file: &Path) -> Option<Option<String>> {
     };
     let repo = Repo::open(&parent).ok()?;
     let warn = |what: &str| eprintln!("nimt-editor: no gutter: {what}");
-    let abs = match std::fs::canonicalize(&parent) {
-        Ok(p) => p.join(file.file_name()?),
+    let rel = match repo.rel_path(file) {
+        Ok(r) => r,
+        Err(nimt_store::Error::OutsideRepo(_)) => {
+            warn("file is outside the repository root");
+            return None;
+        }
         Err(e) => {
-            warn(&format!("cannot resolve {}: {e}", parent.display()));
+            warn(&format!("cannot resolve {}: {e}", file.display()));
             return None;
         }
     };
-    let Ok(rel) = abs.strip_prefix(repo.root()) else {
-        warn("file is outside the repository root");
-        return None;
-    };
-    let rel = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
     match repo.read_file(None, &rel) {
         Ok(None) => Some(None),
         Ok(Some(bytes)) => match String::from_utf8(bytes) {

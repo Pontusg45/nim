@@ -202,16 +202,49 @@ fn hash_rejects_plus_prefix() {
 }
 
 #[test]
-fn nested_nimt_included_root_nimt_skipped() {
+fn nested_nimt_and_git_skipped() {
     let d = TempDir::new().unwrap();
     let r = Repo::init(d.path()).unwrap();
     w(d.path(), "sub/.nimt/x.txt", "x");
     w(d.path(), "sub/.git/y.txt", "y");
     w(d.path(), "a.txt", "a");
     r.commit("m", "me").unwrap();
-    assert!(has_path(d.path(), &r, "sub/.nimt/x.txt"));
+    assert!(!has_path(d.path(), &r, "sub/.nimt"));
     assert!(!has_path(d.path(), &r, "sub/.git"));
     assert!(!has_path(d.path(), &r, ".nimt"));
+}
+
+#[test]
+fn init_inside_existing_repo_errors() {
+    let d = TempDir::new().unwrap();
+    Repo::init(d.path()).unwrap();
+    fs::create_dir_all(d.path().join("sub")).unwrap();
+    assert!(matches!(Repo::init(&d.path().join("sub")), Err(Error::AlreadyARepo(_))));
+}
+
+#[test]
+fn parent_gitignore_does_not_apply() {
+    let d = TempDir::new().unwrap();
+    w(d.path(), ".gitignore", "*.ts\n");
+    fs::create_dir_all(d.path().join("repo")).unwrap();
+    let r = Repo::init(&d.path().join("repo")).unwrap();
+    w(&d.path().join("repo"), "a.ts", TS);
+    r.commit("m", "me").unwrap();
+    assert!(has_path(&d.path().join("repo"), &r, "a.ts"));
+}
+
+#[test]
+fn rel_path_cases() {
+    let d = TempDir::new().unwrap();
+    let r = Repo::init(d.path()).unwrap();
+    let root = r.root().to_path_buf();
+    assert_eq!(r.rel_path(&root.join("a/b.ts")).unwrap(), "a/b.ts");
+    assert_eq!(r.rel_path(&root.join("a/../c.ts")).unwrap(), "c.ts");
+    assert_eq!(r.rel_path(&root.join("a/./b")).unwrap(), "a/b");
+    assert!(matches!(r.rel_path(&root.join("../x")), Err(Error::OutsideRepo(_))));
+    assert!(matches!(r.rel_path(Path::new("/definitely/elsewhere")), Err(Error::OutsideRepo(_))));
+    // non-canonical absolute path (e.g. /var vs /private/var) resolves via parent
+    assert_eq!(r.rel_path(&d.path().join("f.ts")).unwrap(), "f.ts");
 }
 
 #[cfg(unix)]

@@ -17,6 +17,10 @@ pub enum Error {
     AlreadyARepo(PathBuf),
     #[error("path is not valid UTF-8: {}", .0.display())]
     NonUtf8Path(PathBuf),
+    #[error("path is outside the repository: {}", .0.display())]
+    OutsideRepo(PathBuf),
+    #[error("corrupt object: {0}")]
+    CorruptObject(Hash),
     #[error("nothing to commit")]
     NothingToCommit,
     #[error("unknown revision: {0}")]

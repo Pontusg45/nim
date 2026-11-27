@@ -29,7 +29,7 @@ impl Repo {
     pub fn init(root: &Path) -> Result<Repo> {
         let root = fs::canonicalize(root)?;
         let nimt = root.join(DIR);
-        if nimt.exists() {
+        if root.ancestors().any(|a| a.join(DIR).exists()) {
             return Err(Error::AlreadyARepo(root));
         }
         fs::create_dir_all(nimt.join("objects"))?;
@@ -54,6 +54,43 @@ impl Repo {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Convert an absolute or cwd-relative path into a repo-relative,
+    /// `/`-separated string. `..` is resolved lexically.
+    pub fn rel_path(&self, path: &Path) -> Result<String> {
+        let outside = || Error::OutsideRepo(path.to_path_buf());
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            fs::canonicalize(std::env::current_dir()?)?.join(path)
+        };
+        let mut norm = PathBuf::new();
+        for c in abs.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    norm.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => norm.push(other.as_os_str()),
+            }
+        }
+        let rel = match norm.strip_prefix(&self.root) {
+            Ok(r) => r.to_path_buf(),
+            Err(_) => {
+                // Absolute path through a symlinked parent: canonicalize the parent.
+                let (Some(parent), Some(name)) = (norm.parent(), norm.file_name()) else {
+                    return Err(outside());
+                };
+                let canon = fs::canonicalize(parent).map_err(|_| outside())?.join(name);
+                canon.strip_prefix(&self.root).map_err(|_| outside())?.to_path_buf()
+            }
+        };
+        let mut parts = Vec::new();
+        for c in rel.components() {
+            parts.push(c.as_os_str().to_str().ok_or_else(|| Error::NonUtf8Path(path.to_path_buf()))?);
+        }
+        Ok(parts.join("/"))
     }
 
     pub fn store(&self) -> &Store {
@@ -128,9 +165,11 @@ impl Repo {
             .git_global(false)
             .git_exclude(false)
             .require_git(false)
+            .parents(false)
+            .ignore(false)
             .filter_entry(|e| {
                 let n = e.file_name();
-                !(n == ".git" || (n == ".nimt" && e.depth() == 1))
+                n != ".git" && n != ".nimt"
             })
             .build();
         let mut top = Dir::default();

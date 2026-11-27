@@ -92,3 +92,38 @@ fn error_texts() {
         "not a nimt repository (or any parent): /x"
     );
 }
+
+fn sample() -> Object {
+    Object::Node(NodeObject { items: vec![CstItem::Close] })
+}
+
+fn obj_path(dir: &std::path::Path, h: &Hash) -> std::path::PathBuf {
+    let hex = h.to_string();
+    dir.join("objects").join(&hex[..2]).join(&hex[2..])
+}
+
+#[test]
+fn truncated_object_is_repaired_by_put() {
+    let d = tempfile::TempDir::new().unwrap();
+    let s = Store::open(d.path()).unwrap();
+    let h = s.put(&sample()).unwrap();
+    let p = obj_path(d.path(), &h);
+    let bytes = std::fs::read(&p).unwrap();
+    std::fs::write(&p, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(s.get(&h).is_err());
+    assert_eq!(s.put(&sample()).unwrap(), h);
+    assert_eq!(s.get(&h).unwrap(), sample());
+}
+
+#[test]
+fn tampered_object_is_corrupt() {
+    let d = tempfile::TempDir::new().unwrap();
+    let s = Store::open(d.path()).unwrap();
+    let h = s.put(&sample()).unwrap();
+    let other = bincode::serialize(&Object::Node(NodeObject { items: vec![] })).unwrap();
+    std::fs::write(obj_path(d.path(), &h), zstd::encode_all(&other[..], 3).unwrap()).unwrap();
+    assert!(matches!(s.get(&h), Err(Error::CorruptObject(_))));
+    // put repairs it
+    s.put(&sample()).unwrap();
+    assert_eq!(s.get(&h).unwrap(), sample());
+}

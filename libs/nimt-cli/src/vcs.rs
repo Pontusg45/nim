@@ -1,7 +1,7 @@
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
 use nimt_store::Repo;
 
@@ -54,7 +54,7 @@ pub fn run(m: &ArgMatches) -> Result<()> {
             let path = sub.get_one::<String>("path").unwrap();
             let rev_name = sub.get_one::<String>("rev").map(String::as_str).unwrap_or("HEAD");
             let rev = repo.resolve(rev_name)?;
-            let rel = repo_relative(repo.root(), &cwd, path)?;
+            let rel = repo.rel_path(Path::new(path))?;
             let bytes = repo
                 .read_file(Some(rev), &rel)?
                 .with_context(|| format!("path not found at {rev_name}: {path}"))?;
@@ -69,31 +69,4 @@ pub fn run(m: &ArgMatches) -> Result<()> {
 
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
-}
-
-/// Turn a path given relative to `cwd` into a `/`-separated path relative to `root`.
-/// Resolved lexically so files absent from the working copy can still be read from history.
-fn repo_relative(root: &Path, cwd: &Path, path: &str) -> Result<String> {
-    let cwd = std::fs::canonicalize(cwd)?;
-    let mut abs = PathBuf::new();
-    for c in cwd.join(path).components() {
-        match c {
-            Component::ParentDir => {
-                abs.pop();
-            }
-            Component::CurDir => {}
-            other => abs.push(other.as_os_str()),
-        }
-    }
-    let rel = abs
-        .strip_prefix(root)
-        .map_err(|_| anyhow::anyhow!("path is outside the repository: {path}"))?;
-    let mut parts = Vec::new();
-    for c in rel.components() {
-        match c.as_os_str().to_str() {
-            Some(s) => parts.push(s),
-            None => bail!("path is not valid UTF-8: {path}"),
-        }
-    }
-    Ok(parts.join("/"))
 }
