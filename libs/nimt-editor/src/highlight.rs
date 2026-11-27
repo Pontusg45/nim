@@ -1,0 +1,133 @@
+use nimt_core::Language;
+use std::ops::Range;
+use streaming_iterator::StreamingIterator;
+use tree_sitter::{Parser, Query, QueryCursor};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HighlightClass {
+    Keyword,
+    String,
+    Number,
+    Comment,
+    Function,
+    Type,
+    Property,
+    Constant,
+    Operator,
+    Punctuation,
+    Variable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightSpan {
+    pub range: Range<usize>,
+    pub class: HighlightClass,
+}
+
+pub struct Highlighter {
+    ts_lang: tree_sitter::Language,
+    query: Query,
+    classes: Vec<Option<HighlightClass>>,
+}
+
+fn class_for(name: &str) -> Option<HighlightClass> {
+    use HighlightClass::*;
+    Some(match name.split('.').next()? {
+        "keyword" => Keyword,
+        "string" => String,
+        "number" => Number,
+        "comment" => Comment,
+        "function" | "constructor" => Function,
+        "type" => Type,
+        "property" => Property,
+        "constant" => Constant,
+        "operator" => Operator,
+        "punctuation" => Punctuation,
+        "variable" => Variable,
+        _ => return None,
+    })
+}
+
+impl Highlighter {
+    /// Panics if the combined highlight query does not compile for the grammar.
+    pub fn new(lang: Language) -> Highlighter {
+        let ts_lang: tree_sitter::Language = match lang {
+            Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        };
+        let src = format!(
+            "{}\n{}",
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+            tree_sitter_javascript::HIGHLIGHT_QUERY
+        );
+        let query = Query::new(&ts_lang, &src)
+            .unwrap_or_else(|e| panic!("highlight query failed to compile for {lang:?}: {e}"));
+        let classes = query
+            .capture_names()
+            .iter()
+            .map(|n| class_for(n))
+            .collect();
+        Highlighter {
+            ts_lang,
+            query,
+            classes,
+        }
+    }
+
+    pub fn highlight(&self, source: &str) -> Vec<HighlightSpan> {
+        let mut parser = Parser::new();
+        if parser.set_language(&self.ts_lang).is_err() {
+            return Vec::new();
+        }
+        let Some(tree) = parser.parse(source, None) else {
+            return Vec::new();
+        };
+
+        // (start, end, pattern_index, class)
+        let mut raw: Vec<(usize, usize, usize, HighlightClass)> = Vec::new();
+        let mut cursor = QueryCursor::new();
+        let mut caps = cursor.captures(&self.query, tree.root_node(), source.as_bytes());
+        while let Some((m, idx)) = caps.next() {
+            let cap = m.captures[*idx];
+            let Some(class) = self.classes[cap.index as usize] else {
+                continue;
+            };
+            let r = cap.node.byte_range();
+            if r.start < r.end {
+                raw.push((r.start, r.end, m.pattern_index, class));
+            }
+        }
+
+        // Paint outer spans first, then inner ones over them; for identical
+        // ranges the earliest pattern is painted last and so wins.
+        raw.sort_by(|a, b| {
+            (b.1 - b.0)
+                .cmp(&(a.1 - a.0))
+                .then(b.2.cmp(&a.2))
+        });
+        let mut paint: Vec<Option<(usize, HighlightClass)>> = vec![None; source.len()];
+        for (id, (s, e, _, class)) in raw.iter().enumerate() {
+            for p in &mut paint[*s..*e] {
+                *p = Some((id, *class));
+            }
+        }
+
+        let mut out: Vec<HighlightSpan> = Vec::new();
+        let mut i = 0;
+        while i < paint.len() {
+            let Some((id, class)) = paint[i] else {
+                i += 1;
+                continue;
+            };
+            let start = i;
+            while i < paint.len() && paint[i].map(|p| p.0) == Some(id) {
+                i += 1;
+            }
+            out.push(HighlightSpan {
+                range: start..i,
+                class,
+            });
+        }
+        out
+    }
+}
