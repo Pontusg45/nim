@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 nimt-core.workspace = true
 nimt-diff.workspace = true
+nimt-store.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 git2.workspace = true
