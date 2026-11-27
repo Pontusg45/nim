@@ -39,6 +39,12 @@ impl Buffer {
         Ok(b)
     }
 
+    /// Attach a save path (used for files that do not exist yet).
+    pub fn with_path(mut self, path: &Path) -> Buffer {
+        self.path = Some(path.to_path_buf());
+        self
+    }
+
     pub fn save(&mut self) -> io::Result<()> {
         let path = self.path.as_ref().expect("Buffer::save without a path");
         std::fs::write(path, self.text())?;
