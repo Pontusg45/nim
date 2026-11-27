@@ -1,0 +1,16 @@
+[package]
+name = "nimt-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nimt-core.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+blake3.workspace = true
+zstd.workspace = true
+bincode.workspace = true
+ignore.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

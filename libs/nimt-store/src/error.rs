@@ -1,0 +1,28 @@
+use crate::hash::Hash;
+use std::path::PathBuf;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("encoding error: {0}")]
+    Encode(String),
+    #[error("missing object: {0}")]
+    MissingObject(Hash),
+    #[error("ast is not lossless")]
+    NotLossless,
+    #[error("not a nimt repository (or any parent): {}", .0.display())]
+    NotARepo(PathBuf),
+    #[error("already a nimt repository: {}", .0.display())]
+    AlreadyARepo(PathBuf),
+    #[error("nothing to commit")]
+    NothingToCommit,
+    #[error("unknown revision: {0}")]
+    UnknownRevision(String),
+    #[error("ambiguous revision: {0}")]
+    AmbiguousRevision(String),
+    #[error("object {hash} is not a {expected}")]
+    WrongObjectType { hash: Hash, expected: &'static str },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
