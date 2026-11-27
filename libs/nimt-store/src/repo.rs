@@ -130,7 +130,7 @@ impl Repo {
             .require_git(false)
             .filter_entry(|e| {
                 let n = e.file_name();
-                n != ".nimt" && n != ".git"
+                !(n == ".git" || (n == ".nimt" && e.depth() == 1))
             })
             .build();
         let mut top = Dir::default();
@@ -141,8 +141,15 @@ impl Repo {
                 continue; // dirs are implied by files; symlinks skipped
             }
             let rel = entry.path().strip_prefix(&self.root).expect("under root");
-            let comps: Vec<String> =
-                rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            let comps: Vec<String> = rel
+                .components()
+                .map(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| Error::NonUtf8Path(rel.to_path_buf()))
+                })
+                .collect::<Result<_>>()?;
             let rel_str = comps.join("/");
             let bytes = fs::read(entry.path())?;
             let fh = self.store_file(&rel_str, &bytes)?;
@@ -226,18 +233,8 @@ impl Repo {
         if rev.len() < 4 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(unknown());
         }
-        let rev_lc = rev.to_ascii_lowercase();
-        let matches: Vec<Hash> = self
-            .log()?
-            .into_iter()
-            .map(|(h, _)| h)
-            .filter(|h| h.to_string().starts_with(&rev_lc))
-            .collect();
-        match matches.len() {
-            0 => Err(unknown()),
-            1 => Ok(matches[0]),
-            _ => Err(Error::AmbiguousRevision(rev.to_string())),
-        }
+        let hashes: Vec<Hash> = self.log()?.into_iter().map(|(h, _)| h).collect();
+        match_prefix(&hashes, rev)
     }
 
     pub fn read_file(&self, rev: Option<Hash>, path: &str) -> Result<Option<Vec<u8>>> {
@@ -270,6 +267,37 @@ impl Repo {
             }
         }
         Ok(None)
+    }
+}
+
+/// Match a lowercase-insensitive hex prefix against candidate hashes.
+fn match_prefix(hashes: &[Hash], rev: &str) -> Result<Hash> {
+    let rev_lc = rev.to_ascii_lowercase();
+    let matches: Vec<Hash> =
+        hashes.iter().copied().filter(|h| h.to_string().starts_with(&rev_lc)).collect();
+    match matches.len() {
+        0 => Err(Error::UnknownRevision(rev.to_string())),
+        1 => Ok(matches[0]),
+        _ => Err(Error::AmbiguousRevision(rev.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_prefix() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        a[0] = 0xab;
+        a[1] = 0xcd;
+        b[0] = 0xab;
+        b[1] = 0xce;
+        let hs = [Hash(a), Hash(b)];
+        assert!(matches!(match_prefix(&hs, "abc"), Err(Error::AmbiguousRevision(_))));
+        assert_eq!(match_prefix(&hs, "abcd").unwrap(), Hash(a));
+        assert!(matches!(match_prefix(&hs, "ffff"), Err(Error::UnknownRevision(_))));
     }
 }
 

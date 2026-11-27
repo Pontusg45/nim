@@ -15,6 +15,8 @@ pub enum Error {
     NotARepo(PathBuf),
     #[error("already a nimt repository: {}", .0.display())]
     AlreadyARepo(PathBuf),
+    #[error("path is not valid UTF-8: {}", .0.display())]
+    NonUtf8Path(PathBuf),
     #[error("nothing to commit")]
     NothingToCommit,
     #[error("unknown revision: {0}")]

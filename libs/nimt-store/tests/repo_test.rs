@@ -180,3 +180,55 @@ fn resolve_prefix() {
     assert_eq!(r.resolve("HEAD").unwrap(), h);
     assert!(matches!(r.resolve("zzzz"), Err(Error::UnknownRevision(_))));
 }
+
+#[test]
+fn rejects_non_utf8_path() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = TempDir::new().unwrap();
+    let r = Repo::init(d.path()).unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+    // APFS may reject non-UTF-8 names; skip if the FS refuses.
+    if fs::write(d.path().join(name), "x").is_err() {
+        return;
+    }
+    assert!(matches!(r.commit("m", "me"), Err(Error::NonUtf8Path(_))));
+}
+
+#[test]
+fn hash_rejects_plus_prefix() {
+    let s = format!("+f{}", "0".repeat(62));
+    assert_eq!(s.len(), 64);
+    assert!(s.parse::<Hash>().is_err());
+}
+
+#[test]
+fn nested_nimt_included_root_nimt_skipped() {
+    let d = TempDir::new().unwrap();
+    let r = Repo::init(d.path()).unwrap();
+    w(d.path(), "sub/.nimt/x.txt", "x");
+    w(d.path(), "sub/.git/y.txt", "y");
+    w(d.path(), "a.txt", "a");
+    r.commit("m", "me").unwrap();
+    assert!(has_path(d.path(), &r, "sub/.nimt/x.txt"));
+    assert!(!has_path(d.path(), &r, "sub/.git"));
+    assert!(!has_path(d.path(), &r, ".nimt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_bit_recorded() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = TempDir::new().unwrap();
+    let r = Repo::init(d.path()).unwrap();
+    w(d.path(), "run.sh", "#!/bin/sh\n");
+    w(d.path(), "plain.txt", "p");
+    fs::set_permissions(d.path().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(d.path().join("plain.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    r.commit("m", "me").unwrap();
+    let store = Store::open(&d.path().join(".nimt")).unwrap();
+    let (_, ch) = r.log().unwrap().remove(0);
+    let Object::Tree(t) = store.get(&ch.root_tree).unwrap() else { panic!() };
+    let ex = |n: &str| t.entries.iter().find(|e| e.name == n).unwrap().executable;
+    assert!(ex("run.sh"));
+    assert!(!ex("plain.txt"));
+}
