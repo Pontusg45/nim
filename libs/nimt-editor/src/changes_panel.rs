@@ -57,6 +57,10 @@ impl ChangesPanel {
         }
     }
 
+    pub fn root(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
+    }
+
     pub fn files(&self) -> &[ChangedFile] {
         &self.files
     }

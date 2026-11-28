@@ -2,6 +2,8 @@
 
 use crate::buffer::Buffer;
 use crate::theme;
+use crate::file_tree::{FileTree, OpenTreeFile};
+use crate::project_search::{CloseSearch, OpenAt, ProjectSearch};
 use crate::fuzzy::{list_files, rank};
 use crate::recent;
 use crate::changes_panel::{ChangesPanel, Committed, OpenChanged};
@@ -21,7 +23,8 @@ actions!(
     nimt_workspace,
     [
         OpenFile, CloseTab, NextTab, PrevTab, QuickOpen, SwitcherUp, SwitcherDown,
-        SwitcherConfirm, SwitcherCancel, SwitcherBackspace, GotoLine, GotoSymbol
+        SwitcherConfirm, SwitcherCancel, SwitcherBackspace, GotoLine, GotoSymbol,
+        ToggleFileTree, FindInProject
     ]
 );
 
@@ -155,6 +158,10 @@ pub struct Workspace {
     want_focus: FocusTarget,
     recent_file: Option<PathBuf>,
     changes: Entity<ChangesPanel>,
+    tree: Entity<FileTree>,
+    tree_visible: bool,
+    search: Entity<ProjectSearch>,
+    search_open: bool,
     repo_info: Option<RepoInfo>,
     _subs: Vec<Subscription>,
     _poll: Option<gpui::Task<()>>,
@@ -164,7 +171,15 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let changes = cx.new(ChangesPanel::new);
+        let tree = cx.new(FileTree::new);
+        let search = cx.new(ProjectSearch::new);
         let subs = vec![
+            cx.subscribe(&tree, |ws: &mut Self, _, ev: &OpenTreeFile, cx| ws.open_path(&ev.0, cx)),
+            cx.subscribe(&search, |ws: &mut Self, _, ev: &OpenAt, cx| {
+                ws.open_path(&ev.path, cx);
+                ws.with_active(cx, |v, cx| v.goto_line_col(ev.line, Some(ev.col), cx));
+            }),
+            cx.subscribe(&search, |ws: &mut Self, _, _: &CloseSearch, cx| ws.close_search(cx)),
             cx.subscribe(&changes, |ws: &mut Self, _, ev: &OpenChanged, cx| ws.open_path(&ev.0, cx)),
             cx.subscribe(&changes, |ws: &mut Self, _, _: &Committed, cx| ws.after_commit(cx)),
         ];
@@ -186,6 +201,10 @@ impl Workspace {
             want_focus: FocusTarget::Content,
             recent_file: recent::recent_file(),
             changes,
+            tree,
+            tree_visible: true,
+            search,
+            search_open: false,
             repo_info: None,
             _subs: subs,
             _poll: Some(poll),
@@ -292,6 +311,8 @@ impl Workspace {
         if ix < self.tabs.len() {
             self.active = ix;
             self.want_focus = FocusTarget::Content;
+            let path = self.tabs[ix].path.clone();
+            self.tree.update(cx, |t, cx| t.reveal(&path, cx));
             cx.notify();
         }
     }
@@ -396,6 +417,7 @@ impl Workspace {
         let mut sw = Switcher { mode: SwitchMode::Files, query: String::new(), selected: 0, results: Vec::new(), labels: Vec::new() };
         sw.results = rank("", &self.files, MAX_RESULTS);
         self.switcher = Some(sw);
+        self.search_open = false;
         window.focus(&self.switcher_focus);
         cx.notify();
     }
@@ -406,6 +428,7 @@ impl Workspace {
         }
         let sw = Switcher { mode: SwitchMode::Line, query: String::new(), selected: 0, results: Vec::new(), labels: Vec::new() };
         self.switcher = Some(sw);
+        self.search_open = false;
         window.focus(&self.switcher_focus);
         cx.notify();
     }
@@ -418,7 +441,28 @@ impl Workspace {
         let mut sw = Switcher { mode: SwitchMode::Symbol(offsets), query: String::new(), selected: 0, results: Vec::new(), labels };
         sw.results = rank_symbols("", &sw.labels, MAX_RESULTS);
         self.switcher = Some(sw);
+        self.search_open = false;
         window.focus(&self.switcher_focus);
+        cx.notify();
+    }
+
+    fn toggle_tree(&mut self, _: &ToggleFileTree, _: &mut Window, cx: &mut Context<Self>) {
+        self.tree_visible = !self.tree_visible;
+        cx.notify();
+    }
+
+    fn open_search(&mut self, _: &FindInProject, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone().or_else(|| std::env::current_dir().ok()) else { return };
+        self.switcher = None;
+        self.search.update(cx, |s, _| s.set_root(root));
+        self.search_open = true;
+        window.focus(&self.search.read(cx).focus);
+        cx.notify();
+    }
+
+    fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.search_open = false;
+        self.want_focus = FocusTarget::Content;
         cx.notify();
     }
 
@@ -561,7 +605,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let unsaved = self.tabs.iter().filter(|t| t.view.read(cx).is_dirty()).count();
         self.changes.update(cx, |c, cx| c.set_unsaved(unsaved, cx));
-        if matches!(self.want_focus, FocusTarget::Content) && self.switcher.is_none() {
+        if matches!(self.want_focus, FocusTarget::Content) && self.switcher.is_none() && !self.search_open {
             self.want_focus = FocusTarget::None;
             match self.tabs.get(self.active) {
                 Some(t) => window.focus(&t.view.focus_handle(cx)),
@@ -576,6 +620,17 @@ impl Render for Workspace {
                 }
             }));
         }
+        if let Some(r) = self.root.clone() {
+            self.tree.update(cx, |t, cx| t.set_root(r, cx));
+        }
+        let changed: std::collections::HashMap<PathBuf, char> = {
+            let c = self.changes.read(cx);
+            match c.root() {
+                Some(r) => c.files().iter().map(|f| (r.join(&f.path), f.status)).collect(),
+                None => Default::default(),
+            }
+        };
+        self.tree.update(cx, |t, cx| t.set_changed(changed, cx));
         let line_count = self.tabs.get(self.active).map_or(0, |t| t.view.read(cx).line_count());
         let title = match self.tabs.get(self.active) {
             Some(t) => {
@@ -680,6 +735,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::quick_open))
             .on_action(cx.listener(Self::goto_line))
             .on_action(cx.listener(Self::goto_symbol))
+            .on_action(cx.listener(Self::toggle_tree))
+            .on_action(cx.listener(Self::open_search))
             .on_action(cx.listener(Self::switcher_up))
             .on_action(cx.listener(Self::switcher_down))
             .on_action(cx.listener(Self::switcher_confirm))
@@ -692,9 +749,35 @@ impl Render for Workspace {
             .flex_col()
             .bg(rgb(theme::p().bg))
             .text_color(rgb(theme::p().fg))
-            .children(tab_bar)
-            .child(content)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .children((self.tree_visible && self.root.is_some()).then(|| {
+                        div()
+                            .flex_none()
+                            .w(px(240.))
+                            .h_full()
+                            .border_r_1()
+                            .border_color(rgb(theme::p().line))
+                            .child(self.tree.clone())
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .children(tab_bar)
+                            .child(content),
+                    ),
+            )
             .children(status_bar)
+            .children(self.search_open.then(|| self.search.clone()))
             .children(self.switcher.as_ref().map(|sw| self.render_switcher(sw, line_count)))
     }
 }

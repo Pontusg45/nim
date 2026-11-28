@@ -1,7 +1,9 @@
 pub mod buffer;
 pub mod changes;
 pub mod changes_panel;
+pub mod file_tree;
 pub mod find;
+pub mod project_search;
 pub mod goto;
 pub mod input;
 pub mod reload;

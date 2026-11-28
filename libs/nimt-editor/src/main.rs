@@ -2,6 +2,7 @@ use futures::StreamExt;
 use gpui::{px, size, App, AppContext, Application, Bounds, KeyBinding, WindowBounds, WindowOptions};
 use nimt_editor::recent::{most_recent_existing, recent_file, url_to_path};
 use nimt_editor::changes_panel::{CommitBackspace, CommitEnter, CommitPaste};
+use nimt_editor::project_search::*;
 use nimt_editor::view::*;
 use nimt_editor::workspace::*;
 use std::path::PathBuf;
@@ -97,6 +98,16 @@ fn main() {
             KeyBinding::new("enter", CommitEnter, Some("CommitMsg")),
             KeyBinding::new("backspace", CommitBackspace, Some("CommitMsg")),
             KeyBinding::new("cmd-v", CommitPaste, Some("CommitMsg")),
+            KeyBinding::new("cmd-shift-e", ToggleFileTree, None),
+            KeyBinding::new("cmd-b", ToggleFileTree, None),
+            KeyBinding::new("cmd-shift-f", FindInProject, None),
+            KeyBinding::new("up", SearchUp, Some("ProjectSearch")),
+            KeyBinding::new("down", SearchDown, Some("ProjectSearch")),
+            KeyBinding::new("enter", SearchConfirm, Some("ProjectSearch")),
+            KeyBinding::new("escape", SearchClose, Some("ProjectSearch")),
+            KeyBinding::new("backspace", SearchBackspace, Some("ProjectSearch")),
+            KeyBinding::new("cmd-alt-c", SearchToggleCase, Some("ProjectSearch")),
+            KeyBinding::new("cmd-v", SearchPaste, Some("ProjectSearch")),
             KeyBinding::new("up", SwitcherUp, Some("Switcher")),
             KeyBinding::new("down", SwitcherDown, Some("Switcher")),
             KeyBinding::new("enter", SwitcherConfirm, Some("Switcher")),
