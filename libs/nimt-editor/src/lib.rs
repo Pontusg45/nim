@@ -1,4 +1,5 @@
 pub mod buffer;
+pub mod conflicts;
 pub mod gutter;
 pub mod highlight;
 pub mod history_panel;

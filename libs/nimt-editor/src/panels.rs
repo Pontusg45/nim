@@ -1,7 +1,8 @@
-//! Outline and History side panels (spec §7.2).
+//! Outline, History and Conflicts side panels (spec §7.2).
 
 use gpui::{div, prelude::*, px, rgb, Context, EventEmitter, MouseButton, SharedString, Window};
 use nimt_core::Language;
+use crate::conflicts::{conflict_blocks, Choice, ConflictBlock};
 use crate::history_panel::{HistorySource, HistoryState};
 use crate::outline::{outline, OutlineItem};
 use nimt_store::HistoryOptions;
@@ -183,5 +184,109 @@ impl Render for HistoryPanel {
             .min_h_0()
             .child(div().flex().flex_row().justify_between().child(header("HISTORY")).child(toggle))
             .child(body)
+    }
+}
+
+/// Clicked a resolution button: replace conflict block `index` with `choice`.
+pub struct Resolve {
+    pub index: usize,
+    pub choice: Choice,
+}
+
+/// Conflict blocks of the buffer, side by side, with pick buttons (spec §7.2
+/// ConflictView). Hand edits are just typing in the buffer.
+pub struct ConflictPanel {
+    blocks: Vec<ConflictBlock>,
+}
+
+impl EventEmitter<JumpTo> for ConflictPanel {}
+impl EventEmitter<Resolve> for ConflictPanel {}
+
+impl ConflictPanel {
+    pub fn new() -> Self {
+        ConflictPanel { blocks: Vec::new() }
+    }
+
+    pub fn blocks(&self) -> &[ConflictBlock] {
+        &self.blocks
+    }
+
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let blocks = conflict_blocks(text);
+        if blocks != self.blocks {
+            if std::env::var_os("NIMT_EDITOR_TRACE").is_some() {
+                let lines: Vec<usize> = blocks.iter().map(|b| b.line + 1).collect();
+                eprintln!("conflicts: {} block(s) at lines {lines:?}", blocks.len());
+            }
+            self.blocks = blocks;
+            cx.notify();
+        }
+    }
+}
+
+impl Default for ConflictPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn side_column(title: &str, text: &str) -> gpui::Div {
+    let mut col = div().flex().flex_col().flex_1().min_w_0().overflow_hidden();
+    col = col.child(div().text_color(rgb(DIM)).child(SharedString::from(title.to_string())));
+    let body = if text.is_empty() { "(nothing)".to_string() } else { text.trim_end_matches('\n').to_string() };
+    for line in body.lines() {
+        col = col.child(div().whitespace_nowrap().text_color(rgb(FG)).child(SharedString::from(line.to_string())));
+    }
+    col
+}
+
+impl Render for ConflictPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div().id("conflicts").flex().flex_col().flex_1().overflow_y_scroll().px_2();
+        for (i, b) in self.blocks.iter().enumerate() {
+            let start = b.range.start;
+            let button = |label: &'static str, choice: Choice| {
+                div()
+                    .px_1()
+                    .border_1()
+                    .border_color(rgb(0x3e4451))
+                    .text_color(rgb(ACCENT))
+                    .hover(|s| s.bg(rgb(0x2c313a)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(Resolve { index: i, choice })))
+                    .child(label)
+            };
+            let title = div()
+                .text_color(rgb(0xe06c75))
+                .hover(|s| s.text_color(rgb(FG)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(JumpTo(start))))
+                .child(SharedString::from(format!("line {}", b.line + 1)));
+            list = list.child(
+                div()
+                    .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(title)
+                    .child(div().flex().flex_row().gap_2().child(side_column("ours", &b.ours)).child(side_column("theirs", &b.theirs)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .child(button("ours", Choice::Ours))
+                            .child(button("theirs", Choice::Theirs))
+                            .child(button("both", Choice::Both))
+                            .when(b.base.is_some(), |d| d.child(button("base", Choice::Base))),
+                    ),
+            );
+        }
+        let n = self.blocks.len();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(header(&format!("CONFLICTS ({n})")))
+            .child(list)
     }
 }

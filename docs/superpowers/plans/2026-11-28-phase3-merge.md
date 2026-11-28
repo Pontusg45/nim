@@ -99,3 +99,20 @@ enum ConflictSide { Anchor { object: Hash, ids: Vec<AnchorEntry> }, Text(String)
   Commit keeps a conflict while the file equals its marker rendering, errors
   on leftover `<<<<<<< ours` lines, and otherwise matches against the view.
   `nimt vcs status`.
+- Slice 3 done: `merge_lines` (line diff3) for text files, with per-hunk
+  conflicts. Error regions inside anchors merge as tokens (finer than lines).
+  Tests for move+edit and move vs delete.
+- Slice 4 done: `nimt vcs export` (nimt-cli `export.rs`).
+- Slice 5 done: editor `conflicts` module + `ConflictPanel` (shown above the
+  Outline when the buffer has marker blocks). In the running app the panel finds
+  the blocks (`NIMT_EDITOR_TRACE=1` prints `conflicts: N block(s)`); clicking
+  the buttons and the layout still need a manual check (no screen or keystroke
+  permissions for the agent).
+
+## Known limitations
+- After resolving, anchors that existed only inside theirs' conflict side get new ids.
+- `conflicted_files` loads every file object of HEAD on each commit (O(files)).
+- A trivia tie (both sides changed the same token's leading whitespace) takes ours, without a conflict.
+- Criss-cross merges use one merge base (no recursive merge base).
+- Export writes a placeholder email; nimt has no email field.
+- Exec-bit conflicts take ours.

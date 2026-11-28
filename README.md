@@ -127,8 +127,28 @@ nimt vcs history src/a.ts :42              # ... or to the statement on line 42
 Blame follows statements across moves (also between files); moving code does not count as changing it.
 Repositories made before stored edits (no `.nimt/format`) must be re-created with `nimt vcs init`.
 
-The editor (`cargo run -p nimt-editor -- <file>`) has an Outline panel (click to jump) and a History
-panel for the statement or declaration under the cursor, with an "ignore format" toggle.
+Branches are bookmarks; merges are three-way per statement and token:
+
+```bash
+nimt vcs bookmark topic              # create at HEAD (no name: list; -d: delete)
+nimt vcs checkout topic              # working copy + HEAD; topic becomes the active bookmark
+nimt vcs merge main                  # fast-forward, or a merge change with two parents
+nimt vcs status                      # changed files and unresolved conflicts
+nimt vcs export ../repo.git          # bookmarks -> git branches (incremental)
+```
+
+Edits to different statements, or to different tokens of one statement, merge cleanly; both sides
+inserting at the same place keeps both (ours first); a move on one side and an edit on the other
+gives both. Overlapping edits, delete vs modify and move vs move are conflicts. They are stored in
+the merge change (with ours' version in place) and written to the working copy as
+`<<<<<<< ours` / `||||||| base` / `=======` / `>>>>>>> theirs` markers. Committing the file with the
+markers removed resolves them; leftover markers are refused. Text files merge by line. Blame and
+history follow the side a merged statement came from.
+
+The editor (`cargo run -p nimt-editor -- <file>`) has an Outline panel (click to jump), a History
+panel for the statement or declaration under the cursor with an "ignore format" toggle, and, when
+the file has conflict markers, a Conflicts panel that shows ours and theirs side by side with
+ours / theirs / both / base buttons.
 
 ## Web UI
 

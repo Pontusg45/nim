@@ -5,7 +5,8 @@ use gpui::{
     Point, Render, ScrollStrategy, SharedString, StyledText, Subscription, UTF16Selection,
     UniformListScrollHandle, Window,
 };
-use crate::panels::{HistoryPanel, JumpTo, OutlinePanel};
+use crate::conflicts::{conflict_blocks, resolution};
+use crate::panels::{ConflictPanel, HistoryPanel, JumpTo, OutlinePanel, Resolve};
 use nimt_core::Language;
 use crate::buffer::Buffer;
 use crate::gutter::{gutter_marks, GutterMark, MarkKind};
@@ -47,6 +48,7 @@ pub struct EditorView {
     marks: Vec<GutterMark>,
     outline: Entity<OutlinePanel>,
     history: Entity<HistoryPanel>,
+    conflicts: Entity<ConflictPanel>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -76,10 +78,18 @@ impl EditorView {
     ) -> Self {
         let outline = cx.new(|_| OutlinePanel::new(lang));
         let history = cx.new(|_| HistoryPanel::new(&file));
-        let subs = vec![cx.subscribe(&outline, |this: &mut Self, _, ev: &JumpTo, cx| {
-            let off = ev.0.min(this.buffer.len());
-            this.move_to(off, false, cx);
-        })];
+        let conflicts = cx.new(|_| ConflictPanel::new());
+        let subs = vec![
+            cx.subscribe(&outline, |this: &mut Self, _, ev: &JumpTo, cx| {
+                let off = ev.0.min(this.buffer.len());
+                this.move_to(off, false, cx);
+            }),
+            cx.subscribe(&conflicts, |this: &mut Self, _, ev: &JumpTo, cx| {
+                let off = ev.0.min(this.buffer.len());
+                this.move_to(off, false, cx);
+            }),
+            cx.subscribe(&conflicts, |this: &mut Self, _, ev: &Resolve, cx| this.resolve_conflict(ev, cx)),
+        ];
         let name = file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -101,6 +111,7 @@ impl EditorView {
             marks: Vec::new(),
             outline,
             history,
+            conflicts,
             _subscriptions: subs,
         };
         v.recompute();
@@ -120,11 +131,28 @@ impl EditorView {
         &self.history
     }
 
+    pub fn conflict_panel(&self) -> &Entity<ConflictPanel> {
+        &self.conflicts
+    }
+
+    /// Replace a conflict block with the chosen side (one undoable edit).
+    fn resolve_conflict(&mut self, ev: &Resolve, cx: &mut Context<Self>) {
+        let text = self.buffer.text();
+        let blocks = conflict_blocks(&text);
+        let Some(b) = blocks.get(ev.index) else { return };
+        let r = resolution(b, &text, ev.choice);
+        if std::env::var_os("NIMT_EDITOR_TRACE").is_some() {
+            eprintln!("conflicts: resolve block {} ({:?}) at line {}", ev.index, ev.choice, b.line + 1);
+        }
+        self.edit(b.range.clone(), &r, cx);
+    }
+
     /// Push the buffer text to the side panels.
     fn text_changed(&mut self, cx: &mut Context<Self>) {
         let text = self.buffer.text();
         let cursor = self.cursor;
         self.outline.update(cx, |p, cx| p.set_text(&text, cx));
+        self.conflicts.update(cx, |p, cx| p.set_text(&text, cx));
         self.history.update(cx, |p, cx| {
             p.set_text(&text, cx);
             p.set_cursor(cursor, cx);
@@ -596,6 +624,7 @@ impl EntityInputHandler for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_conflicts = !self.conflicts.read(cx).blocks().is_empty();
         let title = format!(
             "{}{} \u{2014} nimt",
             if self.buffer.is_dirty() { "\u{2022} " } else { "" },
@@ -694,6 +723,18 @@ impl Render for EditorView {
                     .bg(rgb(0x21252b))
                     .text_size(px(12.))
                     .line_height(px(18.))
+                    .when(has_conflicts, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .h(gpui::relative(0.4))
+                                .min_h_0()
+                                .border_b_1()
+                                .border_color(rgb(0x2c313a))
+                                .child(self.conflicts.clone()),
+                        )
+                    })
                     .child(div().flex().flex_col().h(gpui::relative(0.4)).min_h_0().child(self.outline.clone()))
                     .child(
                         div()
