@@ -279,7 +279,16 @@ pub fn merge_change(files: &[MergeInput]) -> MergeResult {
             let f = sides.any(id).map_or(0, |a| a.path);
             grew |= whole.insert(f);
         }
+
         if !grew {
+            // A whole-file region replaces the anchor conflicts folded into it.
+            for &f in &whole {
+                let kind = conflicts
+                    .iter()
+                    .find(|(c, _)| matches!(c, Container::Anchor(id) if sides.any(id).is_some_and(|a| a.path == f)))
+                    .map_or(ConflictKind::Content, |(_, k)| *k);
+                conflicts.entry(Container::Root(f)).or_insert(kind);
+            }
             // Conflicts nested in another conflict's region are part of it.
             conflicts.retain(|c, _| match c {
                 Container::Anchor(id) => r.placed.contains_key(id) || !r.covered.contains(id),

@@ -43,11 +43,14 @@ pub fn export(repo: &Repo, target: &Path, bookmarks: &[String]) -> Result<Export
 
     let map_path = repo.root().join(".nimt").join("git-export");
     let mut map: HashMap<Hash, Oid> = HashMap::new();
+    // Every known mapping is kept in the file (other targets may use them).
+    let mut known: Vec<(Hash, Oid)> = Vec::new();
     if let Ok(s) = fs::read_to_string(&map_path) {
         for line in s.lines() {
             let mut it = line.split_whitespace();
             if let (Some(h), Some(o)) = (it.next(), it.next()) {
                 if let (Ok(h), Ok(o)) = (h.parse::<Hash>(), Oid::from_str(o)) {
+                    known.push((h, o));
                     // Only mappings whose commit exists in this target count.
                     if git.find_commit(o).is_ok() {
                         map.insert(h, o);
@@ -93,8 +96,10 @@ pub fn export(repo: &Repo, target: &Path, bookmarks: &[String]) -> Result<Export
         git.set_head(&format!("refs/heads/{name}"))?;
     }
 
-    let mut lines: Vec<String> = map.iter().map(|(h, o)| format!("{h} {o}")).collect();
+    let mut lines: Vec<String> =
+        known.iter().map(|(h, o)| format!("{h} {o}")).chain(map.iter().map(|(h, o)| format!("{h} {o}"))).collect();
     lines.sort();
+    lines.dedup();
     let tmp = map_path.with_file_name(format!("git-export.tmp-{}", std::process::id()));
     fs::write(&tmp, lines.join("\n") + "\n")?;
     fs::rename(&tmp, &map_path)?;

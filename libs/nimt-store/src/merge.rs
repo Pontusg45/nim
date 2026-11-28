@@ -375,6 +375,10 @@ impl Repo {
                     conflicted.insert(path.clone(), (m.text.clone().into_bytes(), cs));
                 }
                 result.insert(path.clone(), (Some(m.text.into_bytes()), exec));
+            } else if is_binary(&so.bytes) || is_binary(&st.bytes) {
+                // Markers would corrupt a binary file: keep ours and say so.
+                conflicts.push(format!("{path}: binary file changed on both sides; kept ours"));
+                result.insert(path.clone(), (so.bytes, so.exec));
             } else {
                 conflicts.push(format!("{path}: both sides changed the file"));
                 let view = so.bytes.clone().unwrap_or_default();
@@ -455,16 +459,25 @@ impl Repo {
             carried.insert(path, (marked, h));
         }
 
+        // Removals first, so a directory that became a file can be replaced.
+        for (path, (bytes, _)) in &result {
+            if bytes.is_none() {
+                self.remove_file(path)?;
+            }
+        }
         for (path, (bytes, exec)) in &result {
-            match bytes {
-                Some(b) => self.write_file(path, b, *exec)?,
-                None => self.remove_file(path)?,
+            if let Some(b) = bytes {
+                self.write_file(path, b, *exec)?;
             }
         }
         let (root_tree, files) = self.snapshot(&carried)?;
         let h = self.commit_snapshot(vec![head, *theirs], root_tree, &files, &preassigned, message, author)?;
         Ok(MergeOutcome::Merged { change: h, conflicts })
     }
+}
+
+fn is_binary(x: &Option<Vec<u8>>) -> bool {
+    x.as_deref().is_some_and(|b| b.contains(&0) || std::str::from_utf8(b).is_err())
 }
 
 /// Line diff3 when all three sides exist and are text.
@@ -482,6 +495,9 @@ fn check_bookmark_name(name: &str) -> Result<()> {
         && !name.ends_with('/')
         && !name.contains("..")
         && !name.contains("//")
+        && !name.contains("/.")
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b));
     if ok {
         Ok(())

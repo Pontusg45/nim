@@ -182,7 +182,7 @@ pub fn render_markers(view: &[u8], conflicts: &[Conflict]) -> Vec<u8> {
         }
         // Keep the region's leading whitespace up to its last newline outside
         // the markers, so they start a line.
-        let lead = leading_lines(&view[start..end]);
+        let lead = if c.id.is_some() { leading_lines(&view[start..end]) } else { 0 };
         out.extend_from_slice(&view[pos..start + lead]);
         if !out.is_empty() && out.last() != Some(&b'\n') {
             out.push(b'\n');
@@ -191,7 +191,9 @@ pub fn render_markers(view: &[u8], conflicts: &[Conflict]) -> Vec<u8> {
             out.extend_from_slice(marker.as_bytes());
             out.push(b'\n');
             if let Some(t) = text {
-                let t = &t[leading_lines(t)..];
+                // Anchor sides start with the anchor's leading whitespace; line
+                // and whole-file sides are kept as they are.
+                let t = if c.id.is_some() { &t[leading_lines(t)..] } else { &t[..] };
                 let t = t.strip_suffix(b"\n").unwrap_or(t);
                 if !t.is_empty() {
                     out.extend_from_slice(t);

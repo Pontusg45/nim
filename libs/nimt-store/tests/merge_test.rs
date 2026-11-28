@@ -228,3 +228,38 @@ fn blame_and_history_follow_the_second_parent() {
     let hist: Vec<Hash> = r.history(&m, f, opts).unwrap().into_iter().map(|e| e.change).collect();
     assert_eq!(hist, vec![o, base]);
 }
+
+#[test]
+fn file_deleted_vs_modified_is_reported() {
+    let d = TempDir::new().unwrap();
+    let r = Repo::init(d.path()).unwrap();
+    w(d.path(), "a.ts", BASE);
+    w(d.path(), "keep.txt", "k\n");
+    let base = r.commit("base", "t").unwrap();
+    r.set_bookmark("main", &base).unwrap();
+    r.set_bookmark("topic", &base).unwrap();
+    r.checkout("topic").unwrap();
+    fs::remove_file(d.path().join("a.ts")).unwrap();
+    let t = r.commit("t", "t").unwrap();
+    r.checkout("main").unwrap();
+    w(d.path(), "a.ts", &BASE.replace("2;", "20;"));
+    r.commit("o", "t").unwrap();
+    let MergeOutcome::Merged { change, conflicts } = r.merge(&t, "m", "t").unwrap() else { panic!() };
+    assert!(!conflicts.is_empty());
+    assert_eq!(r.conflicted_files(&change).unwrap().len(), 1);
+}
+
+#[test]
+fn binary_conflict_keeps_ours_without_markers() {
+    let (d, r, _o, t) = diverged(&[("x.bin", "\0\x02")], &[("x.bin", "\0\x03")]);
+    let MergeOutcome::Merged { conflicts, .. } = r.merge(&t, "m", "t").unwrap() else { panic!() };
+    assert_eq!(conflicts, vec!["x.bin: binary file changed on both sides; kept ours".to_string()]);
+    assert_eq!(fs::read(d.path().join("x.bin")).unwrap(), b"\0\x02");
+}
+
+#[test]
+fn text_hunk_keeps_blank_lines() {
+    let (d, r, _o, t) = diverged(&[("notes.txt", "A\n")], &[("notes.txt", "\nB\n")]);
+    r.merge(&t, "m", "t").unwrap();
+    assert_eq!(read(d.path(), "notes.txt"), "<<<<<<< ours\nA\n||||||| base\none\n=======\n\nB\n>>>>>>> theirs\n");
+}

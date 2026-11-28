@@ -103,6 +103,10 @@ enum ConflictSide { Anchor { object: Hash, ids: Vec<AnchorEntry> }, Text(String)
   conflicts. Error regions inside anchors merge as tokens (finer than lines).
   Tests for move+edit and move vs delete.
 - Slice 4 done: `nimt vcs export` (nimt-cli `export.rs`).
+- Final review fixes: a whole-file conflict from delete-vs-modify is reported;
+  binary files get no markers; text-hunk sides keep leading blank lines;
+  removals before writes; export keeps mappings for other targets; bookmark
+  names git rejects (`*.lock`, trailing `.`, `/.`) are refused.
 - Slice 5 done: editor `conflicts` module + `ConflictPanel` (shown above the
   Outline when the buffer has marker blocks). In the running app the panel finds
   the blocks (`NIMT_EDITOR_TRACE=1` prints `conflicts: N block(s)`); clicking
@@ -116,3 +120,10 @@ enum ConflictSide { Anchor { object: Hash, ids: Vec<AnchorEntry> }, Text(String)
 - Criss-cross merges use one merge base (no recursive merge base).
 - Export writes a placeholder email; nimt has no email field.
 - Exec-bit conflicts take ours.
+- Binary files changed on both sides keep ours and report it (no markers, not stored as a conflict).
+- Markers always start a line, so a conflict in an inline anchor (e.g. a statement inside a one-line
+  arrow body) gets line breaks added around it; they stay in the resolved text.
+- Marker parsing (editor, commit check) is line-based like git's: a content line that is exactly
+  `=======` or `<<<<<<< ours` confuses it.
+- Merge/checkout write the working copy before the commit; an I/O error midway leaves it dirty
+  (removals now go first, so a directory turning into a file works).
