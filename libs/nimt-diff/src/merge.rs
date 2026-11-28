@@ -582,3 +582,57 @@ pub fn conflicts_by_path(c: &[MergeConflict]) -> BTreeMap<&str, Vec<&MergeConfli
     }
     m
 }
+
+/// Line-level diff3 of text files. Conflicting hunks keep ours' lines in the
+/// text and are reported as regions (with `id: None`).
+pub fn merge_lines(base: &str, ours: &str, theirs: &str) -> MergedText {
+    fn split(s: &str) -> Vec<&str> {
+        s.split_inclusive('\n').collect()
+    }
+    let (b, o, t) = (split(base), split(ours), split(theirs));
+    let lcs = |x: &[&str], y: &[&str]| -> Vec<Option<usize>> {
+        let mut out = vec![None; x.len()];
+        for op in capture_diff_slices(Algorithm::Myers, x, y) {
+            if let DiffOp::Equal { old_index, new_index, len } = op {
+                for k in 0..len {
+                    out[old_index + k] = Some(new_index + k);
+                }
+            }
+        }
+        out
+    };
+    let (mo, mt) = (lcs(&b, &o), lcs(&b, &t));
+    let mut out = MergedText::default();
+    let (mut i, mut oi, mut ti) = (0, 0, 0);
+    loop {
+        let stable = (i..b.len()).find_map(|j| Some((j, mo[j]?, mt[j]?)));
+        let (bj, oj, tj) = stable.unwrap_or((b.len(), o.len(), t.len()));
+        let (cb, co, ct) = (&b[i..bj], &o[oi..oj], &t[ti..tj]);
+        let pick = if co == cb {
+            Some(ct)
+        } else if ct == cb || co == ct {
+            Some(co)
+        } else {
+            None
+        };
+        match pick {
+            Some(lines) => lines.iter().for_each(|l| out.text.push_str(l)),
+            None => {
+                let start = out.text.len() as u32;
+                co.iter().for_each(|l| out.text.push_str(l));
+                out.regions.push(ConflictRegion {
+                    id: None,
+                    start,
+                    end: out.text.len() as u32,
+                    base: Some(cb.concat()),
+                    ours: Some(co.concat()),
+                    theirs: Some(ct.concat()),
+                });
+            }
+        }
+        let Some(_) = stable else { break };
+        out.text.push_str(b[bj]);
+        (i, oi, ti) = (bj + 1, oj + 1, tj + 1);
+    }
+    out
+}

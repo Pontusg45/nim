@@ -355,6 +355,26 @@ impl Repo {
                 result.insert(path.clone(), (st.bytes, st.exec));
             } else if b == t || o.map(|x| x.0) == t.map(|x| x.0) {
                 result.insert(path.clone(), (so.bytes, so.exec));
+            } else if let Some(m) = text_merge(&sb.bytes, &so.bytes, &st.bytes) {
+                let exec = if sb.exec == so.exec { st.exec } else { so.exec };
+                if !m.regions.is_empty() {
+                    let n = m.regions.len();
+                    conflicts.push(format!("{path}: {n} conflicting hunk{}", if n == 1 { "" } else { "s" }));
+                    let cs = m
+                        .regions
+                        .into_iter()
+                        .map(|r| Conflict {
+                            id: None,
+                            start: r.start,
+                            end: r.end,
+                            base: r.base.map(String::into_bytes),
+                            ours: r.ours.map(String::into_bytes),
+                            theirs: r.theirs.map(String::into_bytes),
+                        })
+                        .collect();
+                    conflicted.insert(path.clone(), (m.text.clone().into_bytes(), cs));
+                }
+                result.insert(path.clone(), (Some(m.text.into_bytes()), exec));
             } else {
                 conflicts.push(format!("{path}: both sides changed the file"));
                 let view = so.bytes.clone().unwrap_or_default();
@@ -445,6 +465,14 @@ impl Repo {
         let h = self.commit_snapshot(vec![head, *theirs], root_tree, &files, &preassigned, message, author)?;
         Ok(MergeOutcome::Merged { change: h, conflicts })
     }
+}
+
+/// Line diff3 when all three sides exist and are text.
+fn text_merge(b: &Option<Vec<u8>>, o: &Option<Vec<u8>>, t: &Option<Vec<u8>>) -> Option<nimt_diff::merge::MergedText> {
+    fn text(x: &Option<Vec<u8>>) -> Option<&str> {
+        x.as_deref().filter(|x| !x.contains(&0)).and_then(|x| std::str::from_utf8(x).ok())
+    }
+    Some(nimt_diff::merge::merge_lines(text(b)?, text(o)?, text(t)?))
 }
 
 fn check_bookmark_name(name: &str) -> Result<()> {

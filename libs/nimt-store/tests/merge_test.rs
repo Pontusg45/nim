@@ -128,11 +128,34 @@ fn delete_modify_conflict_markers() {
 }
 
 #[test]
-fn text_file_conflict_is_whole_file() {
-    let (d, r, _o, t) = diverged(&[("notes.txt", "ours\n")], &[("notes.txt", "theirs\n")]);
+fn text_files_merge_by_line() {
+    let (d, r, _o, t) = diverged(&[("notes.txt", "ONE\ntwo\nthree\n")], &[("notes.txt", "one\ntwo\nTHREE\n")]);
     let MergeOutcome::Merged { conflicts, .. } = r.merge(&t, "m", "t").unwrap() else { panic!() };
-    assert_eq!(conflicts, vec!["notes.txt: both sides changed the file".to_string()]);
-    assert_eq!(read(d.path(), "notes.txt"), "<<<<<<< ours\nours\n||||||| base\none\n=======\ntheirs\n>>>>>>> theirs\n");
+    // base "one\n" vs both rewrites: both changed line 1 → one hunk.
+    assert_eq!(conflicts, vec!["notes.txt: 1 conflicting hunk".to_string()]);
+    assert_eq!(
+        read(d.path(), "notes.txt"),
+        "<<<<<<< ours\nONE\ntwo\nthree\n||||||| base\none\n=======\none\ntwo\nTHREE\n>>>>>>> theirs\n"
+    );
+}
+
+#[test]
+fn text_files_merge_cleanly_by_line() {
+    let d = TempDir::new().unwrap();
+    let r = Repo::init(d.path()).unwrap();
+    w(d.path(), "notes.txt", "one\ntwo\nthree\n");
+    let base = r.commit("base", "t").unwrap();
+    r.set_bookmark("main", &base).unwrap();
+    r.set_bookmark("topic", &base).unwrap();
+    r.checkout("topic").unwrap();
+    w(d.path(), "notes.txt", "one\ntwo\nTHREE\n");
+    let t = r.commit("t", "t").unwrap();
+    r.checkout("main").unwrap();
+    w(d.path(), "notes.txt", "ONE\ntwo\nthree\n");
+    r.commit("o", "t").unwrap();
+    let MergeOutcome::Merged { conflicts, .. } = r.merge(&t, "m", "t").unwrap() else { panic!() };
+    assert!(conflicts.is_empty());
+    assert_eq!(read(d.path(), "notes.txt"), "ONE\ntwo\nTHREE\n");
 }
 
 #[test]

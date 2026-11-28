@@ -198,3 +198,36 @@ fn file_deleted_vs_modified_is_whole_file() {
     assert_eq!(v.regions[0].ours, None);
     assert!(v.regions[0].theirs.as_deref().unwrap().contains("return 20;"));
 }
+
+#[test]
+fn line_merge_clean_and_conflict() {
+    use nimt_diff::merge::merge_lines;
+    let base = "a\nb\nc\nd\n";
+    let m = merge_lines(base, "A\nb\nc\nd\n", "a\nb\nc\nD\n");
+    assert_eq!(m.text, "A\nb\nc\nD\n");
+    assert!(m.regions.is_empty());
+    let m = merge_lines(base, "a\nX\nc\nd\n", "a\nY\nc\nd\n");
+    assert_eq!(m.text, "a\nX\nc\nd\n");
+    assert_eq!(m.regions.len(), 1);
+    let r = &m.regions[0];
+    assert_eq!(&m.text[r.start as usize..r.end as usize], "X\n");
+    assert_eq!((r.base.as_deref(), r.theirs.as_deref()), (Some("b\n"), Some("Y\n")));
+}
+
+#[test]
+fn move_into_block_and_edit() {
+    // theirs moves b() into the if block; ours edits b().
+    let base = "function f() {\n  if (x) {\n    a();\n  }\n  b(1);\n}\n";
+    let ours = "function f() {\n  if (x) {\n    a();\n  }\n  b(2);\n}\n";
+    let theirs = "function f() {\n  if (x) {\n    a();\n    b(1);\n  }\n}\n";
+    assert_eq!(clean(base, ours, theirs), "function f() {\n  if (x) {\n    a();\n    b(2);\n  }\n}\n");
+}
+
+#[test]
+fn move_vs_delete_conflicts() {
+    let base = "function f() {\n  if (x) {\n    a();\n  }\n  b(1);\n}\n";
+    let ours = "function f() {\n  if (x) {\n    a();\n  }\n}\n";
+    let theirs = "function f() {\n  if (x) {\n    a();\n    b(1);\n  }\n}\n";
+    let r = merge3(base, ours, theirs);
+    assert!(r.conflicts.iter().any(|c| c.kind == ConflictKind::DeleteModify), "{:?}", r.conflicts);
+}
