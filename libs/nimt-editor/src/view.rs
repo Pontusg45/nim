@@ -1511,6 +1511,22 @@ impl EditorView {
         self.buffer.line_count()
     }
 
+    /// First visible line (for session persistence).
+    pub fn scroll_line(&self) -> usize {
+        let st = self.scroll.0.borrow();
+        st.deferred_scroll_to_item
+            .as_ref()
+            .map(|d| d.item_index)
+            .unwrap_or_else(|| st.base_handle.logical_scroll_top().0)
+    }
+
+    /// Put the cursor at `offset` and the viewport's top at `line`.
+    pub fn restore_position(&mut self, offset: usize, line: usize, cx: &mut Context<Self>) {
+        self.goto_offset(offset, cx);
+        self.scroll.scroll_to_item(line.min(self.buffer.line_count().saturating_sub(1)), ScrollStrategy::Top);
+        cx.notify();
+    }
+
     pub fn outline_items(&self, cx: &App) -> Vec<crate::outline::OutlineItem> {
         self.outline.read(cx).items().to_vec()
     }

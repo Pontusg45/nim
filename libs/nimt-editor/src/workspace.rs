@@ -6,6 +6,7 @@ use crate::file_tree::{FileTree, OpenTreeFile};
 use crate::project_search::{CloseSearch, OpenAt, ProjectSearch};
 use crate::fuzzy::{list_files, rank};
 use crate::recent;
+use crate::session::{self, PaneState, Session, TabState};
 use crate::changes_panel::{ChangesPanel, Committed, OpenChanged};
 use crate::goto::{parse_line_col, qualified_names, rank_symbols};
 use crate::input::typed_text;
@@ -24,7 +25,8 @@ actions!(
     [
         OpenFile, CloseTab, NextTab, PrevTab, QuickOpen, SwitcherUp, SwitcherDown,
         SwitcherConfirm, SwitcherCancel, SwitcherBackspace, GotoLine, GotoSymbol,
-        ToggleFileTree, FindInProject
+        ToggleFileTree, FindInProject, SplitPane, FocusPane1, FocusPane2, FocusPane3,
+        MoveTabLeft, MoveTabRight
     ]
 );
 
@@ -32,6 +34,8 @@ const MAX_RESULTS: usize = 12;
 const FILE_CAP: usize = 20_000;
 /// How often open files are compared with the disk.
 const EXTERNAL_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Quiet time before a changed session is written.
+const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1000);
 
 // ---- pure helpers ----
 
@@ -120,6 +124,13 @@ struct Tab {
     _subs: Vec<Subscription>,
 }
 
+/// One column of the editor area: its own tabs, active tab and tab bar.
+#[derive(Default)]
+struct Pane {
+    tabs: Vec<Tab>,
+    active: usize,
+}
+
 enum SwitchMode {
     Files,
     Line,
@@ -149,8 +160,8 @@ enum FocusTarget {
 
 pub struct Workspace {
     root: Option<PathBuf>,
-    tabs: Vec<Tab>,
-    active: usize,
+    panes: Vec<Pane>,
+    focused: usize,
     focus: FocusHandle,
     switcher_focus: FocusHandle,
     switcher: Option<Switcher>,
@@ -163,6 +174,10 @@ pub struct Workspace {
     search: Entity<ProjectSearch>,
     search_open: bool,
     repo_info: Option<RepoInfo>,
+    last_saved: Option<String>,
+    save_task: Option<gpui::Task<()>>,
+    /// A quit is in progress: tabs removed by its prompts must not reach the session file.
+    quitting: bool,
     _subs: Vec<Subscription>,
     _poll: Option<gpui::Task<()>>,
     activation_sub: Option<Subscription>,
@@ -175,6 +190,7 @@ impl Workspace {
         let search = cx.new(ProjectSearch::new);
         let subs = vec![
             cx.subscribe(&tree, |ws: &mut Self, _, ev: &OpenTreeFile, cx| ws.open_path(&ev.0, cx)),
+            cx.observe(&tree, |ws: &mut Self, _, cx| ws.schedule_save(cx)),
             cx.subscribe(&search, |ws: &mut Self, _, ev: &OpenAt, cx| {
                 ws.open_path(&ev.path, cx);
                 ws.with_active(cx, |v, cx| v.goto_line_col(ev.line, Some(ev.col), cx));
@@ -192,8 +208,8 @@ impl Workspace {
         });
         Workspace {
             root: None,
-            tabs: Vec::new(),
-            active: 0,
+            panes: vec![Pane::default()],
+            focused: 0,
             focus: cx.focus_handle(),
             switcher_focus: cx.focus_handle(),
             switcher: None,
@@ -206,6 +222,9 @@ impl Workspace {
             search,
             search_open: false,
             repo_info: None,
+            last_saved: None,
+            save_task: None,
+            quitting: false,
             _subs: subs,
             _poll: Some(poll),
             activation_sub: None,
@@ -220,13 +239,13 @@ impl Workspace {
     /// Compare every tab with its file on disk (timer and window activation).
     fn check_external(&mut self, cx: &mut Context<Self>) {
         if crate::settings::reload_if_changed() {
-            for t in &self.tabs {
-                t.view.update(cx, |v, cx| v.apply_settings(cx));
+            for v in self.all_views() {
+                v.update(cx, |v, cx| v.apply_settings(cx));
             }
             cx.notify();
         }
-        for t in &self.tabs {
-            t.view.update(cx, |v, cx| v.check_external(cx));
+        for v in self.all_views() {
+            v.update(cx, |v, cx| v.check_external(cx));
         }
     }
 
@@ -247,18 +266,150 @@ impl Workspace {
     }
 
     fn after_commit(&mut self, cx: &mut Context<Self>) {
-        for t in &self.tabs {
-            t.view.update(cx, |v, cx| v.refresh_head(cx));
+        for v in self.all_views() {
+            v.update(cx, |v, cx| v.refresh_head(cx));
         }
         self.refresh_repo(cx);
     }
 
-    pub fn tab_count(&self) -> usize {
-        self.tabs.len()
+    fn all_views(&self) -> Vec<Entity<EditorView>> {
+        self.panes.iter().flat_map(|p| p.tabs.iter().map(|t| t.view.clone())).collect()
     }
 
-    /// Open a file as a tab (switching to it when already open); a
-    /// directory becomes the workspace root.
+    fn pane(&self) -> &Pane {
+        &self.panes[self.focused]
+    }
+
+    fn pane_mut(&mut self) -> &mut Pane {
+        &mut self.panes[self.focused]
+    }
+
+    fn active_view(&self) -> Option<&Entity<EditorView>> {
+        let p = self.pane();
+        p.tabs.get(p.active).map(|t| &t.view)
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.panes.iter().map(|p| p.tabs.len()).sum()
+    }
+
+    pub fn pane_count(&self) -> usize {
+        self.panes.len()
+    }
+
+    // ---- session ----
+
+    fn snapshot(&self, cx: &App) -> Session {
+        let panes = self
+            .panes
+            .iter()
+            .map(|p| PaneState {
+                tabs: p
+                    .tabs
+                    .iter()
+                    .map(|t| {
+                        let v = t.view.read(cx);
+                        TabState { path: t.path.clone(), cursor: v.cursor(), scroll_line: v.scroll_line() }
+                    })
+                    .collect(),
+                active: p.active,
+            })
+            .collect();
+        let mut expanded: Vec<PathBuf> = self.tree.read(cx).expanded().iter().cloned().collect();
+        expanded.sort();
+        Session { panes, active_pane: self.focused, expanded }
+    }
+
+    fn session_path(&self) -> Option<PathBuf> {
+        session::session_file(self.root.as_ref()?, session::home_dir().as_deref())
+    }
+
+    /// Write the session now (skipped when unchanged since the last write).
+    pub fn save_session(&mut self, cx: &App) {
+        let Some(file) = self.session_path() else { return };
+        let snap = self.snapshot(cx);
+        let json = snap.to_json();
+        if self.last_saved.as_deref() == Some(json.as_str()) {
+            return;
+        }
+        match session::save(&file, &snap) {
+            Ok(()) => self.last_saved = Some(json),
+            Err(e) => eprintln!("nimt-editor: cannot save session: {e}"),
+        }
+    }
+
+    /// Debounced `save_session`.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if self.quitting || self.root.is_none() {
+            return;
+        }
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |ws, cx| ws.save_session(cx));
+        }));
+    }
+
+    /// Rebuild panes and tabs from the saved session for the current root
+    /// (missing files are skipped). Returns whether any tab was restored.
+    pub fn restore_session(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(root) = self.root.clone() else { return false };
+        let Some(mut s) = self.session_path().and_then(|f| session::load(&f)) else { return false };
+        if s.prune(|p| p.exists()) == 0 {
+            return false;
+        }
+        self.tree.update(cx, |t, cx| {
+            t.set_root(root, cx);
+            t.set_expanded(s.expanded.clone(), cx);
+        });
+        for (pi, ps) in s.panes.iter().enumerate() {
+            if pi > 0 {
+                self.panes.push(Pane::default());
+            }
+            for ts in &ps.tabs {
+                if let Some(ix) = self.push_tab(pi, &ts.path, false, cx) {
+                    let view = self.panes[pi].tabs[ix].view.clone();
+                    view.update(cx, |v, cx| v.restore_position(ts.cursor, ts.scroll_line, cx));
+                }
+            }
+            // A tab that failed to load can leave a pane empty or `active` out of range.
+            let p = &mut self.panes[pi];
+            p.active = ps.active.min(p.tabs.len().saturating_sub(1));
+        }
+        self.panes.retain(|p| !p.tabs.is_empty());
+        if self.panes.is_empty() {
+            self.panes.push(Pane::default());
+        }
+        self.focused = s.active_pane.min(self.panes.len() - 1);
+        self.want_focus = FocusTarget::Content;
+        cx.notify();
+        true
+    }
+
+    /// Startup: a directory argument or no argument restores the saved
+    /// session; a file argument opens in the restored layout. `fallback`
+    /// (the most recent file) is used only when there is no argument and
+    /// nothing was restored.
+    pub fn start(&mut self, arg: Option<PathBuf>, fallback: Option<PathBuf>, cx: &mut Context<Self>) {
+        let (root, open, fallback) = match (arg, fallback) {
+            (Some(d), _) if d.is_dir() => (Some(d), None, None),
+            (Some(f), _) => (Some(root_for_file(&f)), Some(f), None),
+            (None, Some(f)) => (Some(root_for_file(&f)), None, Some(f)),
+            (None, None) => (None, None, None),
+        };
+        if let Some(r) = root {
+            self.set_root(r);
+        }
+        let restored = self.restore_session(cx);
+        match (open, fallback) {
+            (Some(f), _) => self.open_path(&f, cx),
+            (None, Some(f)) if !restored => self.open_path(&f, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Open a file as a tab in the focused pane (switching to it when
+    /// already open there); a directory becomes the workspace root.
     pub fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         if path.is_dir() {
             self.set_root(path.to_path_buf());
@@ -266,21 +417,28 @@ impl Workspace {
             return;
         }
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if let Some(ix) = self.tabs.iter().position(|t| t.path == key) {
+        if let Some(ix) = self.pane().tabs.iter().position(|t| t.path == key) {
             self.activate(ix, cx);
             return;
         }
+        if self.root.is_none() {
+            self.set_root(root_for_file(path));
+        }
+        if let Some(ix) = self.push_tab(self.focused, path, true, cx) {
+            self.activate(ix, cx);
+        }
+    }
+
+    /// Load `path` into a new tab at the end of pane `pi`; its index.
+    fn push_tab(&mut self, pi: usize, path: &Path, record: bool, cx: &mut Context<Self>) -> Option<usize> {
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let (buffer, lang, head) = match load_file(path) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("nimt-editor: cannot read {}: {e}", path.display());
-                return;
+                return None;
             }
         };
-        let first_root = self.root.is_none();
-        if first_root {
-            self.set_root(root_for_file(path));
-        }
         let file = path.to_path_buf();
         let panel = self.changes.clone();
         let view = cx.new(|cx| {
@@ -289,48 +447,85 @@ impl Workspace {
             v
         });
         let subs = vec![
-            cx.observe(&view, |_, _, cx| cx.notify()),
-            cx.subscribe(&view, |ws: &mut Self, _, _: &FileSynced, cx| ws.refresh_repo(cx)),
+            cx.observe(&view, |ws, _, cx| {
+                ws.schedule_save(cx);
+                cx.notify();
+            }),
+            // A save or reload may leave other views of the same file stale.
+            cx.subscribe(&view, |ws: &mut Self, _, _: &FileSynced, cx| {
+                ws.refresh_repo(cx);
+                for v in ws.all_views() {
+                    v.update(cx, |v, cx| v.check_external(cx));
+                }
+            }),
         ];
-        self.tabs.push(Tab { view, path: key.clone(), _subs: subs });
-        // Also when the root came from a directory argument (set before any
-        // tab existed); `set_start` ignores an unchanged root.
+        self.panes[pi].tabs.push(Tab { view, path: key.clone(), _subs: subs });
         if let Some(root) = self.root.clone() {
             self.changes.update(cx, |c, cx| c.set_start(root, cx));
         }
         self.refresh_repo(cx);
-        if let Some(f) = &self.recent_file {
-            if let Err(e) = recent::record(f, &key) {
-                eprintln!("nimt-editor: cannot update recent files: {e}");
+        if record {
+            if let Some(f) = &self.recent_file {
+                if let Err(e) = recent::record(f, &key) {
+                    eprintln!("nimt-editor: cannot update recent files: {e}");
+                }
             }
         }
-        self.activate(self.tabs.len() - 1, cx);
+        Some(self.panes[pi].tabs.len() - 1)
     }
 
     fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.tabs.len() {
-            self.active = ix;
+        if ix < self.pane().tabs.len() {
+            self.pane_mut().active = ix;
             self.want_focus = FocusTarget::Content;
-            let path = self.tabs[ix].path.clone();
+            self.quitting = false;
+            let path = self.pane().tabs[ix].path.clone();
             self.tree.update(cx, |t, cx| t.reveal(&path, cx));
+            self.schedule_save(cx);
             cx.notify();
+        }
+    }
+
+    fn focus_pane(&mut self, pi: usize, cx: &mut Context<Self>) {
+        if pi < self.panes.len() && pi != self.focused {
+            self.focused = pi;
+            self.want_focus = FocusTarget::Content;
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Drop pane `pi` if it is empty and not the last one.
+    fn prune_pane(&mut self, pi: usize) {
+        if self.panes[pi].tabs.is_empty() && self.panes.len() > 1 {
+            let len = self.panes.len();
+            self.panes.remove(pi);
+            self.focused = session::focus_after_pane_removal(self.focused, pi, len);
         }
     }
 
     fn remove_tab(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tabs.iter().position(|t| &t.view == view) {
-            let len = self.tabs.len();
-            self.tabs.remove(ix);
-            self.active = active_after_close(self.active, ix, len);
-            self.want_focus = FocusTarget::Content;
-            cx.notify();
+        for pi in 0..self.panes.len() {
+            if let Some(ix) = self.panes[pi].tabs.iter().position(|t| &t.view == view) {
+                let p = &mut self.panes[pi];
+                let len = p.tabs.len();
+                p.tabs.remove(ix);
+                p.active = active_after_close(p.active, ix, len);
+                self.prune_pane(pi);
+                self.want_focus = FocusTarget::Content;
+                if !self.quitting {
+                    self.schedule_save(cx);
+                }
+                cx.notify();
+                return;
+            }
         }
     }
 
     /// Close the active tab, asking about unsaved changes first.
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
-        let view = tab.view.clone();
+        self.quitting = false;
+        let Some(view) = self.active_view().cloned() else { return };
         if !view.read(cx).is_dirty() {
             self.remove_tab(&view, cx);
             return;
@@ -343,15 +538,93 @@ impl Workspace {
         });
     }
 
+    /// Split the active tab into a new pane to the right (same file, a
+    /// second independent view; saves sync through reload-on-change).
+    fn split_pane(&mut self, _: &SplitPane, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = session::split_index(self.focused, self.panes.len()) else { return };
+        let Some(tab) = self.pane().tabs.get(self.pane().active) else { return };
+        let path = tab.path.clone();
+        let (cursor, scroll) = {
+            let v = tab.view.read(cx);
+            (v.cursor(), v.scroll_line())
+        };
+        self.panes.insert(at, Pane::default());
+        match self.push_tab(at, &path, false, cx) {
+            Some(ix) => {
+                let view = self.panes[at].tabs[ix].view.clone();
+                view.update(cx, |v, cx| v.restore_position(cursor, scroll, cx));
+                self.focused = at;
+                self.activate(ix, cx);
+            }
+            None => {
+                self.panes.remove(at);
+            }
+        }
+    }
+
+    fn focus_pane_n(&mut self, n: usize, cx: &mut Context<Self>) {
+        self.focus_pane(n, cx);
+    }
+    fn focus_pane_1(&mut self, _: &FocusPane1, _: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane_n(0, cx);
+    }
+    fn focus_pane_2(&mut self, _: &FocusPane2, _: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane_n(1, cx);
+    }
+    fn focus_pane_3(&mut self, _: &FocusPane3, _: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane_n(2, cx);
+    }
+
+    /// Move the active tab to the neighbouring pane (the view moves with it).
+    fn move_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(to) = session::neighbour(self.focused, self.panes.len(), delta) else { return };
+        let from = self.focused;
+        let p = self.pane_mut();
+        if p.active >= p.tabs.len() {
+            return;
+        }
+        let ix = p.active;
+        let len = p.tabs.len();
+        let tab = p.tabs.remove(ix);
+        p.active = active_after_close(ix, ix, len);
+        let dest = &mut self.panes[to];
+        dest.tabs.push(tab);
+        dest.active = dest.tabs.len() - 1;
+        self.focused = to;
+        // Dropping an emptied source pane shifts later indices down by one.
+        if self.panes[from].tabs.is_empty() {
+            self.prune_pane(from);
+        }
+        self.want_focus = FocusTarget::Content;
+        self.quitting = false;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+    fn move_tab_left(&mut self, _: &MoveTabLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_tab(-1, cx);
+    }
+    fn move_tab_right(&mut self, _: &MoveTabRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_tab(1, cx);
+    }
+
     /// Quit, asking for each dirty tab in turn (answering closes that tab).
+    /// The session is written first, so tabs closed by the prompts stay in it.
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.tabs.iter().position(|t| t.view.read(cx).is_dirty()) else {
+        if !self.quitting {
+            self.save_session(cx);
+            self.quitting = true;
+        }
+        let found = self.panes.iter().enumerate().find_map(|(pi, p)| {
+            p.tabs.iter().position(|t| t.view.read(cx).is_dirty()).map(|ix| (pi, ix))
+        });
+        let Some((pi, ix)) = found else {
             cx.quit();
             return;
         };
-        self.active = ix;
+        self.focused = pi;
+        self.panes[pi].active = ix;
         cx.notify();
-        let view = self.tabs[ix].view.clone();
+        let view = self.panes[pi].tabs[ix].view.clone();
         let ws = cx.entity();
         let v2 = view.clone();
         view.update(cx, |v, cx| {
@@ -370,10 +643,11 @@ impl Workspace {
 
     /// Window-close hook: true to close now.
     pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.tabs.iter().any(|t| t.view.read(cx).is_dirty()) {
+        if self.all_views().iter().any(|v| v.read(cx).is_dirty()) {
             self.request_quit(window, cx);
             false
         } else {
+            self.save_session(cx);
             true
         }
     }
@@ -401,11 +675,11 @@ impl Workspace {
         self.close_active(window, cx);
     }
     fn next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
-        let ix = cycle_tab(self.active, self.tabs.len(), 1);
+        let ix = cycle_tab(self.pane().active, self.pane().tabs.len(), 1);
         self.activate(ix, cx);
     }
     fn prev_tab(&mut self, _: &PrevTab, _: &mut Window, cx: &mut Context<Self>) {
-        let ix = cycle_tab(self.active, self.tabs.len(), -1);
+        let ix = cycle_tab(self.pane().active, self.pane().tabs.len(), -1);
         self.activate(ix, cx);
     }
 
@@ -423,7 +697,7 @@ impl Workspace {
     }
 
     fn goto_line(&mut self, _: &GotoLine, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() {
+        if self.pane().tabs.is_empty() {
             return;
         }
         let sw = Switcher { mode: SwitchMode::Line, query: String::new(), selected: 0, results: Vec::new(), labels: Vec::new() };
@@ -434,8 +708,8 @@ impl Workspace {
     }
 
     fn goto_symbol(&mut self, _: &GotoSymbol, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self.tabs.get(self.active) else { return };
-        let items = t.view.read(cx).outline_items(cx);
+        let Some(view) = self.active_view() else { return };
+        let items = view.read(cx).outline_items(cx);
         let labels = qualified_names(&items);
         let offsets = items.iter().map(|i| i.offset).collect();
         let mut sw = Switcher { mode: SwitchMode::Symbol(offsets), query: String::new(), selected: 0, results: Vec::new(), labels };
@@ -535,8 +809,8 @@ impl Workspace {
     }
 
     fn with_active(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut EditorView, &mut Context<EditorView>)) {
-        if let Some(t) = self.tabs.get(self.active) {
-            t.view.update(cx, f);
+        if let Some(v) = self.active_view().cloned() {
+            v.update(cx, f);
         }
     }
 
@@ -603,12 +877,12 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let unsaved = self.tabs.iter().filter(|t| t.view.read(cx).is_dirty()).count();
+        let unsaved = self.all_views().iter().filter(|v| v.read(cx).is_dirty()).count();
         self.changes.update(cx, |c, cx| c.set_unsaved(unsaved, cx));
         if matches!(self.want_focus, FocusTarget::Content) && self.switcher.is_none() && !self.search_open {
             self.want_focus = FocusTarget::None;
-            match self.tabs.get(self.active) {
-                Some(t) => window.focus(&t.view.focus_handle(cx)),
+            match self.active_view() {
+                Some(v) => window.focus(&v.focus_handle(cx)),
                 None => window.focus(&self.focus),
             }
         }
@@ -631,61 +905,92 @@ impl Render for Workspace {
             }
         };
         self.tree.update(cx, |t, cx| t.set_changed(changed, cx));
-        let line_count = self.tabs.get(self.active).map_or(0, |t| t.view.read(cx).line_count());
-        let title = match self.tabs.get(self.active) {
-            Some(t) => {
-                let v = t.view.read(cx);
+        let line_count = self.active_view().map_or(0, |v| v.read(cx).line_count());
+        let title = match self.active_view() {
+            Some(v) => {
+                let v = v.read(cx);
                 format!("{}{} \u{2014} nimt", if v.is_dirty() { "\u{2022} " } else { "" }, v.name())
             }
             None => "nimt".to_string(),
         };
         window.set_window_title(&title);
 
-        let tab_bar = (!self.tabs.is_empty()).then(|| {
-            let tabs = self.tabs.iter().enumerate().map(|(ix, t)| {
-                let v = t.view.read(cx);
-                let label = format!("{}{}", if v.is_dirty() { "\u{2022} " } else { "" }, v.name());
+        let multi = self.panes.len() > 1;
+        let panes: Vec<_> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(pi, pane)| {
+                let focused = pi == self.focused;
+                let tab_bar = (!pane.tabs.is_empty()).then(|| {
+                    let tabs = pane.tabs.iter().enumerate().map(|(ix, t)| {
+                        let v = t.view.read(cx);
+                        let label = format!("{}{}", if v.is_dirty() { "\u{2022} " } else { "" }, v.name());
+                        div()
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .h_full()
+                            .border_r_1()
+                            .border_color(rgb(theme::p().line))
+                            .text_color(if ix == pane.active { rgb(theme::p().fg) } else { rgb(theme::p().dim) })
+                            .when(ix == pane.active, |d| d.bg(rgb(theme::p().bg)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |ws, _, _, cx| {
+                                    ws.focus_pane(pi, cx);
+                                    ws.activate(ix, cx);
+                                }),
+                            )
+                            .child(SharedString::from(label))
+                    });
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .h(px(28.))
+                        .w_full()
+                        .bg(rgb(theme::p().panel))
+                        .border_b_1()
+                        .border_color(rgb(if multi && focused { theme::p().accent } else { theme::p().line }))
+                        .text_size(px(12.))
+                        .children(tabs)
+                });
+                let content = match pane.tabs.get(pane.active) {
+                    Some(t) => div().flex_1().min_h_0().w_full().child(t.view.clone()),
+                    None => div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(theme::p().dim))
+                        .child("cmd-o to open a file \u{b7} cmd-p to switch files"),
+                };
                 div()
-                    .px_3()
                     .flex()
-                    .items_center()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
                     .h_full()
-                    .border_r_1()
-                    .border_color(rgb(theme::p().line))
-                    .text_color(if ix == self.active { rgb(theme::p().fg) } else { rgb(theme::p().dim) })
-                    .when(ix == self.active, |d| d.bg(rgb(theme::p().bg)))
+                    .when(pi > 0, |d| d.border_l_1().border_color(rgb(theme::p().border)))
+                    // Clicking in a pane focuses it (the view takes key focus itself).
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |ws, _, _, cx| ws.activate(ix, cx)),
+                        cx.listener(move |ws, _, _, cx| {
+                            if ws.focused != pi {
+                                ws.focused = pi;
+                                ws.schedule_save(cx);
+                                cx.notify();
+                            }
+                        }),
                     )
-                    .child(SharedString::from(label))
-            });
-            div()
-                .flex()
-                .flex_row()
-                .flex_none()
-                .h(px(28.))
-                .w_full()
-                .bg(rgb(theme::p().panel))
-                .border_b_1()
-                .border_color(rgb(theme::p().line))
-                .text_size(px(12.))
-                .children(tabs)
-        });
+                    .children(tab_bar)
+                    .child(content)
+            })
+            .collect();
 
-        let content = match self.tabs.get(self.active) {
-            Some(t) => div().flex_1().min_h_0().w_full().child(t.view.clone()),
-            None => div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(theme::p().dim))
-                .child("cmd-o to open a file \u{b7} cmd-p to switch files"),
-        };
-
-        let status_bar = self.tabs.get(self.active).map(|t| {
-            let st = t.view.read(cx).status(cx);
+        let status_bar = self.active_view().cloned().map(|view| {
+            let st = view.read(cx).status(cx);
             let item = |text: String| div().flex_none().child(SharedString::from(text));
             let conflicts = conflict_text(st.conflicts).map(|text| {
                 let first = st.first_conflict;
@@ -737,6 +1042,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(Self::toggle_tree))
             .on_action(cx.listener(Self::open_search))
+            .on_action(cx.listener(Self::split_pane))
+            .on_action(cx.listener(Self::focus_pane_1))
+            .on_action(cx.listener(Self::focus_pane_2))
+            .on_action(cx.listener(Self::focus_pane_3))
+            .on_action(cx.listener(Self::move_tab_left))
+            .on_action(cx.listener(Self::move_tab_right))
             .on_action(cx.listener(Self::switcher_up))
             .on_action(cx.listener(Self::switcher_down))
             .on_action(cx.listener(Self::switcher_confirm))
@@ -765,16 +1076,7 @@ impl Render for Workspace {
                             .border_color(rgb(theme::p().line))
                             .child(self.tree.clone())
                     }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .children(tab_bar)
-                            .child(content),
-                    ),
+                    .child(div().flex().flex_row().flex_1().min_w_0().h_full().children(panes)),
             )
             .children(status_bar)
             .children(self.search_open.then(|| self.search.clone()))

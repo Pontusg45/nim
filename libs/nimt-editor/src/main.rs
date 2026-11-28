@@ -98,6 +98,12 @@ fn main() {
             KeyBinding::new("enter", CommitEnter, Some("CommitMsg")),
             KeyBinding::new("backspace", CommitBackspace, Some("CommitMsg")),
             KeyBinding::new("cmd-v", CommitPaste, Some("CommitMsg")),
+            KeyBinding::new("cmd-\\", SplitPane, None),
+            KeyBinding::new("cmd-1", FocusPane1, None),
+            KeyBinding::new("cmd-2", FocusPane2, None),
+            KeyBinding::new("cmd-3", FocusPane3, None),
+            KeyBinding::new("ctrl-cmd-left", MoveTabLeft, None),
+            KeyBinding::new("ctrl-cmd-right", MoveTabRight, None),
             KeyBinding::new("cmd-shift-e", ToggleFileTree, None),
             KeyBinding::new("cmd-b", ToggleFileTree, None),
             KeyBinding::new("cmd-shift-f", FindInProject, None),
@@ -143,10 +149,8 @@ fn main() {
         let ws = window.entity(cx).unwrap();
 
         // Initial content: the argument, else the most recent file.
-        let initial = arg.or_else(|| recent_file().and_then(|f| most_recent_existing(&f)));
-        if let Some(p) = initial {
-            ws.update(cx, |ws, cx| ws.open_path(&p, cx));
-        }
+        let fallback = recent_file().and_then(|f| most_recent_existing(&f));
+        ws.update(cx, |ws, cx| ws.start(arg, fallback, cx));
 
         // Files opened from Finder / `open -a`.
         let ws2 = ws.clone();
