@@ -62,3 +62,6 @@ enum Locate { Name(String), Content([u8; 32]) }
   work stays on the main thread after the debounce (HistorySource owns the
   repo and caches). The debounce path is not exercised by tests (no gpui
   test-support); startup verified in the app on a Rust file.
+- Slice 3 done: `select::{expand, SelectionStack}` (lib, tested) on the
+  incremental tree; `alt-up` / `alt-down` (`ExpandSelection` /
+  `ShrinkSelection`). Key handling in the app not checked (no keystrokes).

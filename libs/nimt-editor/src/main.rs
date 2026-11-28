@@ -88,6 +88,8 @@ fn main() {
             KeyBinding::new("cmd-shift-z", Redo, None),
             KeyBinding::new("cmd-s", Save, None),
             KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("alt-up", ExpandSelection, None),
+            KeyBinding::new("alt-down", ShrinkSelection, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 

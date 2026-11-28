@@ -8,6 +8,7 @@ use gpui::{
 use crate::conflicts::{conflict_blocks, resolution};
 use nimt_core::incremental::IncrementalParser;
 use std::time::Duration;
+use crate::select::SelectionStack;
 use crate::panels::{ConflictPanel, HistoryPanel, JumpTo, OutlinePanel, Resolve};
 use nimt_core::Language;
 use crate::buffer::Buffer;
@@ -21,6 +22,7 @@ actions!(
     [
         Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown, Home, End,
         Backspace, Delete, Enter, Tab, SelectAll, Copy, Cut, Paste, Undo, Redo, Save, Quit,
+        ExpandSelection, ShrinkSelection,
     ]
 );
 
@@ -56,6 +58,7 @@ pub struct EditorView {
     /// Bumped on every edit; a debounced anchor update only applies if current.
     generation: u64,
     anchor_task: Option<gpui::Task<()>>,
+    sel_stack: SelectionStack,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -122,6 +125,7 @@ impl EditorView {
             syntax: lang.map(IncrementalParser::new),
             generation: 0,
             anchor_task: None,
+            sel_stack: SelectionStack::default(),
             _subscriptions: subs,
         };
         v.recompute();
@@ -259,6 +263,32 @@ impl EditorView {
         self.reveal();
         self.cursor_moved(cx);
         cx.notify();
+    }
+
+    /// Select `r` (anchor at the start, cursor at the end) without
+    /// touching the structural-selection history.
+    fn set_selection(&mut self, r: Range<usize>, cx: &mut Context<Self>) {
+        self.buffer.break_undo_group();
+        self.anchor = r.start;
+        self.cursor = r.end;
+        self.goal_col = None;
+        self.reveal();
+        self.cursor_moved(cx);
+        cx.notify();
+    }
+
+    fn expand_selection(&mut self, _: &ExpandSelection, _: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let Some(tree) = self.syntax.as_ref().and_then(|s| s.tree()) else { return };
+        if let Some(r) = self.sel_stack.expand(tree, sel) {
+            self.set_selection(r, cx);
+        }
+    }
+
+    fn shrink_selection(&mut self, _: &ShrinkSelection, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(r) = self.sel_stack.shrink(self.selection()) {
+            self.set_selection(r, cx);
+        }
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
@@ -705,6 +735,8 @@ impl Render for EditorView {
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::expand_selection))
+            .on_action(cx.listener(Self::shrink_selection))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::up))
