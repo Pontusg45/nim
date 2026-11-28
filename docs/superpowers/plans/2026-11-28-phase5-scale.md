@@ -73,3 +73,17 @@ Branch: `t3/scale-phase-5`. Data model approved 2026-11-28. Benchmark repo:
   together: 24.5 → 12.0 MiB), and opaque files are stored as zstd
   "patch-from" deltas against the previous version of the same path (depth
   ≤ 50, used when < 80 % of compressing alone). Index `NIMTIDX2`.
+- Slice 4 done: `nimt vcs stats` (`Repo::stats`, per-kind objects / stored /
+  raw bytes, last import timings). Full identity checkpoints stored as pack
+  deltas against the previous checkpoint (44 → 6 MiB at 1500 commits), so
+  `CHECKPOINT_INTERVAL` stays 64. Numbers in spec §10 "Phase 5 as built".
+- Slice 5 done: docs.
+
+## Known limitations
+- Full vpg-platform history (8790 commits) not imported: ~1 h extrapolated;
+  benchmarks use the oldest 1500.
+- CST source storage is ~7× git's for TS/TSX (kind strings per token, no
+  node deltas).
+- Import peak memory ~2.2 GB (a commit's objects are buffered until its pack).
+- `gc` does not prune unreachable objects; stats counts every stored object.
+- With `-n`, a branch tip outside the range gets no bookmark.

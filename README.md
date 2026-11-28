@@ -162,6 +162,17 @@ Structural editing works on TypeScript, TSX and Rust:
 Moves and renames are recorded in `.nimt/intents`, so the next commit keeps the statement's or
 declaration's identity even after a large rewrite. The rename is by identifier text, not by scope.
 
+Scale and git interop:
+
+```bash
+nimt vcs import ../some-git-repo           # replay history (resumable; -n N for the oldest N commits)
+nimt vcs stats                             # store size by object kind, last import's commit times
+nimt vcs gc                                # repack into one pack file
+```
+
+Objects are stored in pack files (one per commit, zstd blocks, file deltas). On the first 1500 commits
+of a TypeScript monorepo the store is 1.27× the size of git's (see the design doc, §10 Phase 5).
+
 ## Web UI
 
 A React frontend for visualizing AST trees and structural diffs, backed by an Elysia REST API.
