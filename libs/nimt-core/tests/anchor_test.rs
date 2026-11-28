@@ -93,3 +93,51 @@ fn error_region_marks_enclosing_anchor() {
     assert!(t.anchors.iter().any(|a| a.error));
 }
 
+
+fn doc_owner(src: &str) -> Vec<(String, String)> {
+    // (comment text, kind of its parent) for every comment.
+    let ast = parse(src, Language::TypeScript).unwrap();
+    ast.nodes
+        .iter()
+        .filter(|n| ast.kind_str(n) == Some("comment"))
+        .map(|n| {
+            let text = &src[n.span_start as usize..n.span_end as usize];
+            let parent = ast.kind_str(&ast.nodes[n.parent as usize]).unwrap().to_string();
+            (text.to_string(), parent)
+        })
+        .collect()
+}
+
+#[test]
+fn doc_comments_attach_to_following_declaration() {
+    let src = "a();\n/** Adds. */\n// more\nexport function add() {}\n\n// detached\n\nfunction b() {}\nc(); // trailing\nfunction d() {}\n";
+    assert_eq!(
+        doc_owner(src),
+        vec![
+            ("/** Adds. */".into(), "export_statement".into()),
+            ("// more".into(), "export_statement".into()),
+            ("// detached".into(), "program".into()),
+            ("// trailing".into(), "program".into()),
+        ]
+    );
+    let ast = parse(src, Language::TypeScript).unwrap();
+    assert_eq!(nimt_core::source::render_source(&ast).as_deref(), Some(src));
+    let t = anchor_tree(&ast);
+    let add = t.anchors.iter().find(|a| a.kind == "export_statement").unwrap();
+    assert_eq!(&src[add.span.0 as usize..add.span.0 as usize + 3], "/**");
+}
+
+#[test]
+fn doc_comment_inside_class_body() {
+    let src = "class C {\n  /** m doc */\n  m() {}\n}\n";
+    assert_eq!(doc_owner(src), vec![("/** m doc */".into(), "method_definition".into())]);
+}
+
+#[test]
+fn doc_comment_edit_is_trivia_only() {
+    let a = tree("/** one */\nfunction f() { x(); }\n");
+    let b = tree("/** two */\nfunction f() { x(); }\n");
+    assert_ne!(a.anchors[0].content_hash, b.anchors[0].content_hash);
+    assert_eq!(a.anchors[0].shape_hash, b.anchors[0].shape_hash);
+    assert_eq!(a.anchors[0].own_shape, b.anchors[0].own_shape);
+}

@@ -208,3 +208,14 @@ function mover(p) { const q = p + 1; return q; }
     assert_eq!(ids[1][2], ids_a1[2]);
     assert!(ids.iter().flatten().all(|i| i.0 < 100), "nothing new: {ids:?}");
 }
+
+#[test]
+fn doc_comment_moves_with_function() {
+    let (_, ids_a, tb, ids_b, e) = run(
+        "/** F docs */\nfunction f() { a(); }\nfunction g() { b(); }\n",
+        "function g() { b(); }\n\n/** F docs */\nfunction f() { a(); }\n",
+    );
+    assert_eq!(ids_b[2], ids_a[0]);
+    assert_eq!(tb.anchors[2].name.as_deref(), Some("f"));
+    assert!(e.iter().all(|x| matches!(x, Edit::Move { .. } | Edit::Update { trivia_only: true, .. })), "{e:?}");
+}

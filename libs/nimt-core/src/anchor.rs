@@ -93,7 +93,16 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
     let mut tree = AnchorTree::default();
     // Innermost enclosing anchor (inclusive) of each node.
     let mut enc: Vec<Option<usize>> = vec![None; n];
-    for i in 0..n {
+    // Depth-first preorder: doc-comment attachment can re-parent a node to a
+    // later index, so `nodes` order is not necessarily preorder.
+    let mut order = Vec::with_capacity(n);
+    let mut stack = if n > 0 { vec![0u32] } else { Vec::new() };
+    while let Some(i) = stack.pop() {
+        order.push(i as usize);
+        let kids: Vec<u32> = ast.children(i).collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    for i in order {
         let node = &ast.nodes[i];
         let up = node.parent_idx().and_then(|p| enc.get(p as usize).copied().flatten());
         if node.flags & FLAG_ANCHOR != 0 {
