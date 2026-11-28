@@ -44,7 +44,7 @@ fn mcp_session_initialize_list_call() {
 
     let list = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).unwrap();
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["outline", "symbol", "find_symbol", "context", "references", "replace_symbol", "insert", "delete_symbol", "rename", "move_symbol", "extract_function"]);
+    assert_eq!(names, ["outline", "symbol", "find_symbol", "context", "references", "replace_symbol", "insert", "delete_symbol", "rename", "move_symbol", "extract_function", "history", "blame", "changes"]);
     for t in list["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
         assert!(t["description"].as_str().unwrap().len() > 40);

@@ -173,6 +173,12 @@ nimt vcs gc                                # repack into one pack file
 Objects are stored in pack files (one per commit, zstd blocks, file deltas). On the first 1500 commits
 of a TypeScript monorepo the store is 1.27× the size of git's (see the design doc, §10 Phase 5).
 
+## Agent tools
+
+`nimt mcp` serves declaration-level code navigation, editing and history tools to coding agents over MCP
+(`nimt code <tool>` runs the same tools from the shell). Install with `cargo install --path libs/nimt-cli`;
+the repo's `.mcp.json` registers it for Claude Code. See [docs/agents/nimt-tools.md](docs/agents/nimt-tools.md).
+
 ## Web UI
 
 A React frontend for visualizing AST trees and structural diffs, backed by an Elysia REST API.

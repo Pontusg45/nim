@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Result};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use nimt_code::edit::{self, InsertAt};
+use nimt_code::history;
 use nimt_code::tools::{self, RefTarget, Root, SymbolIndex};
 use serde_json::{json, Value};
 
@@ -58,6 +59,26 @@ pub fn code_command() -> Command {
                 .arg(Arg::new("line").long("line").value_parser(clap::value_parser!(usize)))
                 .arg(Arg::new("col").long("col").value_parser(clap::value_parser!(usize)))
                 .arg(max("Maximum results")),
+        )
+        .subcommand(
+            Command::new("history")
+                .about("Changes that touched a declaration (nimt repo only)")
+                .arg(Arg::new("path").required(true))
+                .arg(Arg::new("name").required(true))
+                .arg(max("Maximum changes")),
+        )
+        .subcommand(
+            Command::new("blame")
+                .about("Per-line last-changing commit for a declaration or line range (nimt repo only)")
+                .arg(Arg::new("path").required(true))
+                .arg(Arg::new("name").long("name"))
+                .arg(Arg::new("start_line").long("start").value_parser(clap::value_parser!(usize)))
+                .arg(Arg::new("end_line").long("end").value_parser(clap::value_parser!(usize))),
+        )
+        .subcommand(
+            Command::new("changes")
+                .about("Structural summary of working copy vs HEAD (nimt repo only)")
+                .arg(Arg::new("path")),
         )
         .subcommand(
             Command::new("replace-symbol")
@@ -172,6 +193,39 @@ fn edit_tools() -> Vec<Value> {
     ]
 }
 
+const HIST_NOTE: &str = " Only works inside a nimt repository (otherwise returns an error: use git).";
+
+fn history_tools() -> Vec<Value> {
+    let path = json!({"type": "string", "description": "File, relative to the project root"});
+    vec![
+        json!({
+            "name": "history",
+            "description": format!("Which commits changed one declaration, newest first: hash, author, date, message and short structural edit lines (`~ return_statement`, `R old → new`, `+ …`). Follows the declaration across renames and moves. Use it to answer why/when a function changed; prefer it over git log -L.{HIST_NOTE}"),
+            "inputSchema": {"type": "object", "properties": {
+                "path": path,
+                "name": {"type": "string", "description": "Qualified dotted name, e.g. Cart.checkout, or `:LINE` for the innermost declaration at a line"},
+                "max_entries": {"type": "integer", "description": "Maximum changes returned (default 20)"}},
+                "required": ["path", "name"]}
+        }),
+        json!({
+            "name": "blame",
+            "description": format!("Per-line blame of the committed (HEAD) version: for each line, the change, author and date that last touched its declaration. Limit it with `name` (a declaration) or `start_line`+`end_line`; with neither, the whole file.{HIST_NOTE}"),
+            "inputSchema": {"type": "object", "properties": {
+                "path": path,
+                "name": {"type": "string", "description": "Qualified dotted name of the declaration to blame"},
+                "start_line": {"type": "integer", "description": "First line (1-based), with end_line"},
+                "end_line": {"type": "integer", "description": "Last line, inclusive"}},
+                "required": ["path"]}
+        }),
+        json!({
+            "name": "changes",
+            "description": format!("Structural summary of uncommitted work: per changed file, the declaration-level edits of the working copy vs HEAD. Use it to review what you or the user changed so far.{HIST_NOTE}"),
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "Limit to this file or directory (default: everything)"}}}
+        }),
+    ]
+}
+
 /// Tool descriptors for `tools/list`.
 fn tool_list() -> Value {
     let mut tools = json!([
@@ -242,6 +296,7 @@ fn tool_list() -> Value {
         }
     ]);
     tools.as_array_mut().unwrap().extend(edit_tools());
+    tools.as_array_mut().unwrap().extend(history_tools());
     tools
 }
 
@@ -287,6 +342,16 @@ fn call_tool(root: &Root, index: &mut SymbolIndex, name: &str, a: &Value) -> Res
             };
             to_json(tools::references(root, get_str(a, "path")?, target, get_usize(a, "max_results")?.unwrap_or(100)))
         }
+        "history" => to_json(history::history(root, get_str(a, "path")?, get_str(a, "name")?, get_usize(a, "max_entries")?.unwrap_or(20))),
+        "blame" => {
+            let range = match (get_usize(a, "start_line")?, get_usize(a, "end_line")?) {
+                (Some(s), Some(e)) => Some((s, e)),
+                (None, None) => None,
+                _ => return Err(anyhow!("give both `start_line` and `end_line`")),
+            };
+            to_json(history::blame(root, get_str(a, "path")?, a.get("name").and_then(Value::as_str), range))
+        }
+        "changes" => to_json(history::changes(root, a.get("path").and_then(Value::as_str))),
         "replace_symbol" => {
             to_json(edit::replace_symbol(root, get_str(a, "path")?, get_str(a, "name")?, get_str(a, "new_text")?, dry_run(a)))
         }
@@ -405,7 +470,7 @@ pub fn run_code(m: &ArgMatches) -> Result<()> {
         }
     }
     if let Ok(Some(v)) = sub.try_get_one::<usize>("max") {
-        a.insert("max_results".into(), json!(v));
+        a.insert(if tool == "history" { "max_entries" } else { "max_results" }.into(), json!(v));
     }
     if let Ok(Some(true)) = sub.try_get_one::<bool>("skeleton").map(|v| v.copied()) {
         a.insert("skeleton".into(), json!(true));

@@ -1,0 +1,69 @@
+# nimt code tools for agents
+
+`nimt mcp` is an MCP server (newline-delimited JSON-RPC over stdio) that gives a coding agent declaration-level views and edits of TypeScript, TSX and Rust code, plus structural history when the project is a nimt repository. It works on the project root (the nimt repo root, else the working directory; override with `--root`).
+
+## Install
+
+```bash
+cargo install --path libs/nimt-cli     # installs the `nimt` binary
+```
+
+The repo-root `.mcp.json` registers the server for this project (`nimt mcp`), so `nimt` must be on `PATH`. To register it for every project instead:
+
+```bash
+claude mcp add --scope user nimt -- nimt mcp
+```
+
+## Tools
+
+Paths are relative to the project root. Names are dotted (`Cart.checkout`); a unique suffix works for reads, and `name#LINE` disambiguates same-named declarations in the edit tools.
+
+Read:
+- `outline(path, skeleton?, max_results?)`: use to learn what a file or directory contains; `skeleton=true` adds signatures with bodies elided.
+- `symbol(path, name, max_lines?)`: use to read one declaration instead of the whole file.
+- `find_symbol(query, max_results?)`: use when you know part of a name but not where it lives.
+- `context(path, line)`: use to interpret a stack trace, compiler error or grep hit (enclosing declarations and statement).
+- `references(path, name | line+col, max_results?)`: use to find call sites; in-file results are scope-aware, other files are textual matches.
+
+Edit (all take `dry_run`; they refuse and leave the file untouched if the result would not parse, and return a compact diff):
+- `replace_symbol(path, name, new_text)`: rewrite one declaration (its doc comment/attributes are part of it).
+- `insert(path, text, after|before|inside, position?)`: add a declaration or statement relative to another.
+- `delete_symbol(path, name)`: remove a declaration with its doc comment.
+- `rename(path, name, new_name)`: scope-aware in-file rename; other-file matches are reported, not changed.
+- `move_symbol(path, name, to_path?, after?)`: reorder within a file or move to another file.
+- `extract_function(path, start_line, end_line, name)`: pull whole statements into a new function.
+
+History (nimt repositories only; elsewhere they return an error saying to use git):
+- `history(path, name, max_entries?)`: use to learn why/when a declaration changed (hash, author, date, message, short edit lines such as `~ return_statement`, `R old → new`).
+- `blame(path, name? | start_line+end_line?)`: use to see who last changed each line; reflects the committed (HEAD) version.
+- `changes(path?)`: use to review uncommitted work as declaration-level edits per file.
+
+## Workflows
+
+- Understand a file: `outline(path, skeleton=true)`, then `symbol` for the parts you need.
+- Find code: `find_symbol(query)`, then `symbol`.
+- Change one function: `symbol`, then `replace_symbol` with `dry_run=true`, then again without.
+- Restructure: `move_symbol` (same or other file), `extract_function`, `rename`; then fix imports and other-file references by hand.
+- Why did this change: `history(path, name)`, then `blame` for line-level detail; `changes` for what is uncommitted.
+
+## Limits
+
+- TypeScript, TSX and Rust only.
+- Cross-file references are textual identifier matches, not resolved symbols.
+- `move_symbol` does not update imports or `use` statements; `rename` only renames inside the file.
+- History tools need a nimt repository and committed files; blame granularity is the statement.
+
+## Running manually
+
+The same tools are available as JSON on the command line:
+
+```bash
+nimt code outline src/cart.ts --skeleton --pretty
+nimt code symbol src/cart.ts Cart.checkout
+nimt code replace-symbol src/cart.ts Cart.checkout --stdin --dry-run < new.ts
+nimt code history src/cart.ts Cart.checkout -n 5
+nimt code blame src/cart.ts --name Cart.checkout
+nimt code changes
+```
+
+Use `nimt code --help` for the full list; `--root DIR` selects the project.

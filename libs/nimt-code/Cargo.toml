@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 nimt-core.workspace = true
 nimt-store.workspace = true
+nimt-diff.workspace = true
 tree-sitter.workspace = true
 streaming-iterator.workspace = true
 ignore.workspace = true
