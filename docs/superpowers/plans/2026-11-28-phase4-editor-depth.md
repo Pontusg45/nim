@@ -81,6 +81,11 @@ enum Locate { Name(String), Content([u8; 32]) }
   the declaration (looked up in the text from when F2 was pressed); Escape
   cancels. Test: rename + full body rewrite keeps the id through commit.
 - Slice 6 done: README key table, spec §10 "Phase 4 as built".
+- Final review fixes: delete takes a list item's trailing comma; Rust
+  attributes attach to any anchor (statements too), not only declarations;
+  a move that would add syntax errors (a block's tail expression) is refused;
+  lifetimes are not renamed; a rename session ends on any edit outside its
+  occurrence, and Enter outside it is a normal newline.
 
 ## Known limitations
 - Rename is text-based: shadowed or unrelated identifiers with the same name
@@ -88,5 +93,8 @@ enum Locate { Name(String), Content([u8; 32]) }
 - Outline / History / Conflicts updates still run on the main thread (after
   the 150 ms debounce); only the gutter diff is on a background thread.
 - Undo/redo reparse from scratch (their ranges are not tracked).
+- An intent log is matched only by HEAD: if HEAD returns to an earlier change
+  without a commit/checkout/fast-forward, old intents apply again; undoing a
+  command does not remove its intent (pins need a unique kind+name/shape match).
 - Key bindings and the rename session are not checked in the running app
   (no keystroke permissions for the agent); the logic is tested in the lib.

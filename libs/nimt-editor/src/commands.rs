@@ -62,12 +62,24 @@ pub fn move_anchor(text: &str, lang: Language, offset: usize, dir: Direction) ->
     let new = format!("{}{between}{}", &text[second.clone()], &text[first.clone()]);
     // Where `me` lands in the new text.
     let me_start = if me.start < other.start { first.start + second.len() + between.len() } else { first.start };
+    // Refuse a swap that breaks the syntax (e.g. a block's tail expression).
+    let mut after = text.to_string();
+    after.replace_range(first.start..second.end, &new);
+    if error_count(&after, lang) > error_count(text, lang) {
+        return None;
+    }
     let a = &t.anchors[i];
     Some(CommandEdit {
         range: first.start..second.end,
         text: new,
         cursor: me_start + (offset - me.start).min(me.len()),
         intent: Some((me.start, a.kind.clone(), Locate::Shape(a.shape_hash))),
+    })
+}
+
+fn error_count(text: &str, lang: Language) -> usize {
+    parse(text, lang).map_or(usize::MAX, |ast| {
+        ast.nodes.iter().filter(|n| n.flags & nimt_core::format::FLAG_ERROR != 0).count()
     })
 }
 
@@ -79,7 +91,10 @@ pub fn delete_anchor(text: &str, lang: Language, offset: usize) -> Option<Comman
     let line_start = text[..r.start].rfind('\n').map_or(0, |p| p + 1);
     let line_end = text[r.end..].find('\n').map_or(text.len(), |p| r.end + p + 1);
     let blank = |s: &str| s.chars().all(|c| c == ' ' || c == '\t' || c == '\r');
-    if blank(&text[line_start..r.start]) && blank(text[r.end..line_end].trim_end_matches('\n')) {
+    // A list item's separator (`a: u32,`) goes with it.
+    let rest = text[r.end..line_end].trim_end_matches('\n');
+    let rest = rest.trim_start_matches([' ', '\t']).strip_prefix(',').unwrap_or(rest);
+    if blank(&text[line_start..r.start]) && blank(rest) {
         r = line_start..line_end;
     }
     Some(CommandEdit { cursor: r.start, range: r, text: String::new(), intent: None })
@@ -98,7 +113,14 @@ fn identifiers(text: &str, lang: Language) -> Option<Vec<(Range<usize>, String)>
         let tok = ast.strings.get(t.text).unwrap_or("");
         pos += leading.len();
         let kind = ast.kind_table.get(t.kind).unwrap_or("");
-        if t.named && kind.contains("identifier") {
+        // Rust lifetimes (`'a`) hold an identifier too: not a rename target.
+        let in_lifetime = ast
+            .nodes
+            .get(t.owner as usize)
+            .and_then(|n| n.parent_idx())
+            .and_then(|p| ast.kind_str(&ast.nodes[p as usize]))
+            == Some("lifetime");
+        if t.named && kind.contains("identifier") && !in_lifetime {
             out.push((pos..pos + tok.len(), tok.to_string()));
         }
         pos += tok.len();

@@ -205,7 +205,10 @@ fn attach_doc_comments(ast: &mut AstFile, source: &str, spec: &LanguageSpec) {
         for k in 1..kids.len() {
             let d = &ast.nodes[kids[k] as usize];
             let kind = ast.kind_table.get(d.kind).unwrap_or("");
-            if d.flags & FLAG_ANCHOR == 0 || !spec.is_decl(kind) {
+            // Doc comments attach to declarations; prefix code (attributes)
+            // to any anchor, so it moves with the statement it annotates.
+            let decl = spec.is_decl(kind);
+            if d.flags & FLAG_ANCHOR == 0 || (!decl && spec.attached_prefix_kinds.is_empty()) {
                 continue;
             }
             let mut start = d.span_start as usize;
@@ -213,7 +216,7 @@ fn attach_doc_comments(ast: &mut AstFile, source: &str, spec: &LanguageSpec) {
             for j in (0..k).rev() {
                 let c = &ast.nodes[kids[j] as usize];
                 let ckind = ast.kind_table.get(c.kind).unwrap_or("");
-                let doc = c.flags & FLAG_EXTRA != 0 && spec.doc_comment_kinds.contains(&ckind);
+                let doc = decl && c.flags & FLAG_EXTRA != 0 && spec.doc_comment_kinds.contains(&ckind);
                 let prefix = spec.attached_prefix_kinds.contains(&ckind);
                 if !(doc || prefix)
                     || taken.contains(&kids[j])

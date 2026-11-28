@@ -86,3 +86,23 @@ fn rename_rust_fn() {
     let e = rename_all(src, Language::Rust, "add", "plus", 0).unwrap();
     assert_eq!(apply(src, &e), "fn plus(a: u32) -> u32 { a }\nfn main() { plus(1); }\n");
 }
+
+#[test]
+fn review_fixes() {
+    use nimt_editor::commands::rename_all;
+    // Struct field delete takes its comma.
+    let src = "struct S {\n    a: u32,\n    b: u32,\n}\n";
+    let e = delete_anchor(src, Language::Rust, src.find("a:").unwrap()).unwrap();
+    assert_eq!(apply(src, &e), "struct S {\n    b: u32,\n}\n");
+    // A statement's attribute moves with it.
+    let src = "fn f() {\n    #[allow(unused)]\n    let a = 1;\n    let b = 2;\n}\n";
+    let e = move_anchor(src, Language::Rust, src.find("let a").unwrap(), Direction::Down).unwrap();
+    assert_eq!(apply(src, &e), "fn f() {\n    let b = 2;\n    #[allow(unused)]\n    let a = 1;\n}\n");
+    // Moving a tail expression would break the block: refused.
+    let src = "fn f() -> i32 {\n    let a = 1;\n    a\n}\n";
+    assert!(move_anchor(src, Language::Rust, src.rfind("a\n").unwrap(), Direction::Up).is_none());
+    // Lifetimes are not renamed.
+    let src = "fn a<'a>(x: &'a str) -> &'a str { x }\n";
+    let e = rename_all(src, Language::Rust, "a", "z", 0).unwrap();
+    assert_eq!(apply(src, &e), "fn z<'a>(x: &'a str) -> &'a str { x }\n");
+}

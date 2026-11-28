@@ -42,7 +42,9 @@ struct RenameSession {
     /// Buffer text when the rename started (the declaration's id is looked
     /// up in it).
     old_text: String,
+    /// The retyped occurrence: `start..end` in the current text.
     start: usize,
+    end: usize,
     old_name: String,
     target: Option<(usize, String)>,
 }
@@ -342,7 +344,8 @@ impl EditorView {
         let text = self.buffer.text();
         let Some(r) = identifier_at(&text, lang, self.cursor) else { return };
         let target = rename_target(&text, lang, self.cursor);
-        self.rename = Some(RenameSession { old_name: text[r.clone()].to_string(), start: r.start, target, old_text: text });
+        self.rename =
+            Some(RenameSession { old_name: text[r.clone()].to_string(), start: r.start, end: r.end, target, old_text: text });
         self.set_selection(r, cx);
     }
 
@@ -355,7 +358,8 @@ impl EditorView {
     fn finish_rename(&mut self, cx: &mut Context<Self>) {
         let (Some(s), Some(lang)) = (self.rename.take(), self.lang) else { return };
         let text = self.buffer.text();
-        let Some(r) = identifier_at(&text, lang, s.start) else { return };
+        // The occurrence must still be exactly the session's region.
+        let Some(r) = identifier_at(&text, lang, s.start).filter(|r| *r == (s.start..s.end)) else { return };
         let new_name = text[r].to_string();
         if new_name == s.old_name {
             return;
@@ -378,6 +382,14 @@ impl EditorView {
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        // A rename session only survives edits inside its occurrence.
+        if let Some(r) = &mut self.rename {
+            if range.start >= r.start && range.end <= r.end {
+                r.end = r.end - range.len() + text.len();
+            } else {
+                self.rename = None;
+            }
+        }
         if let Some(syntax) = &mut self.syntax {
             syntax.edit(&self.buffer.text(), range.clone(), text);
         }
@@ -467,9 +479,11 @@ impl EditorView {
         }
     }
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
-        if self.rename.is_some() {
+        let in_rename = self.rename.as_ref().is_some_and(|r| (r.start..=r.end).contains(&self.cursor));
+        if in_rename {
             return self.finish_rename(cx);
         }
+        self.rename = None;
         self.edit(self.selection(), "\n", cx);
     }
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
