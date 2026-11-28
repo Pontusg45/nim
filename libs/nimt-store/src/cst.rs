@@ -2,11 +2,20 @@ use crate::error::{Error, Result};
 use crate::hash::Hash;
 use crate::object::{CstItem, FileObject, NodeObject, Object};
 use crate::store::Store;
-use nimt_core::format::{AstFile, NULL_INDEX};
+use nimt_core::format::{AstFile, FLAG_ANCHOR, NULL_INDEX};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 /// Store the CST of a lossless `AstFile` as a DAG of `NodeObject`s.
 /// The returned `FileObject` is not stored; the caller puts it.
 pub fn store_cst(store: &Store, ast: &AstFile) -> Result<FileObject> {
+    store_cst_anchors(store, ast).map(|(f, _)| f)
+}
+
+/// Like [`store_cst`], also returning the object hash of every anchor,
+/// keyed by its index in `ast.nodes`. Each `FLAG_ANCHOR` node is its own
+/// `NodeObject`; everything else is inlined into its enclosing anchor.
+pub fn store_cst_anchors(store: &Store, ast: &AstFile) -> Result<(FileObject, HashMap<u32, Hash>)> {
     if !ast.lossless {
         return Err(Error::NotLossless);
     }
@@ -40,15 +49,15 @@ pub fn store_cst(store: &Store, ast: &AstFile) -> Result<FileObject> {
         }
     }
 
-    let ctx = Ctx { store, ast, own: &own, first_tok: &first_tok };
+    let ctx = Ctx { store, ast, own: &own, first_tok: &first_tok, anchors: RefCell::default() };
     let root = if n == 0 {
         store.put(&Object::Node(NodeObject { items: Vec::new() }))?
     } else {
         let mut items = Vec::new();
-        ctx.emit(0, 0, &mut items)?;
+        ctx.emit(0, &mut items)?;
         store.put(&Object::Node(NodeObject { items }))?
     };
-    Ok(FileObject::Cst { language: ast.language, root, trailing })
+    Ok((FileObject::Cst { language: ast.language, root, trailing }, ctx.anchors.into_inner()))
 }
 
 fn bad() -> Error {
@@ -60,6 +69,7 @@ struct Ctx<'a> {
     ast: &'a AstFile,
     own: &'a [Vec<usize>],
     first_tok: &'a [usize],
+    anchors: RefCell<HashMap<u32, Hash>>,
 }
 
 impl Ctx<'_> {
@@ -68,8 +78,8 @@ impl Ctx<'_> {
     }
 
     /// Emit Open, interleaved tokens/children, Close for node `idx`.
-    /// Children of the root (depth 0) become anchors.
-    fn emit(&self, idx: u32, depth: usize, out: &mut Vec<CstItem>) -> Result<()> {
+    /// Anchor children become their own objects.
+    fn emit(&self, idx: u32, out: &mut Vec<CstItem>) -> Result<()> {
         let node = &self.ast.nodes[idx as usize];
         let kind = self.ast.kind_table.get(node.kind).ok_or_else(bad)?.to_string();
         out.push(CstItem::Open { kind });
@@ -92,13 +102,14 @@ impl Ctx<'_> {
                 out.push(self.token(own[oi])?);
                 oi += 1;
             }
-            if depth == 0 {
+            if self.ast.nodes[ci as usize].flags & FLAG_ANCHOR != 0 {
                 let mut sub = Vec::new();
-                self.emit(ci, depth + 1, &mut sub)?;
+                self.emit(ci, &mut sub)?;
                 let h = self.store.put(&Object::Node(NodeObject { items: sub }))?;
+                self.anchors.borrow_mut().insert(ci, h);
                 out.push(CstItem::Anchor(h));
             } else {
-                self.emit(ci, depth + 1, out)?;
+                self.emit(ci, out)?;
             }
         }
         while oi < own.len() {

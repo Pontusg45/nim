@@ -133,11 +133,9 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
     };
 
     // Error regions.
-    for i in 0..n {
-        if ast.nodes[i].flags & FLAG_ERROR != 0 {
-            if let Some(inner) = enc[i] {
-                tree.anchors[inner].error = true;
-            }
+    for (node, inner) in ast.nodes.iter().zip(&enc) {
+        if let (true, Some(inner)) = (node.flags & FLAG_ERROR != 0, inner) {
+            tree.anchors[*inner].error = true;
         }
     }
 

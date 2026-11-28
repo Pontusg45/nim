@@ -3,11 +3,12 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
-use nimt_store::Repo;
+use nimt_diff::anchor::{Edit, NodeId};
+use nimt_store::{FileDiff, FileStatus, Repo};
 
 pub fn command() -> Command {
     Command::new("vcs")
-        .about("Version control: init, commit, log, cat")
+        .about("Version control: init, commit, log, cat, diff")
         .subcommand_required(true)
         .subcommand(Command::new("init").about("Create an empty nimt repository in the current directory"))
         .subcommand(
@@ -17,6 +18,12 @@ pub fn command() -> Command {
                 .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR or \"unknown\")")),
         )
         .subcommand(Command::new("log").about("Show changes, newest first"))
+        .subcommand(
+            Command::new("diff")
+                .about("Show structural changes between revisions (default: HEAD vs working copy)")
+                .arg(Arg::new("from").help("Old revision (default: HEAD)"))
+                .arg(Arg::new("to").help("New revision (default: working copy)")),
+        )
         .subcommand(
             Command::new("cat")
                 .about("Print a file as of a revision")
@@ -49,6 +56,17 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                 println!("{} {} {}", h.short(), c.author, first_line(&c.message));
             }
         }
+        Some(("diff", sub)) => {
+            let repo = Repo::open(&cwd)?;
+            let from_name = sub.get_one::<String>("from").map(String::as_str).unwrap_or("HEAD");
+            let from = repo.resolve(from_name)?;
+            let to = sub.get_one::<String>("to").map(|r| repo.resolve(r)).transpose()?;
+            let mut out = std::io::stdout().lock();
+            for fd in repo.diff(&from, to.as_ref())? {
+                write_file_diff(&mut out, &fd)?;
+            }
+            out.flush()?;
+        }
         Some(("cat", sub)) => {
             let repo = Repo::open(&cwd)?;
             let path = sub.get_one::<String>("path").unwrap();
@@ -69,4 +87,72 @@ pub fn run(m: &ArgMatches) -> Result<()> {
 
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
+}
+
+fn short(id: NodeId) -> String {
+    id.to_string()[..8].to_string()
+}
+
+fn label(fd: &FileDiff, id: NodeId) -> String {
+    match fd.labels.get(&id) {
+        Some(l) => match &l.name {
+            Some(n) => format!("{} {n}", l.kind),
+            None => l.kind.clone(),
+        },
+        None => "anchor".to_string(),
+    }
+}
+
+fn clip(s: &str) -> String {
+    const MAX: usize = 40;
+    if s.chars().count() <= MAX {
+        format!("{s:?}")
+    } else {
+        format!("{:?}…", s.chars().take(MAX).collect::<String>())
+    }
+}
+
+fn write_file_diff(out: &mut impl Write, fd: &FileDiff) -> std::io::Result<()> {
+    let status = match fd.status {
+        FileStatus::Added => 'A',
+        FileStatus::Deleted => 'D',
+        FileStatus::Modified => 'M',
+    };
+    writeln!(out, "{status} {}", fd.path)?;
+    if !fd.structural {
+        return writeln!(out, "  (text change)");
+    }
+    for e in &fd.edits {
+        let id = e.id();
+        let tag = format!("#{}", short(id));
+        match e {
+            Edit::Insert { .. } => writeln!(out, "  + {} {tag}", label(fd, id))?,
+            Edit::Delete { .. } => writeln!(out, "  - {} {tag}", label(fd, id))?,
+            Edit::Rename { old, new, .. } => {
+                let kind = fd.labels.get(&id).map(|l| l.kind.as_str()).unwrap_or("anchor");
+                writeln!(out, "  R {kind} {old} → {new} {tag}")?
+            }
+            Edit::Update { tokens, trivia_only: true, .. } => {
+                debug_assert!(tokens.is_empty());
+                writeln!(out, "  ~ {} {tag} (format)", label(fd, id))?
+            }
+            Edit::Update { tokens, .. } => {
+                let changes: Vec<String> =
+                    tokens.iter().map(|t| format!("{} → {}", clip(&t.old_text), clip(&t.new_text))).collect();
+                writeln!(out, "  ~ {} {tag} {}", label(fd, id), changes.join(", "))?
+            }
+            Edit::Move { new_parent, new_path, .. } => {
+                let to = match new_parent {
+                    Some(p) => format!("into {} #{}", label(fd, *p), short(*p)),
+                    None => "to top level".to_string(),
+                };
+                let path = new_path.as_ref().map(|p| format!(" in {p}")).unwrap_or_default();
+                writeln!(out, "  > {} {tag} {to}{path}", label(fd, id))?
+            }
+            Edit::Opaque { text_hunks, .. } => {
+                writeln!(out, "  ? {} {tag} ({} text hunks)", label(fd, id), text_hunks.len())?
+            }
+        }
+    }
+    Ok(())
 }

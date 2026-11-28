@@ -47,3 +47,11 @@ fn deleted_function_marks_one_line() {
     assert_eq!(marks.len(), 1, "{marks:?}");
     assert_eq!(marks[0].kind, MarkKind::Deleted);
 }
+
+#[test]
+fn operator_change_marks_line() {
+    let head = "function f(a, b) {\n  return a + b;\n}\n";
+    let cur = "function f(a, b) {\n  return a - b;\n}\n";
+    let marks = gutter_marks(Some(head), cur, L);
+    assert!(marks.contains(&m(1, MarkKind::Modified)), "{marks:?}");
+}

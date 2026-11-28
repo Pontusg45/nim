@@ -133,3 +133,37 @@ fn cat_parent_relative_path() {
         .success()
         .stdout("let a = 1;\n");
 }
+
+#[test]
+fn diff_shows_rename_with_same_node_id() {
+    let d = tempfile::tempdir().unwrap();
+    nimt(d.path()).args(["vcs", "init"]).assert().success();
+    fs::write(d.path().join("a.ts"), "function greet(n: string) {\n  log(n);\n  return n;\n}\n").unwrap();
+    nimt(d.path()).args(["vcs", "commit", "-m", "one"]).assert().success();
+    fs::write(d.path().join("a.ts"), "function hello(n: string) {\n  log(n, 1);\n  return n;\n}\n").unwrap();
+
+    // Working copy against HEAD.
+    let wc = stdout_of(nimt(d.path()).args(["vcs", "diff"]));
+    nimt(d.path()).args(["vcs", "commit", "-m", "two"]).assert().success();
+    let out = stdout_of(nimt(d.path()).args(["vcs", "diff", "HEAD~1", "HEAD"]));
+    assert_eq!(wc, out, "working-copy diff equals the committed diff");
+
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some("M a.ts"));
+    let rename = lines.next().unwrap();
+    let re = predicate::str::is_match(r"^  R function_declaration greet → hello #[0-9a-f]{8}$").unwrap();
+    assert!(re.eval(rename), "{out}");
+    let update = lines.next().unwrap();
+    assert!(update.starts_with("  ~ expression_statement #"), "{out}");
+    assert!(update.ends_with(r#""" → ", 1""#), "{out}");
+    assert_eq!(lines.next(), None, "{out}");
+}
+
+#[test]
+fn diff_without_changes_is_empty() {
+    let d = tempfile::tempdir().unwrap();
+    nimt(d.path()).args(["vcs", "init"]).assert().success();
+    fs::write(d.path().join("a.ts"), "let a = 1;\n").unwrap();
+    nimt(d.path()).args(["vcs", "commit", "-m", "one"]).assert().success();
+    assert_eq!(stdout_of(nimt(d.path()).args(["vcs", "diff"])), "");
+}

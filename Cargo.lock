@@ -3770,6 +3770,7 @@ dependencies = [
  "blake3",
  "ignore",
  "nimt-core",
+ "nimt-diff",
  "serde",
  "tempfile",
  "thiserror 2.0.18",
