@@ -73,7 +73,7 @@ impl Repo {
 
     /// Anchors of `path` at `rev`, with their stored NodeIds.
     pub fn anchors(&self, rev: &Hash, path: &str) -> Result<FileAnchors> {
-        let bytes = self.read_file(Some(*rev), path)?.ok_or_else(|| Error::PathNotFound(path.to_string()))?;
+        let bytes = self.read_view(Some(*rev), path)?.ok_or_else(|| Error::PathNotFound(path.to_string()))?;
         let (ast, tree) = parse_cst(path, &bytes)?;
         let map = self.identities(rev)?;
         let entries = map.get(path).ok_or_else(|| Error::NotStructural(path.to_string()))?;
@@ -94,7 +94,7 @@ impl Repo {
     pub fn head_anchors(&self, path: &str) -> Result<Option<(FileAnchors, Vec<u8>)>> {
         let Some(h) = self.head()? else { return Ok(None) };
         match self.anchors(&h, path) {
-            Ok(fa) => Ok(self.read_file(Some(h), path)?.map(|b| (fa, b))),
+            Ok(fa) => Ok(self.read_view(Some(h), path)?.map(|b| (fa, b))),
             Err(Error::PathNotFound(_) | Error::NotStructural(_) | Error::IdentityMismatch(_)) => Ok(None),
             Err(e) => Err(e),
         }

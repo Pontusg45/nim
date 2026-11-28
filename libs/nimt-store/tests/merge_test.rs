@@ -52,7 +52,7 @@ fn bookmarks_follow_commits() {
 #[test]
 fn clean_merge_of_different_functions() {
     let (d, r, o, t) = diverged(&[("a.ts", &BASE.replace("1;", "10;"))], &[("a.ts", &BASE.replace("2;", "20;"))]);
-    let MergeOutcome::Merged(m) = r.merge(&t, "merge topic", "t").unwrap() else { panic!("not merged") };
+    let MergeOutcome::Merged { change: m, .. } = r.merge(&t, "merge topic", "t").unwrap() else { panic!("not merged") };
     assert_eq!(read(d.path(), "a.ts"), BASE.replace("1;", "10;").replace("2;", "20;"));
     let c = r.change(&m).unwrap();
     assert_eq!(c.parents, vec![o, t]);
@@ -76,18 +76,63 @@ fn merge_takes_one_sided_file_changes_and_new_files() {
         &[("a.ts", &BASE.replace("1;", "10;"))],
         &[("notes.txt", "two\n"), ("b.ts", "export const b = 1;\n")],
     );
-    assert!(matches!(r.merge(&t, "m", "t").unwrap(), MergeOutcome::Merged(_)));
+    assert!(matches!(r.merge(&t, "m", "t").unwrap(), MergeOutcome::Merged { .. }));
     assert_eq!(read(d.path(), "notes.txt"), "two\n");
     assert_eq!(read(d.path(), "b.ts"), "export const b = 1;\n");
     assert_eq!(read(d.path(), "a.ts"), BASE.replace("1;", "10;"));
 }
 
 #[test]
-fn conflicting_edits_are_refused_for_now() {
-    let (d, r, o, t) = diverged(&[("a.ts", &BASE.replace("1;", "10;"))], &[("a.ts", &BASE.replace("1;", "11;"))]);
-    assert!(matches!(r.merge(&t, "m", "t"), Err(Error::MergeConflicts(_))));
-    assert_eq!(r.head().unwrap(), Some(o));
-    assert_eq!(read(d.path(), "a.ts"), BASE.replace("1;", "10;"));
+fn conflicting_edits_are_stored_and_written_as_markers() {
+    let (d, r, o, t) = diverged(&[("a.ts", &BASE.replace("1;", "10;"))], &[("a.ts", &BASE.replace("1;", "11;").replace("2;", "20;"))]);
+    let MergeOutcome::Merged { change: m, conflicts } = r.merge(&t, "m", "t").unwrap() else { panic!() };
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(r.change(&m).unwrap().parents, vec![o, t]);
+    let disk = read(d.path(), "a.ts");
+    let expected = "function f() {\n<<<<<<< ours\n  return 10;\n||||||| base\n  return 1;\n=======\n  return 11;\n>>>>>>> theirs\n}\n\nfunction g() {\n  return 20;\n}\n";
+    assert_eq!(disk, expected);
+    assert_eq!(r.read_file(Some(m), "a.ts").unwrap().unwrap(), expected.as_bytes());
+    assert_eq!(r.read_view(Some(m), "a.ts").unwrap().unwrap(), BASE.replace("1;", "10;").replace("2;", "20;").as_bytes());
+    assert_eq!(r.conflicted_files(&m).unwrap().len(), 1);
+    // Blame works on the view.
+    assert_eq!(r.blame(&m, "a.ts", HistoryOptions::default()).unwrap().len(), 7);
+
+    // Unchanged → nothing to commit; edited with markers → error.
+    assert!(matches!(r.commit("x", "t"), Err(Error::NothingToCommit)));
+    w(d.path(), "notes.txt", "changed\n");
+    let keep = r.commit("unrelated", "t").unwrap();
+    assert_eq!(r.conflicted_files(&keep).unwrap().len(), 1, "conflict carried");
+    w(d.path(), "a.ts", &expected.replace("return 20;", "return 21;"));
+    assert!(matches!(r.commit("x", "t"), Err(Error::UnresolvedConflicts(_))));
+
+    // Resolve: ids of f's statement carry over from the view.
+    let resolved = BASE.replace("1;", "11;").replace("2;", "20;");
+    w(d.path(), "a.ts", &resolved);
+    let fixed = r.commit("resolve", "t").unwrap();
+    assert!(r.conflicted_files(&fixed).unwrap().is_empty());
+    let before: Vec<_> = r.identities(&m).unwrap()["a.ts"].iter().map(|e| e.id).collect();
+    let after: Vec<_> = r.identities(&fixed).unwrap()["a.ts"].iter().map(|e| e.id).collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn delete_modify_conflict_markers() {
+    let without_g = "function f() {\n  return 1;\n}\n";
+    let (d, r, _o, t) = diverged(&[("a.ts", without_g)], &[("a.ts", &BASE.replace("2;", "20;"))]);
+    let MergeOutcome::Merged { conflicts, .. } = r.merge(&t, "m", "t").unwrap() else { panic!() };
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(
+        read(d.path(), "a.ts"),
+        "function f() {\n  return 1;\n}\n<<<<<<< ours\n||||||| base\nfunction g() {\n  return 2;\n}\n=======\nfunction g() {\n  return 20;\n}\n>>>>>>> theirs\n"
+    );
+}
+
+#[test]
+fn text_file_conflict_is_whole_file() {
+    let (d, r, _o, t) = diverged(&[("notes.txt", "ours\n")], &[("notes.txt", "theirs\n")]);
+    let MergeOutcome::Merged { conflicts, .. } = r.merge(&t, "m", "t").unwrap() else { panic!() };
+    assert_eq!(conflicts, vec!["notes.txt: both sides changed the file".to_string()]);
+    assert_eq!(read(d.path(), "notes.txt"), "<<<<<<< ours\nours\n||||||| base\none\n=======\ntheirs\n>>>>>>> theirs\n");
 }
 
 #[test]
@@ -130,7 +175,7 @@ fn merge_base_is_nearest_common_ancestor() {
     let (_d, r, o, t) = diverged(&[("a.ts", &BASE.replace("1;", "10;"))], &[("a.ts", &BASE.replace("2;", "20;"))]);
     let base = r.change(&o).unwrap().parents[0];
     assert_eq!(r.merge_base(&o, &t).unwrap(), Some(base));
-    let MergeOutcome::Merged(m) = r.merge(&t, "m", "t").unwrap() else { panic!() };
+    let MergeOutcome::Merged { change: m, .. } = r.merge(&t, "m", "t").unwrap() else { panic!() };
     assert_eq!(r.merge_base(&m, &t).unwrap(), Some(t));
 }
 
@@ -139,7 +184,7 @@ fn blame_and_history_follow_the_second_parent() {
     let theirs_src = format!("{}\nfunction h() {{\n  return 3;\n}}\n", BASE.replace("2;", "20;"));
     let (_d, r, o, t) = diverged(&[("a.ts", &BASE.replace("1;", "10;"))], &[("a.ts", &theirs_src)]);
     let base = r.change(&o).unwrap().parents[0];
-    let MergeOutcome::Merged(m) = r.merge(&t, "m", "t").unwrap() else { panic!() };
+    let MergeOutcome::Merged { change: m, .. } = r.merge(&t, "m", "t").unwrap() else { panic!() };
     let opts = HistoryOptions::default();
     let blame: Vec<Option<Hash>> = r.blame(&m, "a.ts", opts).unwrap().into_iter().map(|b| b.change).collect();
     // f(){ / return 10 / } / blank / g(){ / return 20 / } / blank / h(){ / return 3 / }

@@ -19,6 +19,7 @@ pub fn command() -> Command {
                 .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR or \"unknown\")")),
         )
         .subcommand(Command::new("log").about("Show changes, newest first"))
+        .subcommand(Command::new("status").about("Show changed files and unresolved conflicts in the working copy"))
         .subcommand(
             Command::new("diff")
                 .about("Show structural changes between revisions (default: HEAD vs working copy)")
@@ -115,6 +116,34 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                 println!("{}{deco} {} {}", h.short(), c.author, first_line(&c.message));
             }
         }
+        Some(("status", _)) => {
+            let repo = Repo::open(&cwd)?;
+            match repo.active_bookmark()? {
+                Some(b) => println!("On bookmark {b}"),
+                None => println!("No active bookmark"),
+            }
+            let Some(head) = repo.head()? else {
+                println!("No changes yet");
+                return Ok(());
+            };
+            let diffs = repo.diff(&head, None)?;
+            let conflicts = repo.conflicts(&head)?;
+            let changed: std::collections::HashSet<&str> = diffs.iter().map(|d| d.path.as_str()).collect();
+            if diffs.is_empty() && conflicts.is_empty() {
+                println!("Working copy clean");
+            }
+            for d in &diffs {
+                let c = conflicts.iter().any(|(p, _)| *p == d.path);
+                let note = if c { " (was conflicted; commit to resolve)" } else { "" };
+                println!("{} {}{note}", status_char(d.status), d.path);
+            }
+            for (path, cs) in &conflicts {
+                if !changed.contains(path.as_str()) {
+                    let n = cs.len();
+                    println!("C {path} ({n} conflict{})", if n == 1 { "" } else { "s" });
+                }
+            }
+        }
         Some(("bookmark", sub)) => {
             let repo = Repo::open(&cwd)?;
             match sub.get_one::<String>("name") {
@@ -151,7 +180,15 @@ pub fn run(m: &ArgMatches) -> Result<()> {
             match repo.merge(&theirs, &msg, &author(sub))? {
                 MergeOutcome::UpToDate => println!("Already up to date"),
                 MergeOutcome::FastForward(h) => println!("Fast-forward to {}", h.short()),
-                MergeOutcome::Merged(h) => println!("[{}] {}", h.short(), first_line(&msg)),
+                MergeOutcome::Merged { change, conflicts } => {
+                    println!("[{}] {}", change.short(), first_line(&msg));
+                    if !conflicts.is_empty() {
+                        println!("Conflicts (resolve them in the working copy, then commit):");
+                        for c in conflicts {
+                            println!("  {c}");
+                        }
+                    }
+                }
             }
         }
         Some(("diff", sub)) => {
@@ -289,13 +326,16 @@ fn clip(s: &str) -> String {
     }
 }
 
-fn write_file_diff(out: &mut impl Write, fd: &FileDiff) -> std::io::Result<()> {
-    let status = match fd.status {
+fn status_char(s: FileStatus) -> char {
+    match s {
         FileStatus::Added => 'A',
         FileStatus::Deleted => 'D',
         FileStatus::Modified => 'M',
-    };
-    writeln!(out, "{status} {}", fd.path)?;
+    }
+}
+
+fn write_file_diff(out: &mut impl Write, fd: &FileDiff) -> std::io::Result<()> {
+    writeln!(out, "{} {}", status_char(fd.status), fd.path)?;
     if !fd.structural {
         return writeln!(out, "  (text change)");
     }

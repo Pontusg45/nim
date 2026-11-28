@@ -3,7 +3,8 @@
 use crate::error::{Error, Result};
 use crate::hash::Hash;
 use crate::identity::attach;
-use crate::object::{EntryKind, Object};
+use crate::cst::render_file;
+use crate::object::{Conflict, EntryKind, FileObject, Object};
 use crate::repo::{parse_anchors, Repo};
 use nimt_core::anchor::AnchorTree;
 use nimt_diff::anchor::NodeId;
@@ -14,14 +15,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// What `Repo::merge` did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeOutcome {
     /// The revision is already contained in HEAD.
     UpToDate,
     /// HEAD was an ancestor of the revision and now points to it.
     FastForward(Hash),
-    /// A merge change with two parents.
-    Merged(Hash),
+    /// A merge change with two parents. `conflicts` describes unresolved
+    /// conflicts stored in it (and written to the working copy as markers).
+    Merged { change: Hash, conflicts: Vec<String> },
 }
 
 /// One side of a file in a merge.
@@ -204,7 +206,11 @@ impl Repo {
     /// Error unless the working copy matches HEAD exactly.
     fn ensure_clean(&self) -> Result<Option<Hash>> {
         let head = self.head()?;
-        let (root, _) = self.snapshot()?;
+        let carried = match head {
+            Some(h) => self.conflicted_files(&h)?,
+            None => HashMap::new(),
+        };
+        let (root, _) = self.snapshot(&carried)?;
         let clean = match head {
             Some(h) => self.change(&h)?.root_tree == root,
             None => self.walk_files()?.is_empty(),
@@ -313,7 +319,7 @@ impl Repo {
 
         let load = |rev: Option<Hash>, files: &Entries, map: &BTreeMap<String, Vec<_>>, path: &str| -> Result<Side> {
             let Some((_, exec)) = files.get(path) else { return Ok(Side { bytes: None, cst: None, exec: false }) };
-            let bytes = self.read_file(rev, path)?;
+            let bytes = self.read_view(rev, path)?;
             let cst = bytes.as_ref().and_then(|b| parse_anchors(path, b)).and_then(|t| {
                 let ids = attach(&t, map.get(path)?)?;
                 Some((t, ids))
@@ -326,6 +332,8 @@ impl Repo {
         let mut result: BTreeMap<String, (Option<Vec<u8>>, bool)> = BTreeMap::new();
         let mut structural: Vec<(String, [Side; 3])> = Vec::new();
         let mut conflicts: Vec<String> = Vec::new();
+        // path → (view bytes, conflicts)
+        let mut conflicted: BTreeMap<String, (Vec<u8>, Vec<Conflict>)> = BTreeMap::new();
         for path in paths {
             let (b, o, t) = (base_files.get(path), ours_files.get(path), theirs_files.get(path));
             if o == t {
@@ -342,13 +350,17 @@ impl Repo {
                 continue;
             }
             // Text or binary file (or only the exec bit changed): one-sided changes win.
-            let [_, so, st] = sides;
+            let [sb, so, st] = sides;
             if b == o {
                 result.insert(path.clone(), (st.bytes, st.exec));
             } else if b == t || o.map(|x| x.0) == t.map(|x| x.0) {
                 result.insert(path.clone(), (so.bytes, so.exec));
             } else {
                 conflicts.push(format!("{path}: both sides changed the file"));
+                let view = so.bytes.clone().unwrap_or_default();
+                let c = Conflict { id: None, start: 0, end: view.len() as u32, base: sb.bytes, ours: so.bytes, theirs: st.bytes };
+                conflicted.insert(path.clone(), (view, vec![c]));
+                result.insert(path.clone(), (None, so.exec || st.exec && o.is_none()));
             }
         }
 
@@ -371,9 +383,6 @@ impl Repo {
             let at = c.id.map(|id| format!(" (anchor #{:x})", id.0)).unwrap_or_default();
             conflicts.push(format!("{}: {what}{at}", c.path));
         }
-        if !conflicts.is_empty() {
-            return Err(Error::MergeConflicts(conflicts));
-        }
 
         let mut preassigned: HashMap<String, Vec<NodeId>> = HashMap::new();
         for ((path, [b, o, t]), (_, text)) in structural.iter().zip(merged.files) {
@@ -394,7 +403,36 @@ impl Repo {
             } else {
                 eprintln!("warning: {path}: merged anchors do not reparse the same; matching against ours");
             }
+            if !text.regions.is_empty() {
+                let bytes = |s: Option<String>| s.map(String::into_bytes);
+                let cs = text
+                    .regions
+                    .into_iter()
+                    .map(|r| Conflict {
+                        id: r.id,
+                        start: r.start,
+                        end: r.end,
+                        base: bytes(r.base),
+                        ours: bytes(r.ours),
+                        theirs: bytes(r.theirs),
+                    })
+                    .collect();
+                conflicted.insert(path.clone(), (text.text.clone().into_bytes(), cs));
+            }
             result.insert(path.clone(), (Some(text.text.into_bytes()), exec));
+        }
+
+        // Conflicted files: store the view and the conflict object; the
+        // working copy gets the marker rendering.
+        let mut carried: HashMap<String, (Vec<u8>, Hash)> = HashMap::new();
+        for (path, (view, cs)) in conflicted {
+            let (view_hash, _) = self.store_file(&path, &view)?;
+            let file = FileObject::Conflicted { view: view_hash, conflicts: cs };
+            let marked = render_file(self.store(), &file)?;
+            let h = self.store().put(&Object::File(file))?;
+            let exec = result.get(&path).is_some_and(|r| r.1);
+            result.insert(path.clone(), (Some(marked.clone()), exec));
+            carried.insert(path, (marked, h));
         }
 
         for (path, (bytes, exec)) in &result {
@@ -403,9 +441,9 @@ impl Repo {
                 None => self.remove_file(path)?,
             }
         }
-        let (root_tree, files) = self.snapshot()?;
+        let (root_tree, files) = self.snapshot(&carried)?;
         let h = self.commit_snapshot(vec![head, *theirs], root_tree, &files, &preassigned, message, author)?;
-        Ok(MergeOutcome::Merged(h))
+        Ok(MergeOutcome::Merged { change: h, conflicts })
     }
 }
 

@@ -366,7 +366,7 @@ fn branch_merge_and_blame() {
 }
 
 #[test]
-fn merge_conflict_is_reported() {
+fn merge_conflict_status_and_resolve() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
     let run = |args: &[&str]| stdout_of(nimt(p).args(args));
@@ -381,9 +381,24 @@ fn merge_conflict_is_reported() {
     run(&["vcs", "checkout", "main"]);
     fs::write(p.join("a.ts"), "let x = 2;\n").unwrap();
     run(&["vcs", "commit", "-m", "o"]);
+    let out = run(&["vcs", "merge", "topic"]);
+    assert!(out.contains("Conflicts") && out.contains("a.ts: both sides changed the same code"), "{out}");
+    let disk = fs::read_to_string(p.join("a.ts")).unwrap();
+    assert!(disk.starts_with("<<<<<<< ours\nlet x = 2;\n||||||| base\nlet x = 1;\n=======\nlet x = 3;\n>>>>>>> theirs"), "{disk}");
+    assert_eq!(run(&["vcs", "status"]), "On bookmark main\nC a.ts (1 conflict)\n");
     nimt(p)
-        .args(["vcs", "merge", "topic"])
+        .args(["vcs", "commit", "-m", "nothing"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("a.ts: both sides changed the same code"));
+        .stderr(predicate::str::contains("nothing to commit"));
+    fs::write(p.join("a.ts"), disk.replace("let x = 2;", "let x = 4;")).unwrap();
+    nimt(p)
+        .args(["vcs", "commit", "-m", "half"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("still has conflict markers"));
+    fs::write(p.join("a.ts"), "let x = 23;\n").unwrap();
+    assert!(run(&["vcs", "status"]).contains("M a.ts (was conflicted; commit to resolve)"));
+    run(&["vcs", "commit", "-m", "resolve"]);
+    assert_eq!(run(&["vcs", "status"]), "On bookmark main\nWorking copy clean\n");
 }

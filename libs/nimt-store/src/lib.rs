@@ -9,7 +9,7 @@ pub mod object;
 pub mod repo;
 pub mod store;
 
-pub use cst::{render_file, store_cst, store_cst_anchors};
+pub use cst::{render_file, render_markers, render_view, store_cst, store_cst_anchors};
 pub use error::{Error, Result};
 pub use hash::Hash;
 pub use history::{working_anchors_from, AnchorInfo, BlameLine, FileAnchors, HistoryEntry, HistoryOptions};

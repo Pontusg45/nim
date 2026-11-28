@@ -142,3 +142,59 @@ fn cross_file_move_and_edit() {
     assert_eq!(r.files[0].1.as_ref().unwrap().text, "function f() {\n  return 1;\n}\n");
     assert_eq!(r.files[1].1.as_ref().unwrap().text, "function g() {\n  return 20;\n}\n");
 }
+
+fn view(r: &MergeResult) -> &nimt_diff::merge::MergedText {
+    r.files[0].1.as_ref().unwrap()
+}
+
+#[test]
+fn content_conflict_region_holds_ours_and_sides() {
+    let ours = BASE.replace("1;", "10;");
+    let theirs = BASE.replace("1;", "11;").replace("2;", "20;");
+    let r = merge3(BASE, &ours, &theirs);
+    let v = view(&r);
+    // g merged cleanly, f's statement shows ours in the view.
+    assert_eq!(v.text, BASE.replace("1;", "10;").replace("2;", "20;"));
+    assert_eq!(v.regions.len(), 1, "{:?}", v.regions);
+    let reg = &v.regions[0];
+    assert_eq!(&v.text[reg.start as usize..reg.end as usize], "\n  return 10;");
+    assert_eq!(reg.ours.as_deref(), Some("\n  return 10;"));
+    assert_eq!(reg.base.as_deref(), Some("\n  return 1;"));
+    assert_eq!(reg.theirs.as_deref(), Some("\n  return 11;"));
+    assert_eq!(v.ids.len(), tree(&v.text).len());
+}
+
+#[test]
+fn delete_modify_regions() {
+    let without_g = "function f() {\n  return 1;\n}\n";
+    let modified_g = BASE.replace("2;", "20;");
+    // ours deleted g, theirs modified it: view lacks g, region is empty.
+    let r = merge3(BASE, without_g, &modified_g);
+    let v = view(&r);
+    assert_eq!(v.text, without_g);
+    let reg = v.regions.iter().find(|x| x.ours.is_none()).unwrap_or_else(|| panic!("{:?} {:?}", v, r.conflicts));
+    assert_eq!(reg.start, reg.end);
+    assert!(reg.theirs.as_deref().unwrap().contains("return 20;"));
+    assert_eq!(r.conflicts.iter().filter(|c| c.kind == ConflictKind::DeleteModify).count(), 1, "{:?}", r.conflicts);
+    // ours modified g, theirs deleted it: view keeps ours' g.
+    let r = merge3(BASE, &modified_g, without_g);
+    let v = view(&r);
+    assert_eq!(v.text, modified_g);
+    let reg = &v.regions[0];
+    assert!(reg.theirs.is_none() && reg.ours.as_deref().unwrap().contains("return 20;"));
+}
+
+#[test]
+fn file_deleted_vs_modified_is_whole_file() {
+    let (b, _o, t) = sides(BASE, BASE, &BASE.replace("2;", "20;"));
+    fn s(x: &Side) -> Option<MergeSide<'_>> {
+        Some(MergeSide { tree: &x.tree, ids: &x.ids })
+    }
+    let r = merge_change(&[MergeInput { path: "a.ts", base: s(&b), ours: None, theirs: s(&t) }]);
+    let v = view(&r);
+    assert_eq!(v.text, "");
+    assert_eq!(v.regions.len(), 1);
+    assert_eq!(v.regions[0].id, None);
+    assert_eq!(v.regions[0].ours, None);
+    assert!(v.regions[0].theirs.as_deref().unwrap().contains("return 20;"));
+}

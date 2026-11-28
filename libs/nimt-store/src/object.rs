@@ -31,6 +31,24 @@ pub enum CstItem {
 pub enum FileObject {
     Cst { language: u16, root: Hash, trailing: String },
     Opaque { bytes: Vec<u8> },
+    /// A merge result with unresolved conflicts (jj-style, stored in the
+    /// change). `view` is the file with ours' side in every conflict region;
+    /// identities and matching use it. On disk the regions get markers.
+    Conflicted { view: Hash, conflicts: Vec<Conflict> },
+}
+
+/// One conflict region of a `Conflicted` file.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Conflict {
+    /// The anchor in conflict (`None`: the whole file).
+    pub id: Option<NodeId>,
+    /// Byte range of ours' side in the view (empty when ours deleted it).
+    pub start: u32,
+    pub end: u32,
+    /// Each side's text of the region; `None` = absent (deleted) there.
+    pub base: Option<Vec<u8>>,
+    pub ours: Option<Vec<u8>>,
+    pub theirs: Option<Vec<u8>>,
 }
 
 /// Entries sorted by name.

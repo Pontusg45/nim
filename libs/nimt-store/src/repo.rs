@@ -1,4 +1,4 @@
-use crate::cst::{render_file, store_cst_anchors};
+use crate::cst::{render_file, render_view, store_cst_anchors};
 use crate::edits::{change_edits, Side as EditSide};
 use crate::error::{Error, Result};
 use crate::hash::Hash;
@@ -170,7 +170,11 @@ impl Repo {
 
     pub fn commit(&self, message: &str, author: &str) -> Result<Hash> {
         let head = self.head()?;
-        let (root_tree, files) = self.snapshot()?;
+        let carried = match head {
+            Some(h) => self.conflicted_files(&h)?,
+            None => HashMap::new(),
+        };
+        let (root_tree, files) = self.snapshot(&carried)?;
         if let Some(h) = head {
             if self.change(&h)?.root_tree == root_tree {
                 return Err(Error::NothingToCommit);
@@ -335,7 +339,7 @@ impl Repo {
         path: &str,
         entries: &[AnchorEntry],
     ) -> Result<Option<(AnchorTree, Vec<NodeId>)>> {
-        let Some(bytes) = self.read_file(Some(*rev), path)? else { return Ok(None) };
+        let Some(bytes) = self.read_view(Some(*rev), path)? else { return Ok(None) };
         let Some(tree) = parse_anchors(path, &bytes) else { return Ok(None) };
         match attach(&tree, entries) {
             Some(ids) => Ok(Some((tree, ids))),
@@ -440,15 +444,19 @@ impl Repo {
                 }
             }
             let old = match old_hash {
-                Some(_) => self.read_file(Some(*from), &path)?,
+                Some(_) => self.read_view(Some(*from), &path)?,
                 None => None,
             };
             let new = match (to, &new_files) {
-                (Some(t), Some(nf)) if nf.contains_key(&path) => self.read_file(Some(*t), &path)?,
+                (Some(t), Some(nf)) if nf.contains_key(&path) => self.read_view(Some(*t), &path)?,
                 (None, _) => new_bytes.remove(&path),
                 _ => None,
             };
             if old == new {
+                continue;
+            }
+            // A working file still equal to its conflict-marker rendering is unchanged.
+            if to.is_none() && old_hash.is_some() && new.is_some() && new == self.read_file(Some(*from), &path)? {
                 continue;
             }
             let mut o = side(&path, old, &old_ids);
@@ -554,14 +562,51 @@ impl Repo {
         Ok(out)
     }
 
+    /// Conflicts stored at `rev`, per conflicted file (sorted by path).
+    pub fn conflicts(&self, rev: &Hash) -> Result<Vec<(String, Vec<crate::object::Conflict>)>> {
+        let mut out = Vec::new();
+        for (path, hash) in self.file_hashes(rev)? {
+            if let FileObject::Conflicted { conflicts, .. } = crate::cst::file_object(&self.store, &hash)? {
+                out.push((path, conflicts));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Conflicted files of `rev`: path → (bytes with markers, file hash).
+    pub fn conflicted_files(&self, rev: &Hash) -> Result<HashMap<String, (Vec<u8>, Hash)>> {
+        let mut out = HashMap::new();
+        for (path, hash) in self.file_hashes(rev)? {
+            let f = crate::cst::file_object(&self.store, &hash)?;
+            if matches!(f, FileObject::Conflicted { .. }) {
+                out.insert(path, (render_file(&self.store, &f)?, hash));
+            }
+        }
+        Ok(out)
+    }
+
     /// Snapshot the working copy: root tree hash and every stored file.
-    pub(crate) fn snapshot(&self) -> Result<(Hash, BTreeMap<String, SnapFile>)> {
+    /// A file still byte-identical to a `carried` conflicted file (its marker
+    /// rendering) keeps that file object; one that was edited but still holds
+    /// conflict markers is an error.
+    pub(crate) fn snapshot(
+        &self,
+        carried: &HashMap<String, (Vec<u8>, Hash)>,
+    ) -> Result<(Hash, BTreeMap<String, SnapFile>)> {
         let mut top = Dir::default();
         let mut files = BTreeMap::new();
         for (comps, abs) in self.walk_files()? {
             let rel_str = comps.join("/");
             let bytes = fs::read(&abs)?;
-            let (fh, cst) = self.store_file(&rel_str, &bytes)?;
+            let (fh, cst) = match carried.get(&rel_str) {
+                Some((marked, hash)) if *marked == bytes => {
+                    let view = render_view(&self.store, &crate::cst::file_object(&self.store, hash)?)?;
+                    let cst = self.try_cst(&rel_str, &view).ok().flatten().map(|(_, c)| c);
+                    (*hash, cst)
+                }
+                Some(_) if has_conflict_markers(&bytes) => return Err(Error::UnresolvedConflicts(rel_str)),
+                _ => self.store_file(&rel_str, &bytes)?,
+            };
             let exec = is_executable(&abs);
             let (name, parents) = comps.split_last().expect("non-empty path");
             let mut dir = &mut top;
@@ -596,7 +641,7 @@ impl Repo {
         self.store.put(&Object::Tree(TreeObject { entries }))
     }
 
-    fn store_file(&self, rel: &str, bytes: &[u8]) -> Result<(Hash, Option<CstAnchors>)> {
+    pub(crate) fn store_file(&self, rel: &str, bytes: &[u8]) -> Result<(Hash, Option<CstAnchors>)> {
         let (file, cst) = match self.try_cst(rel, bytes) {
             Ok(Some((f, a))) => (f, Some(a)),
             Ok(None) => (FileObject::Opaque { bytes: bytes.to_vec() }, None),
@@ -609,7 +654,7 @@ impl Repo {
     }
 
     /// `Ok(None)`: not eligible. `Err(reason)`: eligible but failed the round trip.
-    fn try_cst(
+    pub(crate) fn try_cst(
         &self,
         rel: &str,
         bytes: &[u8],
@@ -664,7 +709,19 @@ impl Repo {
         match_prefix(&hashes, rev)
     }
 
+    /// A file's bytes at `rev` (default HEAD), with conflict markers.
     pub fn read_file(&self, rev: Option<Hash>, path: &str) -> Result<Option<Vec<u8>>> {
+        self.file_object(rev, path)?.map(|f| render_file(&self.store, &f)).transpose()
+    }
+
+    /// A file's bytes at `rev` with ours' side in conflict regions (the text
+    /// identities and matching are based on).
+    pub fn read_view(&self, rev: Option<Hash>, path: &str) -> Result<Option<Vec<u8>>> {
+        self.file_object(rev, path)?.map(|f| render_view(&self.store, &f)).transpose()
+    }
+
+    /// The `FileObject` of `path` at `rev` (default HEAD).
+    pub fn file_object(&self, rev: Option<Hash>, path: &str) -> Result<Option<FileObject>> {
         let rev = match rev {
             Some(r) => r,
             None => match self.head()? {
@@ -687,7 +744,7 @@ impl Repo {
                     let Object::File(f) = self.store.get(&e.hash)? else {
                         return Err(Error::WrongObjectType { hash: e.hash, expected: "file" });
                     };
-                    return render_file(&self.store, &f).map(Some);
+                    return Ok(Some(f));
                 }
                 (EntryKind::Tree, false) => hash = e.hash,
                 _ => return Ok(None),
@@ -737,6 +794,12 @@ fn is_executable(p: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(_: &Path) -> bool {
     false
+}
+
+/// True when `bytes` still hold a line starting a conflict region.
+pub(crate) fn has_conflict_markers(bytes: &[u8]) -> bool {
+    let m = crate::cst::MARKER_OURS.as_bytes();
+    bytes.split(|&b| b == b'\n').any(|l| l.strip_suffix(b"\r").unwrap_or(l) == m)
 }
 
 /// Anchor tree of a file, when its language is known and it parses losslessly.

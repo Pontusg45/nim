@@ -87,3 +87,15 @@ enum ConflictSide { Anchor { object: Hash, ids: Vec<AnchorEntry> }, Text(String)
   `Repo::merge` (fast-forward / merge change, refuses on conflicts);
   blame/history through second parents; `nimt vcs bookmark|checkout|merge`,
   `log` shows bookmarks and merges.
+- Slice 2 done (2026-11-28): `FileObject::Conflicted { view, conflicts }` with
+  `Conflict { id, start, end, base, ours, theirs }` (byte range of ours' side
+  in the view, each side's text) instead of the `ConflictAt`/`ConflictSide`
+  enums: simpler, and regions never outlive their view. The merge engine
+  freezes a conflicted anchor to ours' version in the view (delete/modify:
+  ours' version, or an empty region when ours deleted it); a conflict inside
+  another one's region folds into it; a root conflict or one with no place in
+  the view becomes a whole-file conflict. `read_file`/`cat`/checkout render
+  diff3-style markers; `read_view` (matching, blame, diff) uses the view.
+  Commit keeps a conflict while the file equals its marker rendering, errors
+  on leftover `<<<<<<< ours` lines, and otherwise matches against the view.
+  `nimt vcs status`.

@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::hash::Hash;
-use crate::object::{CstItem, FileObject, NodeObject, Object};
+use crate::object::{Conflict, CstItem, FileObject, NodeObject, Object};
 use crate::store::Store;
 use nimt_core::format::{AstFile, FLAG_ANCHOR, NULL_INDEX};
 use std::cell::RefCell;
@@ -131,10 +131,14 @@ impl Ctx<'_> {
     }
 }
 
-/// Reconstruct the exact source bytes of a stored file.
+/// Reconstruct the exact source bytes of a stored file. Conflicted files
+/// get conflict markers.
 pub fn render_file(store: &Store, file: &FileObject) -> Result<Vec<u8>> {
     match file {
         FileObject::Opaque { bytes } => Ok(bytes.clone()),
+        FileObject::Conflicted { view, conflicts } => {
+            Ok(render_markers(&render_view(store, &file_object(store, view)?)?, conflicts))
+        }
         FileObject::Cst { root, trailing, .. } => {
             let mut out = String::new();
             render_node(store, root, &mut out)?;
@@ -142,6 +146,77 @@ pub fn render_file(store: &Store, file: &FileObject) -> Result<Vec<u8>> {
             Ok(out.into_bytes())
         }
     }
+}
+
+/// Bytes of a file, with ours' side in conflict regions (no markers).
+pub fn render_view(store: &Store, file: &FileObject) -> Result<Vec<u8>> {
+    match file {
+        FileObject::Conflicted { view, .. } => render_view(store, &file_object(store, view)?),
+        f => render_file(store, f),
+    }
+}
+
+pub fn file_object(store: &Store, h: &Hash) -> Result<FileObject> {
+    match store.get(h)? {
+        Object::File(f) => Ok(f),
+        _ => Err(Error::WrongObjectType { hash: *h, expected: "file" }),
+    }
+}
+
+pub const MARKER_OURS: &str = "<<<<<<< ours";
+pub const MARKER_BASE: &str = "||||||| base";
+pub const MARKER_SEP: &str = "=======";
+pub const MARKER_THEIRS: &str = ">>>>>>> theirs";
+
+/// The view with each conflict region replaced by git-style markers
+/// (diff3 style, with the base section). Markers always start a line.
+pub fn render_markers(view: &[u8], conflicts: &[Conflict]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(view.len());
+    let mut pos = 0usize;
+    let mut sorted: Vec<&Conflict> = conflicts.iter().collect();
+    sorted.sort_by_key(|c| (c.start, c.end));
+    for c in sorted {
+        let (start, end) = (c.start as usize, (c.end as usize).max(c.start as usize));
+        if start < pos || end > view.len() {
+            continue; // overlapping or out of range: leave the view as is
+        }
+        // Keep the region's leading whitespace up to its last newline outside
+        // the markers, so they start a line.
+        let lead = leading_lines(&view[start..end]);
+        out.extend_from_slice(&view[pos..start + lead]);
+        if !out.is_empty() && out.last() != Some(&b'\n') {
+            out.push(b'\n');
+        }
+        let side = |out: &mut Vec<u8>, marker: &str, text: &Option<Vec<u8>>| {
+            out.extend_from_slice(marker.as_bytes());
+            out.push(b'\n');
+            if let Some(t) = text {
+                let t = &t[leading_lines(t)..];
+                let t = t.strip_suffix(b"\n").unwrap_or(t);
+                if !t.is_empty() {
+                    out.extend_from_slice(t);
+                    out.push(b'\n');
+                }
+            }
+        };
+        side(&mut out, MARKER_OURS, &c.ours);
+        side(&mut out, MARKER_BASE, &c.base);
+        side(&mut out, MARKER_SEP, &c.theirs);
+        out.extend_from_slice(MARKER_THEIRS.as_bytes());
+        let rest = &view[end..];
+        if !rest.starts_with(b"\n") {
+            out.push(b'\n');
+        }
+        pos = end;
+    }
+    out.extend_from_slice(&view[pos..]);
+    out
+}
+
+/// Length of the leading whitespace of `t` up to and including its last newline.
+fn leading_lines(t: &[u8]) -> usize {
+    let ws = t.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    t[..ws].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
 }
 
 fn render_node(store: &Store, h: &Hash, out: &mut String) -> Result<()> {
