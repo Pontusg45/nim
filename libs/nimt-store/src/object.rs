@@ -64,11 +64,44 @@ pub struct ChangeObject {
     pub identities: Hash,
 }
 
+/// A full identity map is written when a delta chain would reach this depth.
+pub const CHECKPOINT_INTERVAL: u32 = 64;
+
 /// Anchor identity map of one tree (spec §3.3).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum IdentityObject {
-    /// Every CST file's anchors, sorted by path.
+    /// Every CST file's anchors, sorted by path. Depth 0 of a chain.
     Full { files: Vec<FileIdentities> },
+    /// Changes against `base` (the parent change's `IdentityObject`).
+    /// `depth` counts deltas back to the last `Full`; it stays below
+    /// `CHECKPOINT_INTERVAL`.
+    Delta { base: Hash, depth: u32, files: Vec<FileDelta> },
+}
+
+impl IdentityObject {
+    pub fn depth(&self) -> u32 {
+        match self {
+            IdentityObject::Full { .. } => 0,
+            IdentityObject::Delta { depth, .. } => *depth,
+        }
+    }
+}
+
+/// Per-file change in a delta identity map.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum FileDelta {
+    /// The file has no identities any more (deleted or no longer a CST file).
+    Removed(String),
+    /// Edits to the file's entry list (an absent file starts empty).
+    /// `at` indexes the base list; splices are sorted and do not overlap.
+    Splice { path: String, ops: Vec<Splice> },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Splice {
+    pub at: u32,
+    pub remove: u32,
+    pub insert: Vec<AnchorEntry>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -78,7 +111,7 @@ pub struct FileIdentities {
     pub anchors: Vec<AnchorEntry>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AnchorEntry {
     pub id: NodeId,
     /// The anchor's `NodeObject`.

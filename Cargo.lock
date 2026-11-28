@@ -3772,6 +3772,7 @@ dependencies = [
  "nimt-core",
  "nimt-diff",
  "serde",
+ "similar",
  "tempfile",
  "thiserror 2.0.18",
  "zstd",

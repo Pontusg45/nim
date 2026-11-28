@@ -129,3 +129,76 @@ fn file_rename_keeps_ids() {
     let c2 = repo.commit("rename file", "t").unwrap();
     assert_eq!(ids_named(&repo, &c2, "new.ts"), before);
 }
+
+fn function_with(n: usize) -> String {
+    let mut s = String::from("function grow() {\n");
+    for i in 0..n {
+        s.push_str(&format!("  step{i}();\n"));
+    }
+    s.push_str("}\n");
+    s
+}
+
+#[test]
+fn delta_chain_checkpoints_and_folds() {
+    let (d, repo) = repo_with(&[("g.ts", &function_with(0)), ("still.ts", "function s() { t(); }\n")]);
+    let first = repo.head().unwrap().unwrap();
+    let grow_id = ids_named(&repo, &first, "g.ts")[0];
+    let still = repo.identities(&first).unwrap()["still.ts"].clone();
+    let mut commits = vec![first];
+    for k in 1..70 {
+        fs::write(d.path().join("g.ts"), function_with(k)).unwrap();
+        commits.push(repo.commit(&format!("c{k}"), "t").unwrap());
+    }
+    let log: std::collections::HashMap<Hash, ChangeObject> = repo.log().unwrap().into_iter().collect();
+    for (k, c) in commits.iter().enumerate() {
+        let obj = repo.identity_object(&log[c].identities).unwrap();
+        assert_eq!(obj.depth(), (k % CHECKPOINT_INTERVAL as usize) as u32, "commit {k}");
+    }
+    // Every folded map lines up with its file and keeps ids stable.
+    for (k, c) in commits.iter().enumerate().step_by(7).chain([(69, &commits[69]), (63, &commits[63]), (64, &commits[64])]) {
+        let map = repo.identities(c).unwrap();
+        assert_eq!(map["still.ts"], still, "commit {k}");
+        let g = &map["g.ts"];
+        assert_eq!(g.len(), k + 1, "commit {k}");
+        assert_eq!(g[0].id, grow_id);
+        // Statement ids are the ones minted when each statement appeared.
+        let at_k = &repo.identities(&commits[k]).unwrap()["g.ts"];
+        let last = &repo.identities(&commits[69]).unwrap()["g.ts"];
+        assert_eq!(at_k[1..].iter().map(|e| e.id).collect::<Vec<_>>(), last[1..=k].iter().map(|e| e.id).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn delta_for_one_statement_is_small() {
+    let mut src = String::new();
+    for i in 0..50 {
+        src.push_str(&format!("function f{i}() {{ a{i}(); }}\n"));
+    }
+    let (d, repo) = repo_with(&[("a.ts", &src)]);
+    fs::write(d.path().join("a.ts"), src.replace("a25();", "a25(); b25();")).unwrap();
+    let c2 = repo.commit("one", "t").unwrap();
+    let ch = repo.log().unwrap().into_iter().find(|(h, _)| *h == c2).unwrap().1;
+    let IdentityObject::Delta { files, depth, .. } = repo.identity_object(&ch.identities).unwrap() else {
+        panic!("expected delta")
+    };
+    assert_eq!(depth, 1);
+    let inserted: usize = files
+        .iter()
+        .map(|f| match f {
+            FileDelta::Splice { ops, .. } => ops.iter().map(|o| o.insert.len()).sum(),
+            FileDelta::Removed(_) => 0,
+        })
+        .sum();
+    // The new statement plus its function (re-pointed object hash).
+    assert!(inserted <= 3, "{files:?}");
+}
+
+#[test]
+fn removed_file_drops_from_map() {
+    let (d, repo) = repo_with(&[("a.ts", "let a = 1;\n"), ("b.ts", "let b = 1;\n")]);
+    fs::remove_file(d.path().join("b.ts")).unwrap();
+    let c2 = repo.commit("rm", "t").unwrap();
+    let map = repo.identities(&c2).unwrap();
+    assert!(map.contains_key("a.ts") && !map.contains_key("b.ts"));
+}

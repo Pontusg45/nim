@@ -6,7 +6,8 @@ use nimt_core::anchor::AnchorTree;
 use nimt_diff::anchor::{assign_change_ids, match_change, NodeId};
 
 use crate::hash::Hash;
-use crate::object::AnchorEntry;
+use crate::object::{AnchorEntry, FileDelta, FileIdentities, Splice};
+use std::collections::BTreeMap;
 
 /// Allocates NodeIds as the first 8 bytes of `blake3(seed ‖ ordinal)`, so
 /// ids minted on different branches do not collide.
@@ -67,4 +68,73 @@ pub fn entries(tree: &AnchorTree, ids: &[NodeId], objects: &HashMap<u32, Hash>) 
             parent: a.parent.map(|p| ids[p]),
         })
         .collect()
+}
+
+/// Path → entries, as folded from identity objects.
+pub type IdentityMap = BTreeMap<String, Vec<AnchorEntry>>;
+
+/// Splices turning `old` into `new`.
+pub fn splices(old: &[AnchorEntry], new: &[AnchorEntry]) -> Vec<Splice> {
+    use similar::{capture_diff_slices, Algorithm, DiffOp};
+    let mut out: Vec<Splice> = Vec::new();
+    for op in capture_diff_slices(Algorithm::Myers, old, new) {
+        let (at, remove, ins) = match op {
+            DiffOp::Equal { .. } => continue,
+            DiffOp::Delete { old_index, old_len, .. } => (old_index, old_len, 0..0),
+            DiffOp::Insert { old_index, new_index, new_len } => (old_index, 0, new_index..new_index + new_len),
+            DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                (old_index, old_len, new_index..new_index + new_len)
+            }
+        };
+        // Merge with a directly preceding splice (Delete followed by Insert).
+        if let Some(last) = out.last_mut() {
+            if (last.at + last.remove) as usize == at {
+                last.remove += remove as u32;
+                last.insert.extend_from_slice(&new[ins]);
+                continue;
+            }
+        }
+        out.push(Splice { at: at as u32, remove: remove as u32, insert: new[ins].to_vec() });
+    }
+    out
+}
+
+/// Apply `splices` (sorted, non-overlapping, indexed into `list`).
+pub fn apply_splices(list: &mut Vec<AnchorEntry>, splices: &[Splice]) {
+    for sp in splices.iter().rev() {
+        let at = (sp.at as usize).min(list.len());
+        let end = (at + sp.remove as usize).min(list.len());
+        list.splice(at..end, sp.insert.iter().copied());
+    }
+}
+
+/// Per-file deltas from `old` to `new` (both sorted by path).
+pub fn delta(old: &IdentityMap, new: &[FileIdentities]) -> Vec<FileDelta> {
+    let mut out = Vec::new();
+    let new_paths: std::collections::BTreeSet<&str> = new.iter().map(|f| f.path.as_str()).collect();
+    for path in old.keys() {
+        if !new_paths.contains(path.as_str()) {
+            out.push(FileDelta::Removed(path.clone()));
+        }
+    }
+    for f in new {
+        let base = old.get(&f.path).map(Vec::as_slice).unwrap_or(&[]);
+        if base == f.anchors.as_slice() && old.contains_key(&f.path) {
+            continue;
+        }
+        out.push(FileDelta::Splice { path: f.path.clone(), ops: splices(base, &f.anchors) });
+    }
+    out
+}
+
+/// Apply one delta to a folded map.
+pub fn apply_delta(map: &mut IdentityMap, files: &[FileDelta]) {
+    for d in files {
+        match d {
+            FileDelta::Removed(p) => {
+                map.remove(p);
+            }
+            FileDelta::Splice { path, ops } => apply_splices(map.entry(path.clone()).or_default(), ops),
+        }
+    }
 }

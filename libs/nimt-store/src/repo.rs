@@ -1,9 +1,9 @@
 use crate::cst::{render_file, store_cst_anchors};
 use crate::error::{Error, Result};
 use crate::hash::Hash;
-use crate::identity::{attach, carry_change, entries, IdAlloc};
+use crate::identity::{apply_delta, attach, carry_change, delta, entries, IdAlloc, IdentityMap};
 use crate::object::{
-    AnchorEntry, ChangeObject, EntryKind, FileIdentities, FileObject, IdentityObject, Object, TreeEntry,
+    AnchorEntry, ChangeObject, EntryKind, CHECKPOINT_INTERVAL, FileIdentities, FileObject, IdentityObject, Object, TreeEntry,
     TreeObject,
 };
 use crate::store::Store;
@@ -251,7 +251,19 @@ impl Repo {
             }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
-        self.store.put(&Object::Identities(IdentityObject::Full { files: out }))
+        let obj = match parent {
+            Some(p) => {
+                let base = self.change(&p)?.identities;
+                let depth = self.identity_object(&base)?.depth() + 1;
+                if depth < CHECKPOINT_INTERVAL {
+                    IdentityObject::Delta { base, depth, files: delta(&parent_ids, &out) }
+                } else {
+                    IdentityObject::Full { files: out }
+                }
+            }
+            None => IdentityObject::Full { files: out },
+        };
+        self.store.put(&Object::Identities(obj))
     }
 
     /// Anchor tree and stored ids of `path` at `rev`, if they still line up.
@@ -272,15 +284,37 @@ impl Repo {
         }
     }
 
-    /// Identity map of `rev`: path → anchors in document order.
-    pub fn identities(&self, rev: &Hash) -> Result<BTreeMap<String, Vec<AnchorEntry>>> {
-        let h = self.change(rev)?.identities;
-        match self.store.get(&h)? {
-            Object::Identities(IdentityObject::Full { files }) => {
-                Ok(files.into_iter().map(|f| (f.path, f.anchors)).collect())
-            }
-            _ => Err(Error::WrongObjectType { hash: h, expected: "identities" }),
+    /// The `IdentityObject` stored at `h`.
+    pub fn identity_object(&self, h: &Hash) -> Result<IdentityObject> {
+        match self.store.get(h)? {
+            Object::Identities(i) => Ok(i),
+            _ => Err(Error::WrongObjectType { hash: *h, expected: "identities" }),
         }
+    }
+
+    /// Identity map of `rev`: path → anchors in document order, folded from
+    /// the last full checkpoint.
+    pub fn identities(&self, rev: &Hash) -> Result<IdentityMap> {
+        let mut cur = self.change(rev)?.identities;
+        let mut deltas = Vec::new();
+        let mut map = loop {
+            match self.identity_object(&cur)? {
+                IdentityObject::Full { files } => {
+                    break files.into_iter().map(|f| (f.path, f.anchors)).collect::<IdentityMap>();
+                }
+                IdentityObject::Delta { base, files, .. } => {
+                    if deltas.len() >= CHECKPOINT_INTERVAL as usize {
+                        return Err(Error::CorruptObject(cur));
+                    }
+                    deltas.push(files);
+                    cur = base;
+                }
+            }
+        };
+        for files in deltas.iter().rev() {
+            apply_delta(&mut map, files);
+        }
+        Ok(map)
     }
 
     /// Every file of `rev`: path → `FileObject` hash.
