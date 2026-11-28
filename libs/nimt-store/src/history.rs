@@ -73,7 +73,7 @@ impl Repo {
 
     /// Anchors of `path` at `rev`, with their stored NodeIds.
     pub fn anchors(&self, rev: &Hash, path: &str) -> Result<FileAnchors> {
-        let bytes = self.read_file(Some(*rev), path)?.ok_or_else(|| Error::PathNotFound(path.to_string()))?;
+        let bytes = self.read_view(Some(*rev), path)?.ok_or_else(|| Error::PathNotFound(path.to_string()))?;
         let (ast, tree) = parse_cst(path, &bytes)?;
         let map = self.identities(rev)?;
         let entries = map.get(path).ok_or_else(|| Error::NotStructural(path.to_string()))?;
@@ -94,14 +94,16 @@ impl Repo {
     pub fn head_anchors(&self, path: &str) -> Result<Option<(FileAnchors, Vec<u8>)>> {
         let Some(h) = self.head()? else { return Ok(None) };
         match self.anchors(&h, path) {
-            Ok(fa) => Ok(self.read_file(Some(h), path)?.map(|b| (fa, b))),
+            Ok(fa) => Ok(self.read_view(Some(h), path)?.map(|b| (fa, b))),
             Err(Error::PathNotFound(_) | Error::NotStructural(_) | Error::IdentityMismatch(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// For each id, the newest change at or before `rev` (first parents) that
-    /// changed its content. Ids still unresolved at the root are blamed on it.
+    /// For each id, the newest change at or before `rev` that changed its
+    /// content. Ids still unresolved at a root are blamed on it. At a merge,
+    /// an id whose anchor object equals the second parent's came from there
+    /// and is followed into it; other ids follow the first parent.
     /// The value's `usize` is the change's distance from `rev`.
     pub fn last_touched(
         &self,
@@ -109,27 +111,49 @@ impl Repo {
         ids: impl IntoIterator<Item = NodeId>,
         opts: HistoryOptions,
     ) -> Result<HashMap<NodeId, (usize, Hash)>> {
-        let mut pending: HashSet<NodeId> = ids.into_iter().collect();
         let mut out = HashMap::new();
-        let mut cur = *rev;
-        let mut step = 0;
-        while !pending.is_empty() {
+        let mut queue: Vec<(Hash, HashSet<NodeId>, usize)> = vec![(*rev, ids.into_iter().collect(), 0)];
+        while let Some((cur, mut pending, step)) = queue.pop() {
+            if pending.is_empty() {
+                continue;
+            }
             let c = self.change(&cur)?;
             let Some(&parent) = c.parents.first() else {
                 out.extend(pending.drain().map(|id| (id, (step, cur))));
-                break;
+                continue;
             };
+            let mut via_second: HashSet<NodeId> = HashSet::new();
+            let mut objects: Option<(HashMap<NodeId, Hash>, HashMap<NodeId, Hash>)> = None;
             for f in self.edits(&cur)?.files {
                 for e in &f.edits {
-                    if touches(e, opts) && pending.remove(&e.id()) {
-                        out.insert(e.id(), (step, cur));
+                    let id = e.id();
+                    if !touches(e, opts) || !pending.remove(&id) {
+                        continue;
                     }
+                    if let Some(&second) = c.parents.get(1) {
+                        if objects.is_none() {
+                            objects = Some((self.anchor_objects(&cur)?, self.anchor_objects(&second)?));
+                        }
+                        let (here, there) = objects.as_ref().expect("set above");
+                        if here.get(&id).is_some_and(|o| there.get(&id) == Some(o)) {
+                            via_second.insert(id);
+                            continue;
+                        }
+                    }
+                    out.insert(id, (step, cur));
                 }
             }
-            cur = parent;
-            step += 1;
+            if let Some(&second) = c.parents.get(1) {
+                queue.push((second, via_second, step + 1));
+            }
+            queue.push((parent, pending, step + 1));
         }
         Ok(out)
+    }
+
+    /// Anchor id → object hash for every anchor at `rev`.
+    pub(crate) fn anchor_objects(&self, rev: &Hash) -> Result<HashMap<NodeId, Hash>> {
+        Ok(self.identities(rev)?.values().flatten().map(|e| (e.id, e.object)).collect())
     }
 
     /// Per-line blame of `path` at `rev`.
@@ -285,9 +309,35 @@ impl FileAnchors {
 }
 
 impl Repo {
-    /// Changes (first parents, newest first) that touched anchor `id` or
-    /// anything inside it, from its creation up to `rev`.
+    /// Changes (newest first) that touched anchor `id` or anything inside
+    /// it, from its creation up to `rev`. Along first parents; at a merge
+    /// whose edits touch the anchor, the second parent's own changes to it
+    /// are listed too (before the merge), and the merge itself is left out
+    /// when the anchor came over from the second parent unchanged.
     pub fn history(&self, rev: &Hash, id: NodeId, opts: HistoryOptions) -> Result<Vec<HistoryEntry>> {
+        let first = self.history_first_parent(rev, id, opts)?;
+        let mut out = Vec::new();
+        for entry in first {
+            let c = self.change(&entry.change)?;
+            let (Some(&p1), Some(&p2)) = (c.parents.first(), c.parents.get(1)) else {
+                out.push(entry);
+                continue;
+            };
+            let there = self.anchor_objects(&p2)?;
+            let Some(obj2) = there.get(&id) else {
+                out.push(entry);
+                continue;
+            };
+            if self.anchor_objects(&entry.change)?.get(&id) != Some(obj2) {
+                out.push(entry);
+            }
+            let mine: HashSet<Hash> = self.ancestors_bfs(&[p1])?.into_iter().collect();
+            out.extend(self.history(&p2, id, opts)?.into_iter().filter(|e| !mine.contains(&e.change)));
+        }
+        Ok(out)
+    }
+
+    fn history_first_parent(&self, rev: &Hash, id: NodeId, opts: HistoryOptions) -> Result<Vec<HistoryEntry>> {
         // Walk back to the creating change (or the root).
         let mut chain: Vec<(Hash, EditsObject)> = Vec::new();
         let mut cur = *rev;

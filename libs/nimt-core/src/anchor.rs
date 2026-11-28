@@ -46,7 +46,14 @@ pub struct AnchorTree {
     pub anchors: Vec<Anchor>,
     /// Top-level anchors (no enclosing anchor), in order.
     pub roots: Vec<usize>,
+    /// Own items of the file root: tokens outside every anchor and a
+    /// `Child` slot per root anchor. The file's trailing bytes (after the
+    /// last token) are a final token of kind [`EOF_KIND`] with empty text.
+    pub root_own: Vec<OwnItem>,
 }
+
+/// Kind of the pseudo-token holding a file's trailing bytes in `root_own`.
+pub const EOF_KIND: &str = "<eof>";
 
 impl AnchorTree {
     pub fn len(&self) -> usize {
@@ -152,10 +159,22 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
     // Tokens: content hashes and own items.
     let mut content: Vec<blake3::Hasher> = vec![blake3::Hasher::new(); tree.anchors.len()];
     for t in &ast.tokens {
-        let Some(inner) = enc.get(t.owner as usize).copied().flatten() else { continue };
         let kind = ast.kind_table.get(t.kind).unwrap_or("");
         let (leading, text) = (s(ast, t.leading), s(ast, t.text));
-        let trivia = ast.nodes[t.owner as usize].flags & FLAG_EXTRA != 0;
+        let trivia = ast.nodes.get(t.owner as usize).is_some_and(|n| n.flags & FLAG_EXTRA != 0);
+        let Some(inner) = enc.get(t.owner as usize).copied().flatten() else {
+            tree.root_own.push(OwnItem::Token {
+                kind: kind.to_string(),
+                leading: leading.to_string(),
+                text: text.to_string(),
+                trivia,
+            });
+            continue;
+        };
+        let top = *chain(Some(inner), &tree.anchors).last().expect("non-empty chain");
+        if tree.root_own.last() != Some(&OwnItem::Child(top)) {
+            tree.root_own.push(OwnItem::Child(top));
+        }
         let ch = chain(Some(inner), &tree.anchors);
         let text_hash = xxhash_rust::xxh3::xxh3_64(text.as_bytes());
         for (k, &a) in ch.iter().enumerate() {
@@ -183,6 +202,13 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
         }
     }
 
+    tree.root_own.push(OwnItem::Token {
+        kind: EOF_KIND.to_string(),
+        leading: s(ast, ast.trailing).to_string(),
+        text: String::new(),
+        trivia: false,
+    });
+
     for (a, hasher) in content.into_iter().enumerate() {
         let anchor = &mut tree.anchors[a];
         anchor.content_hash = *hasher.finalize().as_bytes();
@@ -209,6 +235,24 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
         anchor.own_shape = os.digest();
     }
     tree
+}
+
+/// Render a tree's text from its own items (`root_own` and each anchor's `own`).
+pub fn render_anchor_tree(tree: &AnchorTree) -> String {
+    fn walk(tree: &AnchorTree, items: &[OwnItem], out: &mut String) {
+        for item in items {
+            match item {
+                OwnItem::Token { leading, text, .. } => {
+                    out.push_str(leading);
+                    out.push_str(text);
+                }
+                OwnItem::Child(c) => walk(tree, &tree.anchors[*c].own, out),
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(tree, &tree.root_own, &mut out);
+    out
 }
 
 /// Anchors that own each line of the source (0-based lines; a trailing

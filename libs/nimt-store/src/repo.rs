@@ -1,4 +1,4 @@
-use crate::cst::{render_file, store_cst_anchors};
+use crate::cst::{render_file, render_view, store_cst_anchors};
 use crate::edits::{change_edits, Side as EditSide};
 use crate::error::{Error, Result};
 use crate::hash::Hash;
@@ -31,9 +31,9 @@ pub struct Repo {
 type CstAnchors = (AnchorTree, HashMap<u32, Hash>);
 
 /// One working-copy file after snapshotting.
-struct SnapFile {
-    hash: Hash,
-    cst: Option<CstAnchors>,
+pub(crate) struct SnapFile {
+    pub(crate) hash: Hash,
+    pub(crate) cst: Option<CstAnchors>,
 }
 
 /// How a file changed between two versions.
@@ -170,12 +170,32 @@ impl Repo {
 
     pub fn commit(&self, message: &str, author: &str) -> Result<Hash> {
         let head = self.head()?;
-        let (root_tree, files) = self.snapshot()?;
+        let carried = match head {
+            Some(h) => self.conflicted_files(&h)?,
+            None => HashMap::new(),
+        };
+        let (root_tree, files) = self.snapshot(&carried)?;
         if let Some(h) = head {
             if self.change(&h)?.root_tree == root_tree {
                 return Err(Error::NothingToCommit);
             }
         }
+        self.commit_snapshot(head.into_iter().collect(), root_tree, &files, &HashMap::new(), message, author)
+    }
+
+    /// Write a change for a snapshot. `preassigned` gives the anchor ids of
+    /// files whose ids are already known (merge results); others are matched
+    /// against the first parent.
+    pub(crate) fn commit_snapshot(
+        &self,
+        parents: Vec<Hash>,
+        root_tree: Hash,
+        files: &BTreeMap<String, SnapFile>,
+        preassigned: &HashMap<String, Vec<NodeId>>,
+        message: &str,
+        author: &str,
+    ) -> Result<Hash> {
+        let head = parents.first().copied();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut hasher = blake3::Hasher::new();
         hasher.update(&now.as_nanos().to_le_bytes());
@@ -183,10 +203,10 @@ impl Repo {
         hasher.update(&root_tree.0);
         let mut change_id = [0u8; 16];
         change_id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-        let (identities, edits) = self.store_identities(head, &files, change_id)?;
+        let (identities, edits) = self.store_identities(head, files, preassigned, change_id)?;
         let edits = self.store.put(&Object::Edits(edits))?;
         let change = ChangeObject {
-            parents: head.into_iter().collect(),
+            parents,
             root_tree,
             change_id,
             author: author.to_string(),
@@ -196,11 +216,11 @@ impl Repo {
             edits,
         };
         let h = self.store.put(&Object::Change(change))?;
-        self.write_head(&h)?;
+        self.advance_head(&h)?;
         Ok(h)
     }
 
-    fn write_head(&self, h: &Hash) -> Result<()> {
+    pub(crate) fn write_head(&self, h: &Hash) -> Result<()> {
         let path = self.head_path();
         let tmp = path.with_file_name(format!("HEAD.tmp-{}", std::process::id()));
         {
@@ -218,6 +238,7 @@ impl Repo {
         &self,
         parent: Option<Hash>,
         files: &BTreeMap<String, SnapFile>,
+        preassigned: &HashMap<String, Vec<NodeId>>,
         change_id: [u8; 16],
     ) -> Result<(Hash, EditsObject)> {
         let (parent_files, parent_ids) = match parent {
@@ -228,7 +249,8 @@ impl Repo {
         let mut out: Vec<FileIdentities> = Vec::new();
         // Changed files go through the change-wide matcher together, so
         // anchors moved between files keep their ids.
-        type Changed<'a> = (String, Option<(AnchorTree, Vec<NodeId>)>, Option<&'a CstAnchors>);
+        // (path, parent side, new side, preassigned ids)
+        type Changed<'a> = (String, Option<(AnchorTree, Vec<NodeId>)>, Option<&'a CstAnchors>, Option<&'a Vec<NodeId>>);
         let mut changed: Vec<Changed> = Vec::new();
         for (path, f) in files {
             let Some(cst) = &f.cst else { continue };
@@ -238,27 +260,38 @@ impl Repo {
                 .and_then(|e| attach(&cst.0, e));
             match inherited {
                 Some(ids) => out.push(FileIdentities { path: path.clone(), anchors: entries(&cst.0, &ids, &cst.1) }),
-                None => changed.push((path.clone(), None, Some(cst))),
+                None => {
+                    let pre = preassigned.get(path).filter(|ids| ids.len() == cst.0.len());
+                    changed.push((path.clone(), None, Some(cst), pre))
+                }
             }
         }
         for path in parent_ids.keys() {
             if files.get(path).is_none_or(|f| f.cst.is_none()) {
-                changed.push((path.clone(), None, None));
+                changed.push((path.clone(), None, None, None));
             }
         }
         if let Some(p) = parent {
-            for (path, old, _) in &mut changed {
+            for (path, old, _, _) in &mut changed {
                 if let Some(e) = parent_ids.get(path.as_str()) {
                     *old = self.stored_anchors(&p, path, e)?;
                 }
             }
         }
+        // Files with preassigned ids stay out of the matcher.
         let pairs: Vec<_> = changed
             .iter()
-            .map(|(_, o, n)| (o.as_ref().map(|(t, i)| (t, i.as_slice())), n.map(|c| &c.0)))
+            .map(|(_, o, n, pre)| match pre {
+                Some(_) => (None, None),
+                None => (o.as_ref().map(|(t, i)| (t, i.as_slice())), n.map(|c| &c.0)),
+            })
             .collect();
-        let new_ids = carry_change(&pairs, &mut alloc);
-        for ((path, _, new), ids) in changed.iter().zip(&new_ids) {
+        let new_ids: Vec<Vec<NodeId>> = carry_change(&pairs, &mut alloc)
+            .into_iter()
+            .zip(&changed)
+            .map(|(ids, (_, _, _, pre))| pre.map_or(ids, |p| p.to_vec()))
+            .collect();
+        for ((path, _, new, _), ids) in changed.iter().zip(&new_ids) {
             if let Some((tree, objects)) = new {
                 out.push(FileIdentities { path: path.clone(), anchors: entries(tree, ids, objects) });
             }
@@ -268,7 +301,7 @@ impl Repo {
             let inputs: Vec<(&str, EditSide, EditSide)> = changed
                 .iter()
                 .zip(&new_ids)
-                .map(|((path, old, new), ids)| {
+                .map(|((path, old, new, _), ids)| {
                     (
                         path.as_str(),
                         old.as_ref().map(|(t, i)| (t, i.as_slice())),
@@ -306,7 +339,7 @@ impl Repo {
         path: &str,
         entries: &[AnchorEntry],
     ) -> Result<Option<(AnchorTree, Vec<NodeId>)>> {
-        let Some(bytes) = self.read_file(Some(*rev), path)? else { return Ok(None) };
+        let Some(bytes) = self.read_view(Some(*rev), path)? else { return Ok(None) };
         let Some(tree) = parse_anchors(path, &bytes) else { return Ok(None) };
         match attach(&tree, entries) {
             Some(ids) => Ok(Some((tree, ids))),
@@ -411,15 +444,19 @@ impl Repo {
                 }
             }
             let old = match old_hash {
-                Some(_) => self.read_file(Some(*from), &path)?,
+                Some(_) => self.read_view(Some(*from), &path)?,
                 None => None,
             };
             let new = match (to, &new_files) {
-                (Some(t), Some(nf)) if nf.contains_key(&path) => self.read_file(Some(*t), &path)?,
+                (Some(t), Some(nf)) if nf.contains_key(&path) => self.read_view(Some(*t), &path)?,
                 (None, _) => new_bytes.remove(&path),
                 _ => None,
             };
             if old == new {
+                continue;
+            }
+            // A working file still equal to its conflict-marker rendering is unchanged.
+            if to.is_none() && old_hash.is_some() && new.is_some() && new == self.read_file(Some(*from), &path)? {
                 continue;
             }
             let mut o = side(&path, old, &old_ids);
@@ -489,7 +526,7 @@ impl Repo {
     }
 
     /// Repo-relative files of the working copy (path components, absolute path).
-    fn walk_files(&self) -> Result<Vec<(Vec<String>, PathBuf)>> {
+    pub(crate) fn walk_files(&self) -> Result<Vec<(Vec<String>, PathBuf)>> {
         let walker = ignore::WalkBuilder::new(&self.root)
             .hidden(false)
             .git_ignore(true)
@@ -525,14 +562,51 @@ impl Repo {
         Ok(out)
     }
 
+    /// Conflicts stored at `rev`, per conflicted file (sorted by path).
+    pub fn conflicts(&self, rev: &Hash) -> Result<Vec<(String, Vec<crate::object::Conflict>)>> {
+        let mut out = Vec::new();
+        for (path, hash) in self.file_hashes(rev)? {
+            if let FileObject::Conflicted { conflicts, .. } = crate::cst::file_object(&self.store, &hash)? {
+                out.push((path, conflicts));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Conflicted files of `rev`: path → (bytes with markers, file hash).
+    pub fn conflicted_files(&self, rev: &Hash) -> Result<HashMap<String, (Vec<u8>, Hash)>> {
+        let mut out = HashMap::new();
+        for (path, hash) in self.file_hashes(rev)? {
+            let f = crate::cst::file_object(&self.store, &hash)?;
+            if matches!(f, FileObject::Conflicted { .. }) {
+                out.insert(path, (render_file(&self.store, &f)?, hash));
+            }
+        }
+        Ok(out)
+    }
+
     /// Snapshot the working copy: root tree hash and every stored file.
-    fn snapshot(&self) -> Result<(Hash, BTreeMap<String, SnapFile>)> {
+    /// A file still byte-identical to a `carried` conflicted file (its marker
+    /// rendering) keeps that file object; one that was edited but still holds
+    /// conflict markers is an error.
+    pub(crate) fn snapshot(
+        &self,
+        carried: &HashMap<String, (Vec<u8>, Hash)>,
+    ) -> Result<(Hash, BTreeMap<String, SnapFile>)> {
         let mut top = Dir::default();
         let mut files = BTreeMap::new();
         for (comps, abs) in self.walk_files()? {
             let rel_str = comps.join("/");
             let bytes = fs::read(&abs)?;
-            let (fh, cst) = self.store_file(&rel_str, &bytes)?;
+            let (fh, cst) = match carried.get(&rel_str) {
+                Some((marked, hash)) if *marked == bytes => {
+                    let view = render_view(&self.store, &crate::cst::file_object(&self.store, hash)?)?;
+                    let cst = self.try_cst(&rel_str, &view).ok().flatten().map(|(_, c)| c);
+                    (*hash, cst)
+                }
+                Some(_) if has_conflict_markers(&bytes) => return Err(Error::UnresolvedConflicts(rel_str)),
+                _ => self.store_file(&rel_str, &bytes)?,
+            };
             let exec = is_executable(&abs);
             let (name, parents) = comps.split_last().expect("non-empty path");
             let mut dir = &mut top;
@@ -567,7 +641,7 @@ impl Repo {
         self.store.put(&Object::Tree(TreeObject { entries }))
     }
 
-    fn store_file(&self, rel: &str, bytes: &[u8]) -> Result<(Hash, Option<CstAnchors>)> {
+    pub(crate) fn store_file(&self, rel: &str, bytes: &[u8]) -> Result<(Hash, Option<CstAnchors>)> {
         let (file, cst) = match self.try_cst(rel, bytes) {
             Ok(Some((f, a))) => (f, Some(a)),
             Ok(None) => (FileObject::Opaque { bytes: bytes.to_vec() }, None),
@@ -580,7 +654,7 @@ impl Repo {
     }
 
     /// `Ok(None)`: not eligible. `Err(reason)`: eligible but failed the round trip.
-    fn try_cst(
+    pub(crate) fn try_cst(
         &self,
         rel: &str,
         bytes: &[u8],
@@ -610,7 +684,8 @@ impl Repo {
         Ok(out)
     }
 
-    /// Resolve `HEAD`, a hex prefix, or either followed by `~N` (N-th first parent).
+    /// Resolve `HEAD`, a bookmark, a hex prefix of a change reachable from
+    /// HEAD or a bookmark, or any of these followed by `~N` (N-th first parent).
     pub fn resolve(&self, rev: &str) -> Result<Hash> {
         let unknown = || Error::UnknownRevision(rev.to_string());
         if let Some((base, n)) = rev.rsplit_once('~') {
@@ -624,14 +699,29 @@ impl Repo {
         if rev == "HEAD" {
             return self.head()?.ok_or_else(unknown);
         }
+        if let Ok(Some(h)) = self.bookmark(rev) {
+            return Ok(h);
+        }
         if rev.len() < 4 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(unknown());
         }
-        let hashes: Vec<Hash> = self.log()?.into_iter().map(|(h, _)| h).collect();
+        let hashes: Vec<Hash> = self.reachable()?;
         match_prefix(&hashes, rev)
     }
 
+    /// A file's bytes at `rev` (default HEAD), with conflict markers.
     pub fn read_file(&self, rev: Option<Hash>, path: &str) -> Result<Option<Vec<u8>>> {
+        self.file_object(rev, path)?.map(|f| render_file(&self.store, &f)).transpose()
+    }
+
+    /// A file's bytes at `rev` with ours' side in conflict regions (the text
+    /// identities and matching are based on).
+    pub fn read_view(&self, rev: Option<Hash>, path: &str) -> Result<Option<Vec<u8>>> {
+        self.file_object(rev, path)?.map(|f| render_view(&self.store, &f)).transpose()
+    }
+
+    /// The `FileObject` of `path` at `rev` (default HEAD).
+    pub fn file_object(&self, rev: Option<Hash>, path: &str) -> Result<Option<FileObject>> {
         let rev = match rev {
             Some(r) => r,
             None => match self.head()? {
@@ -654,7 +744,7 @@ impl Repo {
                     let Object::File(f) = self.store.get(&e.hash)? else {
                         return Err(Error::WrongObjectType { hash: e.hash, expected: "file" });
                     };
-                    return render_file(&self.store, &f).map(Some);
+                    return Ok(Some(f));
                 }
                 (EntryKind::Tree, false) => hash = e.hash,
                 _ => return Ok(None),
@@ -704,6 +794,12 @@ fn is_executable(p: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(_: &Path) -> bool {
     false
+}
+
+/// True when `bytes` still hold a line starting a conflict region.
+pub(crate) fn has_conflict_markers(bytes: &[u8]) -> bool {
+    let m = crate::cst::MARKER_OURS.as_bytes();
+    bytes.split(|&b| b == b'\n').any(|l| l.strip_suffix(b"\r").unwrap_or(l) == m)
 }
 
 /// Anchor tree of a file, when its language is known and it parses losslessly.

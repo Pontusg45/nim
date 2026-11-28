@@ -39,6 +39,12 @@ pub enum Error {
     UnknownSymbol(String),
     #[error("ambiguous symbol {symbol}: {candidates}")]
     AmbiguousSymbol { symbol: String, candidates: String },
+    #[error("the working copy has uncommitted changes; commit them first")]
+    DirtyWorkingCopy,
+    #[error("{0} still has conflict markers; resolve them, or restore the file exactly to keep the conflict")]
+    UnresolvedConflicts(String),
+    #[error("invalid bookmark name: {0}")]
+    InvalidBookmark(String),
     #[error("object {hash} is not a {expected}")]
     WrongObjectType { hash: Hash, expected: &'static str },
 }
