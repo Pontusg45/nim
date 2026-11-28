@@ -45,12 +45,14 @@ pub struct Buffer {
     rope: Rope,
     eol: Eol,
     indent: IndentUnit,
+    tab_size: Option<usize>,
     path: Option<PathBuf>,
     dirty: bool,
     undo: Vec<Record>,
     redo: Vec<Record>,
     /// True when the next empty-range insert may merge into the last undo record.
     group_open: bool,
+    read_only: bool,
 }
 
 impl Buffer {
@@ -59,12 +61,24 @@ impl Buffer {
             rope: Rope::from_str(text),
             eol: Eol::Lf,
             indent: detect_indent(text),
+            tab_size: None,
             path: None,
             dirty: false,
             undo: Vec::new(),
             redo: Vec::new(),
             group_open: false,
+            read_only: false,
         }
+    }
+
+    /// A buffer that rejects every edit (a past version of a file).
+    pub fn read_only(mut self) -> Buffer {
+        self.read_only = true;
+        self
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn open(path: &Path) -> io::Result<Buffer> {
@@ -94,7 +108,12 @@ impl Buffer {
     }
 
     pub fn indent_unit(&self) -> IndentUnit {
-        self.indent
+        crate::editing::apply_tab_size(self.indent, self.tab_size)
+    }
+
+    /// The `tab_size` setting (None: use what the file uses).
+    pub fn set_tab_size(&mut self, n: Option<usize>) {
+        self.tab_size = n;
     }
 
     /// The text as written to disk (line endings converted back).
@@ -239,7 +258,7 @@ impl Buffer {
     /// Apply several replacements (ascending, non-overlapping ranges of the
     /// current text) as ONE undo record.
     pub fn replace_many(&mut self, edits: &[(Range<usize>, String)]) {
-        if edits.is_empty() {
+        if edits.is_empty() || self.read_only {
             return;
         }
         debug_assert!(edits.windows(2).all(|w| w[0].0.end <= w[1].0.start));

@@ -26,7 +26,7 @@ pub enum Direction {
     Down,
 }
 
-fn tree(text: &str, lang: Language) -> Option<AnchorTree> {
+pub(crate) fn tree(text: &str, lang: Language) -> Option<AnchorTree> {
     let ast = parse(text, lang).ok()?;
     ast.lossless.then(|| anchor_tree(&ast))
 }
@@ -41,7 +41,7 @@ pub fn anchor_at(tree: &AnchorTree, offset: usize) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-fn span(tree: &AnchorTree, i: usize) -> Range<usize> {
+pub(crate) fn span(tree: &AnchorTree, i: usize) -> Range<usize> {
     let (s, e) = tree.anchors[i].span;
     s as usize..e as usize
 }
@@ -77,7 +77,7 @@ pub fn move_anchor(text: &str, lang: Language, offset: usize, dir: Direction) ->
     })
 }
 
-fn error_count(text: &str, lang: Language) -> usize {
+pub(crate) fn error_count(text: &str, lang: Language) -> usize {
     parse(text, lang).map_or(usize::MAX, |ast| {
         ast.nodes.iter().filter(|n| n.flags & nimt_core::format::FLAG_ERROR != 0).count()
     })

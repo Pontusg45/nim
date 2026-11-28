@@ -2,6 +2,7 @@ use futures::StreamExt;
 use gpui::{px, size, App, AppContext, Application, Bounds, KeyBinding, WindowBounds, WindowOptions};
 use nimt_editor::recent::{most_recent_existing, recent_file, url_to_path};
 use nimt_editor::changes_panel::{CommitBackspace, CommitEnter, CommitPaste};
+use nimt_editor::project_search::*;
 use nimt_editor::view::*;
 use nimt_editor::workspace::*;
 use std::path::PathBuf;
@@ -15,6 +16,8 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
+        // Load settings (and select the theme) before anything renders.
+        let _ = nimt_editor::settings::current();
         cx.bind_keys([
             KeyBinding::new("left", Left, None),
             KeyBinding::new("right", Right, None),
@@ -50,6 +53,11 @@ fn main() {
             KeyBinding::new("cmd-backspace", DeleteToLineStart, None),
             KeyBinding::new("shift-tab", Dedent, None),
             KeyBinding::new("cmd-/", ToggleComment, None),
+            KeyBinding::new("cmd-=", FontBigger, None),
+            KeyBinding::new("cmd-+", FontBigger, None),
+            KeyBinding::new("cmd-shift-=", FontBigger, None),
+            KeyBinding::new("cmd--", FontSmaller, None),
+            KeyBinding::new("cmd-0", FontReset, None),
             KeyBinding::new("cmd-a", SelectAll, None),
             KeyBinding::new("cmd-c", Copy, None),
             KeyBinding::new("cmd-x", Cut, None),
@@ -63,7 +71,16 @@ fn main() {
             KeyBinding::new("alt-shift-up", MoveNodeUp, None),
             KeyBinding::new("alt-shift-down", MoveNodeDown, None),
             KeyBinding::new("cmd-shift-k", DeleteNode, None),
+            KeyBinding::new("cmd-alt-m", ExtractFunction, None),
+            KeyBinding::new("cmd-alt-left", SwapPrev, None),
+            KeyBinding::new("cmd-alt-right", SwapNext, None),
+            KeyBinding::new("cmd-alt-a", SelectSiblings, None),
+            KeyBinding::new("cmd-shift-d", DuplicateStatement, None),
             KeyBinding::new("f2", StartRename, None),
+            KeyBinding::new("f12", GotoDefinition, None),
+            KeyBinding::new("f1", HoverInfo, None),
+            KeyBinding::new("cmd-k cmd-i", HoverInfo, None),
+            KeyBinding::new("ctrl-space", TriggerCompletion, None),
             KeyBinding::new("escape", CancelRename, None),
             KeyBinding::new("cmd-o", OpenFile, None),
             KeyBinding::new("cmd-w", CloseTab, None),
@@ -90,6 +107,33 @@ fn main() {
             KeyBinding::new("enter", CommitEnter, Some("CommitMsg")),
             KeyBinding::new("backspace", CommitBackspace, Some("CommitMsg")),
             KeyBinding::new("cmd-v", CommitPaste, Some("CommitMsg")),
+            KeyBinding::new("cmd-alt-b", ToggleBlame, None),
+            KeyBinding::new("alt-z", ToggleSoftWrap, None),
+            KeyBinding::new("cmd-alt-d", DiffWithHead, None),
+            KeyBinding::new("cmd-[", OlderRevision, None),
+            KeyBinding::new("cmd-]", NewerRevision, None),
+            KeyBinding::new("cmd-alt-r", RestoreStatement, None),
+            KeyBinding::new("cmd-\\", SplitPane, None),
+            KeyBinding::new("cmd-1", FocusPane1, None),
+            KeyBinding::new("cmd-2", FocusPane2, None),
+            KeyBinding::new("cmd-3", FocusPane3, None),
+            KeyBinding::new("ctrl-cmd-left", MoveTabLeft, None),
+            KeyBinding::new("ctrl-cmd-right", MoveTabRight, None),
+            KeyBinding::new("cmd-shift-e", ToggleFileTree, None),
+            KeyBinding::new("cmd-b", ToggleFileTree, None),
+            KeyBinding::new("cmd-shift-f", FindInProject, None),
+            KeyBinding::new("up", SearchUp, Some("ProjectSearch")),
+            KeyBinding::new("down", SearchDown, Some("ProjectSearch")),
+            KeyBinding::new("enter", SearchConfirm, Some("ProjectSearch")),
+            KeyBinding::new("escape", SearchClose, Some("ProjectSearch")),
+            KeyBinding::new("backspace", SearchBackspace, Some("ProjectSearch")),
+            KeyBinding::new("cmd-alt-c", SearchToggleCase, Some("ProjectSearch")),
+            KeyBinding::new("cmd-v", SearchPaste, Some("ProjectSearch")),
+            KeyBinding::new("cmd-alt-k", BookmarkSwitcher, None),
+            KeyBinding::new("f8", NextConflict, None),
+            KeyBinding::new("shift-f8", PrevConflict, None),
+            KeyBinding::new("cmd-enter", SwitcherMerge, Some("Switcher")),
+            KeyBinding::new("alt-enter", SwitcherCreate, Some("Switcher")),
             KeyBinding::new("up", SwitcherUp, Some("Switcher")),
             KeyBinding::new("down", SwitcherDown, Some("Switcher")),
             KeyBinding::new("enter", SwitcherConfirm, Some("Switcher")),
@@ -105,6 +149,12 @@ fn main() {
                 None => cx.quit(),
             }
         });
+        // Stop language servers however the app quits.
+        cx.on_app_quit(|cx| {
+            nimt_editor::lsp::shutdown_all(cx);
+            async {}
+        })
+        .detach();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -125,10 +175,8 @@ fn main() {
         let ws = window.entity(cx).unwrap();
 
         // Initial content: the argument, else the most recent file.
-        let initial = arg.or_else(|| recent_file().and_then(|f| most_recent_existing(&f)));
-        if let Some(p) = initial {
-            ws.update(cx, |ws, cx| ws.open_path(&p, cx));
-        }
+        let fallback = recent_file().and_then(|f| most_recent_existing(&f));
+        ws.update(cx, |ws, cx| ws.start(arg, fallback, cx));
 
         // Files opened from Finder / `open -a`.
         let ws2 = ws.clone();

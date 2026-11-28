@@ -75,6 +75,15 @@ impl IndentUnit {
     }
 }
 
+/// The tab-size setting overrides the width of space indentation; a file
+/// that indents with tabs keeps tabs.
+pub fn apply_tab_size(detected: IndentUnit, tab_size: Option<usize>) -> IndentUnit {
+    match (detected, tab_size) {
+        (IndentUnit::Spaces(_), Some(n)) if n >= 1 => IndentUnit::Spaces(n),
+        (u, _) => u,
+    }
+}
+
 /// Tabs versus the most common indentation step (2, 4 or 8 spaces) among
 /// the first lines. Defaults to two spaces.
 pub fn detect_indent(text: &str) -> IndentUnit {
@@ -479,4 +488,16 @@ pub fn overlay_runs<S: Clone>(
     }
     out.sort_by_key(|(r, _)| r.start);
     out
+}
+
+#[cfg(test)]
+mod tab_size_tests {
+    use super::*;
+
+    #[test]
+    fn tab_size_override() {
+        assert_eq!(apply_tab_size(IndentUnit::Spaces(4), Some(2)), IndentUnit::Spaces(2));
+        assert_eq!(apply_tab_size(IndentUnit::Spaces(4), None), IndentUnit::Spaces(4));
+        assert_eq!(apply_tab_size(IndentUnit::Tab, Some(2)), IndentUnit::Tab);
+    }
 }

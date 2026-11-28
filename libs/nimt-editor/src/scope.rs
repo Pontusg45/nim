@@ -143,11 +143,8 @@ fn visible_from(n: Node, def_start: usize) -> usize {
     0
 }
 
-/// Ranges of the identifier at `offset` and everything that denotes the
-/// same thing: its definition and the references resolving to it. A name no
-/// scope declares is renamed by text (references that resolve nowhere, and
-/// property names when the cursor is on one). `None`: no identifier there.
-pub fn rename_sites(text: &str, lang: Language, offset: usize) -> Option<Vec<Range<usize>>> {
+/// Scopes, definitions and identifier tokens of a file.
+fn analyze(text: &str, lang: Language) -> Option<Analysis> {
     let ts_lang: tree_sitter::Language = (lang.spec().ts_language)();
     let mut parser = Parser::new();
     parser.set_language(&ts_lang).ok()?;
@@ -207,43 +204,64 @@ pub fn rename_sites(text: &str, lang: Language, offset: usize) -> Option<Vec<Ran
         .collect();
 
     let tokens = collect_tokens(root, text);
-    let (cursor_tok, cursor_kind) = tokens.iter().find(|(r, _)| r.start <= offset && offset <= r.end).cloned()?;
-    let def_at = |r: &Range<usize>| defs.iter().position(|d| d.range == *r);
-    // The definition a reference at `r` named `name` resolves to.
-    let resolve = |r: &Range<usize>, name: &str| -> Option<usize> {
-        order.iter().find_map(|&si| {
-            if !(scopes[si].range.start <= r.start && r.end <= scopes[si].range.end) {
+    Some(Analysis { scopes, order, defs, tokens })
+}
+
+impl Analysis {
+    /// The definition a reference at `r` named `name` resolves to.
+    fn resolve(&self, r: &Range<usize>, name: &str) -> Option<usize> {
+        self.order.iter().find_map(|&si| {
+            if !(self.scopes[si].range.start <= r.start && r.end <= self.scopes[si].range.end) {
                 return None;
             }
-            defs.iter()
+            self.defs
+                .iter()
                 .enumerate()
                 .filter(|(_, d)| d.scope == si && d.name == name && d.visible_from <= r.start)
                 .max_by_key(|(_, d)| d.range.start)
                 .map(|(i, _)| i)
         })
-    };
-    // What each Ref token is bound to: Some(def index) or None (unresolved).
-    let binding = |r: &Range<usize>| -> Option<usize> { def_at(r).or_else(|| resolve(r, &text[r.clone()])) };
+    }
 
+    /// What a Ref token is bound to: Some(def index) or None (unresolved).
+    fn binding(&self, text: &str, r: &Range<usize>) -> Option<usize> {
+        self.defs.iter().position(|d| d.range == *r).or_else(|| self.resolve(r, &text[r.clone()]))
+    }
+}
+
+struct Analysis {
+    scopes: Vec<Scope>,
+    order: Vec<usize>,
+    defs: Vec<Def>,
+    tokens: Vec<(Range<usize>, Kind)>,
+}
+
+/// Ranges of the identifier at `offset` and everything that denotes the
+/// same thing: its definition and the references resolving to it. A name no
+/// scope declares is renamed by text (references that resolve nowhere, and
+/// property names when the cursor is on one). `None`: no identifier there.
+pub fn rename_sites(text: &str, lang: Language, offset: usize) -> Option<Vec<Range<usize>>> {
+    let an = analyze(text, lang)?;
+    let (cursor_tok, cursor_kind) = an.tokens.iter().find(|(r, _)| r.start <= offset && offset <= r.end).cloned()?;
     let name = &text[cursor_tok.clone()];
-    let target = (cursor_kind == Kind::Ref).then(|| binding(&cursor_tok)).flatten();
+    let target = (cursor_kind == Kind::Ref).then(|| an.binding(text, &cursor_tok)).flatten();
     let mut out: Vec<Range<usize>> = match target {
-        Some(d) => tokens
+        Some(d) => an.tokens
             .iter()
-            .filter(|(r, k)| *k == Kind::Ref && &text[r.clone()] == name && binding(r) == Some(d))
+            .filter(|(r, k)| *k == Kind::Ref && &text[r.clone()] == name && an.binding(text, r) == Some(d))
             .map(|(r, _)| r.clone())
             .collect(),
         // A global: text-based among whatever no local declaration claims.
-        None => tokens
+        None => an.tokens
             .iter()
             .filter(|(r, k)| {
                 &text[r.clone()] == name
                     && match k {
                         Kind::Prop => true,
-                        Kind::Ref => match binding(r) {
+                        Kind::Ref => match an.binding(text, r) {
                             None => true,
                             // Top-level declarations are globals too.
-                            Some(d) => defs[d].scope == 0,
+                            Some(d) => an.defs[d].scope == 0,
                         },
                     }
                     && (cursor_kind == Kind::Prop || *k == Kind::Ref)
@@ -254,4 +272,135 @@ pub fn rename_sites(text: &str, lang: Language, offset: usize) -> Option<Vec<Ran
     out.sort_by_key(|r| r.start);
     out.dedup();
     Some(out)
+}
+
+/// A local variable seen from a selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Var {
+    pub name: String,
+    /// The defining identifier.
+    pub def: Range<usize>,
+    /// The selection assigns to it.
+    pub assigned: bool,
+    /// The definition lies inside the selection.
+    pub declared_inside: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Captured {
+    /// Locals defined outside the selection and referenced in it (not
+    /// module-level declarations), in order of first reference.
+    pub free: Vec<Var>,
+    /// Locals the selection assigns or declares that are used after it.
+    pub live_out: Vec<Var>,
+}
+
+/// Identifier ranges that are assigned to (`x = …`, `x += …`, `x++`).
+fn assigned_idents(root: Node) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let lhs = match n.kind() {
+            "assignment_expression" | "augmented_assignment_expression" | "compound_assignment_expr" => n.child_by_field_name("left"),
+            "update_expression" => n.child_by_field_name("argument"),
+            _ => None,
+        };
+        if let Some(l) = lhs.filter(|l| l.kind() == "identifier") {
+            out.push(l.start_byte()..l.end_byte());
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+    }
+    out
+}
+
+/// Which locals cross the boundary of the selection `sel` (see [`Captured`]).
+pub fn captures(text: &str, lang: Language, sel: Range<usize>) -> Option<Captured> {
+    let an = analyze(text, lang)?;
+    let ts_lang: tree_sitter::Language = (lang.spec().ts_language)();
+    let mut parser = Parser::new();
+    parser.set_language(&ts_lang).ok()?;
+    let tree = parser.parse(text, None)?;
+    let assigned = assigned_idents(tree.root_node());
+    let inside = |r: &Range<usize>| sel.start <= r.start && r.end <= sel.end;
+
+    let mut out = Captured::default();
+    let var_of = |d: usize, was_assigned: bool| {
+        let def = &an.defs[d];
+        Var { name: def.name.clone(), def: def.range.clone(), assigned: was_assigned, declared_inside: inside(&def.range) }
+    };
+    // Bound references, in source order.
+    let mut bound: Vec<(Range<usize>, usize)> = Vec::new();
+    for (r, k) in &an.tokens {
+        if *k == Kind::Ref {
+            if let Some(d) = an.binding(text, r) {
+                bound.push((r.clone(), d));
+            }
+        }
+    }
+    for (r, d) in bound.iter().filter(|(r, _)| inside(r)) {
+        let def = &an.defs[*d];
+        if inside(&def.range) || def.scope == 0 {
+            continue;
+        }
+        let is_assigned = assigned.contains(r);
+        match out.free.iter_mut().find(|v| v.def == def.range) {
+            Some(v) => v.assigned |= is_assigned,
+            None => out.free.push(var_of(*d, is_assigned)),
+        }
+    }
+    let mut seen = Vec::new();
+    for (r, d) in bound.iter().filter(|(r, _)| r.start >= sel.end) {
+        let def = &an.defs[*d];
+        if def.scope == 0 || seen.contains(d) {
+            continue;
+        }
+        let was_assigned = bound.iter().any(|(r2, d2)| d2 == d && inside(r2) && assigned.contains(r2));
+        if inside(&def.range) || was_assigned {
+            seen.push(*d);
+            let _ = r;
+            out.live_out.push(var_of(*d, was_assigned));
+        }
+    }
+    // Loop-carried: inside a loop, an outer variable the selection assigns is
+    // read again by the next iteration, so it counts as used after.
+    let loop_body = loop_body_around(tree.root_node(), &sel);
+    if let Some(body) = loop_body {
+        for (r, d) in bound.iter().filter(|(r, _)| inside(r) && assigned.contains(r)) {
+            let def = &an.defs[*d];
+            let outside_body = !(body.start <= def.range.start && def.range.end <= body.end);
+            if def.scope == 0 || inside(&def.range) || !outside_body || out.live_out.iter().any(|v| v.def == def.range) {
+                continue;
+            }
+            let _ = r;
+            out.live_out.push(var_of(*d, true));
+        }
+    }
+    Some(out)
+}
+
+const LOOPS: &[&str] = &[
+    "for_statement", "for_in_statement", "while_statement", "do_statement", "for_expression", "while_expression",
+    "loop_expression",
+];
+const FNS: &[&str] = &[
+    "function_declaration", "generator_function_declaration", "function_expression", "generator_function",
+    "arrow_function", "method_definition", "function_item", "closure_expression",
+];
+
+/// Body range of the innermost loop (within the same function) around `sel`.
+fn loop_body_around(root: Node, sel: &Range<usize>) -> Option<Range<usize>> {
+    let mut n = root.descendant_for_byte_range(sel.start, sel.end.max(sel.start))?;
+    loop {
+        if FNS.contains(&n.kind()) {
+            return None;
+        }
+        if LOOPS.contains(&n.kind()) {
+            let b = n.child_by_field_name("body").unwrap_or(n);
+            if b.start_byte() <= sel.start && sel.end <= b.end_byte() {
+                return Some(b.start_byte()..b.end_byte());
+            }
+        }
+        n = n.parent()?;
+    }
 }

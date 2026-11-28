@@ -12,6 +12,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryRow {
     pub change: String,
+    pub hash: nimt_store::Hash,
     pub author: String,
     pub message: String,
     /// One line per edit ("~ return_statement", "R f → g", …).
@@ -26,7 +27,7 @@ pub enum HistoryState {
     NoAnchor,
     /// The anchor is new in the working copy.
     Uncommitted { label: String },
-    Anchor { label: String, rows: Vec<HistoryRow> },
+    Anchor { label: String, id: NodeId, rows: Vec<HistoryRow> },
 }
 
 pub type AnchorResult = Result<(FileAnchors, HashSet<NodeId>), String>;
@@ -105,6 +106,8 @@ pub struct HistorySource {
     repo: Repo,
     rel: String,
     anchors: Option<(FileAnchors, HashSet<NodeId>)>,
+    /// The text `anchors` was computed for.
+    anchored_text: Option<Arc<str>>,
     /// HEAD's anchors and bytes of the file (outer `None`: not loaded yet).
     head: Option<Option<HeadAnchors>>,
     error: Option<String>,
@@ -120,7 +123,18 @@ impl HistorySource {
         };
         let repo = Repo::open(&dir).ok()?;
         let rel = repo.rel_path(file).ok()?;
-        Some(HistorySource { repo, rel, anchors: None, head: None, error: None, cache: HashMap::new() })
+        Some(HistorySource { repo, rel, anchors: None, anchored_text: None, head: None, error: None, cache: HashMap::new() })
+    }
+
+    /// The working copy's anchors as of the last `set_text`/`set_result`.
+    pub fn working(&self) -> Option<&(FileAnchors, HashSet<NodeId>)> {
+        self.anchors.as_ref()
+    }
+
+    /// The text the working anchors belong to (use it, not the live buffer,
+    /// when mapping anchors to lines).
+    pub fn working_text(&self) -> Option<Arc<str>> {
+        self.anchors.as_ref().and(self.anchored_text.clone())
     }
 
     /// Re-anchor after the buffer changed.
@@ -139,6 +153,7 @@ impl HistorySource {
         match working_anchors_from(&self.rel, text.as_bytes(), head) {
             Ok(a) => {
                 self.anchors = Some(a);
+                self.anchored_text = Some(Arc::from(text));
                 self.error = None;
             }
             Err(e) => {
@@ -167,10 +182,11 @@ impl HistorySource {
     }
 
     /// Install the anchors computed by an `AnchorJob`.
-    pub fn set_result(&mut self, res: AnchorResult) {
+    pub fn set_result(&mut self, res: AnchorResult, text: Arc<str>) {
         match res {
             Ok(a) => {
                 self.anchors = Some(a);
+                self.anchored_text = Some(text);
                 self.error = None;
             }
             Err(e) => {
@@ -227,7 +243,7 @@ impl HistorySource {
                 Err(e) => return HistoryState::Unavailable(e.to_string()),
             }
         }
-        HistoryState::Anchor { label, rows: self.cache[&key].clone() }
+        HistoryState::Anchor { label, id, rows: self.cache[&key].clone() }
     }
 
     fn rows(&self, fa: &FileAnchors, id: NodeId, opts: HistoryOptions) -> nimt_store::Result<Vec<HistoryRow>> {
@@ -244,6 +260,7 @@ impl HistorySource {
             }
             rows.push(HistoryRow {
                 change: en.change.short(),
+                hash: en.change,
                 author: c.author,
                 message: c.message.lines().next().unwrap_or("").to_string(),
                 details,
