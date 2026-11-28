@@ -126,3 +126,46 @@ fn code_cli_edit_tools() {
     run(&["delete-symbol", "cart.ts", "Cart.pay"]);
     assert!(!std::fs::read_to_string(d.path().join("cart.ts")).unwrap().contains("pay"));
 }
+
+#[test]
+fn mcp_protocol_version_responses_ignored_and_truncation_hint() {
+    let d = project();
+    std::fs::write(d.path().join("many.ts"), "export function a() {}\nexport function b() {}\nexport function c() {}\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nimt"))
+        .args(["mcp", "--root", d.path().to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let stdin = std::cell::RefCell::new(stdin);
+    let send_only = |msg: Value| {
+        let mut s = stdin.borrow_mut();
+        writeln!(s, "{msg}").unwrap();
+        s.flush().unwrap();
+    };
+    let mut rpc = |msg: Value| -> Value {
+        send_only(msg);
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    // Unsupported (newer) version: answer with ours; supported one: echo.
+    let init = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}));
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    let init = rpc(json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}));
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    // A client response to a server request gets no reply: the next line is the ping's.
+    send_only(json!({"jsonrpc":"2.0","id":3,"result":{}}));
+    send_only(json!({"jsonrpc":"2.0","id":"x","error":{"code":-1,"message":"no"}}));
+    let pong = rpc(json!({"jsonrpc":"2.0","id":4,"method":"ping"}));
+    assert_eq!(pong["id"], 4);
+    let call = rpc(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"outline","arguments":{"path":"many.ts","max_results":1}}}));
+    let v: Value = serde_json::from_str(call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["truncated"], true);
+    assert!(v["hint"].as_str().unwrap().contains("narrow"));
+    let huge = rpc(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"outline","arguments":{"path":"many.ts","max_results":4000000000u64}}}));
+    assert_eq!(huge["result"]["isError"], false);
+}

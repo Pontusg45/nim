@@ -156,7 +156,12 @@ pub fn blame(root: &Root, path: &str, name: Option<&str>, range: Option<(usize, 
             let lines = Lines::new(&text);
             (lines.line(a.span.0 as usize), lines.line((a.span.1 as usize).saturating_sub(1).max(a.span.0 as usize)))
         }
-        (None, Some((s, e))) if s >= 1 && e >= s => (s, e),
+        (None, Some((s, e))) if s >= 1 && e >= s => {
+            if e > blame.len() {
+                return Err(format!("{rel}: lines {s}-{e} are outside the file (it has {} lines at HEAD)", blame.len()));
+            }
+            (s, e)
+        }
         (None, Some(_)) => return Err("start_line/end_line must satisfy 1 <= start_line <= end_line".into()),
         (None, None) => (1, blame.len()),
     };
@@ -277,6 +282,8 @@ mod tests {
         let r = blame(&root, "m.ts", None, Some((1, 3))).unwrap();
         assert_eq!(r.lines.len(), 3);
         assert_eq!(r.lines[1].author.as_deref(), Some("bob"));
+        let e = blame(&root, "m.ts", None, Some((1, 9999))).unwrap_err();
+        assert!(e.contains("outside the file"), "{e}");
     }
 
     #[test]

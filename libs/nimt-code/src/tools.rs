@@ -423,43 +423,77 @@ struct Entry {
     line: usize,
 }
 
+/// Files larger than this are not indexed.
+const INDEX_MAX_BYTES: u64 = 1_000_000;
+
+type FileEntries = (SystemTime, Vec<Entry>);
+
+fn index_file(root: &Root, f: &str) -> Vec<Entry> {
+    root.read(f)
+        .ok()
+        .and_then(|(text, lang)| parse_file(text, lang))
+        .map(|p| {
+            let mut all = Vec::new();
+            flatten(&p.decls, &mut all);
+            all.iter().map(|d| Entry { name: d.name.clone(), qname: d.qname.clone(), kind: d.kind.clone(), line: p.lines.line(d.start) }).collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parse the files of `current` whose mtime differs from `known`, in parallel.
+fn build_entries(root: &Root, current: &[String], known: &HashMap<String, FileEntries>) -> Vec<(String, FileEntries)> {
+    use rayon::prelude::*;
+    let stale: Vec<(&String, SystemTime, u64)> = current
+        .iter()
+        .filter_map(|f| {
+            let m = std::fs::metadata(root.dir.join(f)).ok()?;
+            let t = m.modified().ok()?;
+            (!known.get(f).is_some_and(|(k, _)| *k == t)).then_some((f, t, m.len()))
+        })
+        .collect();
+    stale
+        .into_par_iter()
+        .map(|(f, t, len)| (f.clone(), (t, if len > INDEX_MAX_BYTES { Vec::new() } else { index_file(root, f) })))
+        .collect()
+}
+
 /// In-memory declaration index of a root, refreshed by file mtime.
 pub struct SymbolIndex {
     root: Root,
-    files: HashMap<String, (SystemTime, Vec<Entry>)>,
+    files: HashMap<String, FileEntries>,
+    warming: Option<std::thread::JoinHandle<Vec<(String, FileEntries)>>>,
 }
 
 impl SymbolIndex {
     pub fn new(root: Root) -> SymbolIndex {
-        SymbolIndex { root, files: HashMap::new() }
+        SymbolIndex { root, files: HashMap::new(), warming: None }
+    }
+
+    /// Start building the index on a background thread (picked up by the next
+    /// `refresh`/`find`).
+    pub fn warm(&mut self) {
+        if self.warming.is_some() || !self.files.is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        self.warming = Some(std::thread::spawn(move || {
+            let current = root.source_files();
+            build_entries(&root, &current, &HashMap::new())
+        }));
     }
 
     /// Re-read files whose mtime changed; drop deleted ones.
     pub fn refresh(&mut self) {
+        if let Some(h) = self.warming.take() {
+            if let Ok(built) = h.join() {
+                self.files.extend(built);
+            }
+        }
         let current = self.root.source_files();
         let keep: std::collections::HashSet<&String> = current.iter().collect();
         self.files.retain(|f, _| keep.contains(f));
-        for f in &current {
-            let abs = self.root.dir.join(f);
-            let Ok(mtime) = std::fs::metadata(&abs).and_then(|m| m.modified()) else { continue };
-            if self.files.get(f).is_some_and(|(t, _)| *t == mtime) {
-                continue;
-            }
-            let entries = self
-                .root
-                .read(f)
-                .ok()
-                .and_then(|(text, lang)| parse_file(text, lang))
-                .map(|p| {
-                    let mut all = Vec::new();
-                    flatten(&p.decls, &mut all);
-                    all.iter()
-                        .map(|d| Entry { name: d.name.clone(), qname: d.qname.clone(), kind: d.kind.clone(), line: p.lines.line(d.start) })
-                        .collect()
-                })
-                .unwrap_or_default();
-            self.files.insert(f.clone(), (mtime, entries));
-        }
+        let built = build_entries(&self.root, &current, &self.files);
+        self.files.extend(built);
     }
 
     /// Declarations matching `query` (fuzzy, on the qualified name), best first.

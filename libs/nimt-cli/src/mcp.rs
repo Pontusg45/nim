@@ -10,7 +10,14 @@ use nimt_code::history;
 use nimt_code::tools::{self, RefTarget, Root, SymbolIndex};
 use serde_json::{json, Value};
 
-const PROTOCOL: &str = "2024-11-05";
+/// Protocol versions this server implements (latest first).
+const SUPPORTED: &[&str] = &["2024-11-05"];
+const PROTOCOL: &str = SUPPORTED[0];
+/// Hard ceilings for the size arguments, and for one response's text.
+const MAX_RESULTS: usize = 2000;
+const MAX_LINES: usize = 2000;
+const MAX_ENTRIES: usize = 200;
+const MAX_RESPONSE_BYTES: usize = 200_000;
 
 pub fn mcp_command() -> Command {
     Command::new("mcp")
@@ -319,17 +326,38 @@ fn to_json<T: serde::Serialize>(r: Result<T, String>) -> Result<Value> {
     Ok(serde_json::to_value(r.map_err(|e| anyhow!(e))?)?)
 }
 
+/// Cap one response's text at a char boundary, with a note.
+fn cap_text(mut text: String) -> String {
+    if text.len() > MAX_RESPONSE_BYTES {
+        let mut n = MAX_RESPONSE_BYTES;
+        while !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        text.truncate(n);
+        text.push_str("\n[truncated: response exceeded 200 KB; narrow the query (a more specific path, name or smaller range)]");
+    }
+    text
+}
+
 /// Run one tool; the same entry point serves MCP and the CLI.
 fn call_tool(root: &Root, index: &mut SymbolIndex, name: &str, a: &Value) -> Result<Value> {
+    let mut v = call_tool_inner(root, index, name, a)?;
+    if v.get("truncated").and_then(Value::as_bool) == Some(true) {
+        v["hint"] = json!("results were truncated: narrow the query (a more specific path or name) rather than raising the limit");
+    }
+    Ok(v)
+}
+
+fn call_tool_inner(root: &Root, index: &mut SymbolIndex, name: &str, a: &Value) -> Result<Value> {
     match name {
         "outline" => to_json(tools::outline(
             root,
             get_str(a, "path")?,
             a.get("skeleton").and_then(Value::as_bool).unwrap_or(false),
-            get_usize(a, "max_results")?.unwrap_or(200),
+            get_usize(a, "max_results")?.unwrap_or(200).min(MAX_RESULTS),
         )),
-        "symbol" => to_json(tools::symbol(root, get_str(a, "path")?, get_str(a, "name")?, get_usize(a, "max_lines")?.unwrap_or(200))),
-        "find_symbol" => Ok(serde_json::to_value(index.find(get_str(a, "query")?, get_usize(a, "max_results")?.unwrap_or(20)))?),
+        "symbol" => to_json(tools::symbol(root, get_str(a, "path")?, get_str(a, "name")?, get_usize(a, "max_lines")?.unwrap_or(200).min(MAX_LINES))),
+        "find_symbol" => Ok(serde_json::to_value(index.find(get_str(a, "query")?, get_usize(a, "max_results")?.unwrap_or(20).min(MAX_RESULTS)))?),
         "context" => {
             let line = get_usize(a, "line")?.ok_or_else(|| anyhow!("missing integer argument `line`"))?;
             to_json(tools::context(root, get_str(a, "path")?, line))
@@ -340,9 +368,9 @@ fn call_tool(root: &Root, index: &mut SymbolIndex, name: &str, a: &Value) -> Res
                 (None, Some(l), Some(c)) => RefTarget::Pos(l, c),
                 _ => return Err(anyhow!("give `name`, or `line` and `col`")),
             };
-            to_json(tools::references(root, get_str(a, "path")?, target, get_usize(a, "max_results")?.unwrap_or(100)))
+            to_json(tools::references(root, get_str(a, "path")?, target, get_usize(a, "max_results")?.unwrap_or(100).min(MAX_RESULTS)))
         }
-        "history" => to_json(history::history(root, get_str(a, "path")?, get_str(a, "name")?, get_usize(a, "max_entries")?.unwrap_or(20))),
+        "history" => to_json(history::history(root, get_str(a, "path")?, get_str(a, "name")?, get_usize(a, "max_entries")?.unwrap_or(20).min(MAX_ENTRIES))),
         "blame" => {
             let range = match (get_usize(a, "start_line")?, get_usize(a, "end_line")?) {
                 (Some(s), Some(e)) => Some((s, e)),
@@ -397,6 +425,10 @@ fn root_arg(m: &ArgMatches) -> Result<Root> {
 fn handle(root: &Root, index: &mut SymbolIndex, msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    // Responses to server-initiated requests (id + result/error, no method): ignore.
+    if method.is_empty() && id.is_some() && (msg.get("result").is_some() || msg.get("error").is_some()) {
+        return None;
+    }
     let reply = |result: Value| id.clone().map(|id| json!({"jsonrpc": "2.0", "id": id, "result": result}));
     let error = |code: i64, message: String| id.clone().map(|id| json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}));
     if id.is_none() {
@@ -404,9 +436,10 @@ fn handle(root: &Root, index: &mut SymbolIndex, msg: &Value) -> Option<Value> {
     }
     match method {
         "initialize" => {
+            index.warm();
             let asked = msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL);
             reply(json!({
-                "protocolVersion": if asked >= PROTOCOL { asked } else { PROTOCOL },
+                "protocolVersion": SUPPORTED.iter().copied().find(|v| *v == asked).unwrap_or(PROTOCOL),
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "nimt", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": "Declaration-level code navigation for TypeScript, TSX and Rust. Prefer outline/symbol/find_symbol/context/references over reading whole files."
@@ -424,6 +457,7 @@ fn handle(root: &Root, index: &mut SymbolIndex, msg: &Value) -> Option<Value> {
                 Ok(v) => (v.to_string(), false),
                 Err(e) => (e.to_string(), true),
             };
+            let text = cap_text(text);
             reply(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
         }
         other => error(-32601, format!("method not found: {other}")),

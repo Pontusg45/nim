@@ -17,7 +17,7 @@ use nimt_core::Language;
 use nimt_store::{Intent, Locate};
 use serde::Serialize;
 
-use crate::commands::{error_count, rename_at};
+use crate::commands::rename_at;
 use crate::tools::{find_decls, flatten, load, parse_file, site, word_matches, Decl, Lines, Parsed, RefSite, Root};
 
 type Res<T> = Result<T, String>;
@@ -251,9 +251,35 @@ fn ins_inside(p: &Parsed, d: &Decl, lang: Language, b: &Block, at_end: bool) -> 
 struct FileChange {
     rel: String,
     lang: Language,
-    /// None: the file is created.
+    /// None: the file is created. Both texts are LF-normalised; `crlf` says
+    /// the file is written back with CRLF line endings.
     old: Option<String>,
     new: String,
+    crlf: bool,
+}
+
+/// CRLF when the text has line breaks and every one is CRLF.
+fn is_crlf(t: &str) -> bool {
+    let lf = t.matches('\n').count();
+    lf > 0 && t.matches("\r\n").count() == lf
+}
+
+fn to_lf(t: &str) -> String {
+    t.replace("\r\n", "\n")
+}
+
+fn to_crlf(t: &str) -> String {
+    t.replace('\n', "\r\n")
+}
+
+/// Load a file for editing: LF-normalised when it uses CRLF (see `FileChange`).
+fn load_eol(root: &Root, path: &str) -> Res<(String, Parsed, bool)> {
+    let (rel, p) = load(root, path)?;
+    if !is_crlf(&p.text) {
+        return Ok((rel, p, false));
+    }
+    let p = parse_file(to_lf(&p.text), lang_of(&rel)).ok_or_else(|| format!("{rel}: could not parse"))?;
+    Ok((rel, p, true))
 }
 
 fn count_lines(a: &str) -> usize {
@@ -289,41 +315,124 @@ fn structural_diff(root: &Root, rels: &[String]) -> Option<String> {
     (!s.trim().is_empty()).then_some(s)
 }
 
-fn write_atomic(abs: &Path, text: &str) -> Res<()> {
+fn tmp_path(abs: &Path) -> std::path::PathBuf {
     let name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = abs.with_file_name(format!(".{name}.nimt-tmp-{}", std::process::id()));
-    let go = || -> std::io::Result<()> {
-        std::fs::write(&tmp, text)?;
-        if let Ok(m) = std::fs::metadata(abs) {
-            std::fs::set_permissions(&tmp, m.permissions())?;
+    abs.with_file_name(format!(".{name}.nimt-tmp-{}", std::process::id()))
+}
+
+/// Write all files as a unit: every temp file first, then rename them in
+/// reverse order; if a rename fails, the already-renamed files are restored
+/// from their original bytes (or removed when they were new).
+fn write_all(items: &[(std::path::PathBuf, String)]) -> Res<()> {
+    let mut tmps = Vec::new();
+    let cleanup = |tmps: &[std::path::PathBuf]| tmps.iter().for_each(|t| drop(std::fs::remove_file(t)));
+    for (abs, text) in items {
+        let tmp = tmp_path(abs);
+        let go = || -> std::io::Result<()> {
+            std::fs::write(&tmp, text)?;
+            if let Ok(m) = std::fs::metadata(abs) {
+                std::fs::set_permissions(&tmp, m.permissions())?;
+            }
+            Ok(())
+        };
+        tmps.push(tmp.clone());
+        if let Err(e) = go() {
+            cleanup(&tmps);
+            return Err(format!("{}: {e}", abs.display()));
         }
-        std::fs::rename(&tmp, abs)
-    };
-    go().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", abs.display())
-    })
+    }
+    let originals: Vec<Option<Vec<u8>>> = items.iter().map(|(a, _)| std::fs::read(a).ok()).collect();
+    let mut done: Vec<usize> = Vec::new();
+    for k in (0..items.len()).rev() {
+        if let Err(e) = std::fs::rename(&tmps[k], &items[k].0) {
+            let mut msg = format!("{}: {e}", items[k].0.display());
+            for &d in &done {
+                let back = match &originals[d] {
+                    Some(b) => std::fs::write(&items[d].0, b),
+                    None => std::fs::remove_file(&items[d].0),
+                };
+                if let Err(e2) = back {
+                    msg.push_str(&format!("; could not restore {}: {e2}", items[d].0.display()));
+                }
+            }
+            cleanup(&tmps);
+            return Err(msg);
+        }
+        done.push(k);
+    }
+    Ok(())
+}
+
+/// Byte ranges of the ERROR/MISSING nodes of `text` (None: does not parse).
+fn error_ranges(text: &str, lang: Language) -> Option<Vec<Range<usize>>> {
+    let ast = nimt_core::parser::parse(text, lang).ok()?;
+    Some(
+        ast.nodes
+            .iter()
+            .filter(|n| n.flags & nimt_core::format::FLAG_ERROR != 0)
+            .map(|n| n.span_start as usize..n.span_end as usize)
+            .collect(),
+    )
+}
+
+/// Syntax errors of `new` that do not correspond to a pre-existing error of
+/// `old` (mapped through the edit); errors in the inserted text are always new.
+fn new_errors(old: &str, new: &str, lang: Language) -> Option<Vec<Range<usize>>> {
+    let after = error_ranges(new, lang)?;
+    let Some(before) = error_ranges(old, lang) else { return Some(Vec::new()) };
+    let pre = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    let max_suf = old.len().min(new.len()) - pre;
+    let suf = old.bytes().rev().zip(new.bytes().rev()).take(max_suf).take_while(|(a, b)| a == b).count();
+    let (old_end, new_end) = (old.len() - suf, new.len() - suf);
+    let delta = new_end as isize - old_end as isize;
+    let shift = |x: usize| (x as isize + delta) as usize;
+    let mut kept: Vec<Range<usize>> = before
+        .into_iter()
+        .filter_map(|r| {
+            if r.end <= pre {
+                Some(r)
+            } else if r.start >= old_end {
+                Some(shift(r.start)..shift(r.end))
+            } else if r.start <= pre && r.end >= old_end {
+                Some(r.start..shift(r.end)) // spans the edit
+            } else {
+                None // inside the replaced range, or cut by it: removed
+            }
+        })
+        .collect();
+    let mut fresh = Vec::new();
+    for r in after {
+        match kept.iter().position(|k| *k == r) {
+            Some(i) => {
+                kept.swap_remove(i);
+            }
+            None => fresh.push(r),
+        }
+    }
+    Some(fresh)
 }
 
 /// Validate, then (unless `dry_run`) write every change; build the result.
 /// `focus`: file and byte range (in its new text) of the affected declaration.
 fn commit(root: &Root, changes: Vec<FileChange>, dry_run: bool, focus: Option<(&str, Range<usize>)>) -> Res<EditResult> {
     for c in &changes {
-        let before = c.old.as_deref().map_or(0, |o| error_count(o, c.lang));
-        let after = error_count(&c.new, c.lang);
-        if after > before {
-            return Err(format!(
-                "{}: edit refused: the result would have syntax errors ({}); the file was not changed",
-                c.rel,
-                if after == usize::MAX { "does not parse".to_string() } else { format!("{after} error node(s), was {before}") }
-            ));
+        match new_errors(c.old.as_deref().unwrap_or(""), &c.new, c.lang) {
+            None => return Err(format!("{}: edit refused: the result does not parse; the file was not changed", c.rel)),
+            Some(e) if !e.is_empty() => {
+                return Err(format!(
+                    "{}: edit refused: the result would have {} new syntax error(s) (first at byte {}); the file was not changed",
+                    c.rel,
+                    e.len(),
+                    e[0].start
+                ))
+            }
+            Some(_) => {}
         }
     }
     let changed: Vec<&FileChange> = changes.iter().filter(|c| c.old.as_deref() != Some(c.new.as_str())).collect();
     if !dry_run {
-        for c in &changed {
-            write_atomic(&root.dir().join(&c.rel), &c.new)?;
-        }
+        let items: Vec<_> = changed.iter().map(|c| (root.dir().join(&c.rel), if c.crlf { to_crlf(&c.new) } else { c.new.clone() })).collect();
+        write_all(&items)?;
     }
     let rels: Vec<String> = changed.iter().map(|c| c.rel.clone()).collect();
     let structural = (!dry_run).then(|| structural_diff(root, &rels)).flatten();
@@ -385,8 +494,8 @@ fn check_ident(n: &str) -> Res<()> {
     if ok { Ok(()) } else { Err(format!("`{n}` is not a valid identifier")) }
 }
 
-fn simple(root: &Root, rel: &str, lang: Language, old: String, new: String, dry_run: bool, focus: Option<Range<usize>>) -> Res<EditResult> {
-    let c = FileChange { rel: rel.to_string(), lang, old: Some(old), new };
+fn simple(root: &Root, rel: &str, lang: Language, old: String, new: String, crlf: bool, dry_run: bool, focus: Option<Range<usize>>) -> Res<EditResult> {
+    let c = FileChange { rel: rel.to_string(), lang, old: Some(old), new, crlf };
     commit(root, vec![c], dry_run, focus.map(|r| (rel, r)))
 }
 
@@ -397,12 +506,13 @@ fn simple(root: &Root, rel: &str, lang: Language, old: String, new: String, dry_
 /// comments, attributes and `export` included): `new_text` must contain them
 /// to keep them. Indentation is adapted to the declaration's position.
 pub fn replace_symbol(root: &Root, path: &str, name: &str, new_text: &str, dry_run: bool) -> Res<EditResult> {
-    let (rel, p) = load(root, path)?;
+    let (rel, p, crlf) = load_eol(root, path)?;
     let d = unique(&p, &rel, name)?;
-    let body = place(&Block::Raw(new_text), &indent_at(&p.text, d.start));
+    let new_text = to_lf(new_text);
+    let body = place(&Block::Raw(&new_text), &indent_at(&p.text, d.start));
     let mut new = p.text.clone();
     new.replace_range(d.start..d.end, &body);
-    simple(root, &rel, lang_of(&rel), p.text.clone(), new, dry_run, Some(d.start..d.start + body.len()))
+    simple(root, &rel, lang_of(&rel), p.text.clone(), new, crlf, dry_run, Some(d.start..d.start + body.len()))
 }
 
 /// Where `insert` puts its text.
@@ -415,23 +525,24 @@ pub enum InsertAt {
 }
 
 pub fn insert(root: &Root, path: &str, text: &str, at: InsertAt, dry_run: bool) -> Res<EditResult> {
-    let (rel, p) = load(root, path)?;
+    let (rel, p, crlf) = load_eol(root, path)?;
     let lang = lang_of(&rel);
-    let b = Block::Raw(text);
+    let text = to_lf(text);
+    let b = Block::Raw(&text);
     let (new, r) = match &at {
         InsertAt::After(n) => ins_after(&p, unique(&p, &rel, n)?, &b),
         InsertAt::Before(n) => ins_before(&p, unique(&p, &rel, n)?, &b),
         InsertAt::Inside(n, end) => ins_inside(&p, unique(&p, &rel, n)?, lang, &b, *end).map_err(|e| format!("{rel}: {e}"))?,
     };
-    simple(root, &rel, lang, p.text.clone(), new, dry_run, Some(r))
+    simple(root, &rel, lang, p.text.clone(), new, crlf, dry_run, Some(r))
 }
 
 /// Delete a declaration with its doc comments, whole lines like the editor.
 pub fn delete_symbol(root: &Root, path: &str, name: &str, dry_run: bool) -> Res<EditResult> {
-    let (rel, p) = load(root, path)?;
+    let (rel, p, crlf) = load_eol(root, path)?;
     let d = unique(&p, &rel, name)?;
     let (new, _) = remove_range(&p.text, d.start..d.end);
-    simple(root, &rel, lang_of(&rel), p.text.clone(), new, dry_run, None)
+    simple(root, &rel, lang_of(&rel), p.text.clone(), new, crlf, dry_run, None)
 }
 
 fn apply_ranges(text: &str, hits: &[Range<usize>], new: &str) -> String {
@@ -450,10 +561,11 @@ fn apply_ranges(text: &str, hits: &[Range<usize>], new: &str) -> String {
 /// other files are reported (`textual_matches`), not changed.
 pub fn rename(root: &Root, path: &str, name: &str, new_name: &str, dry_run: bool) -> Res<EditResult> {
     check_ident(new_name)?;
-    let (rel, p) = load(root, path)?;
+    let (rel, p, crlf) = load_eol(root, path)?;
     let lang = lang_of(&rel);
     let d = unique(&p, &rel, name)?;
-    let word = name.rsplit('.').next().unwrap_or(name);
+    let base = name.rsplit_once('#').map_or(name, |x| x.0);
+    let word = base.rsplit('.').next().unwrap_or(base);
     let all = word_matches(&p.text, word);
     let off = all.iter().copied().find(|&h| h >= d.start && h < d.end).ok_or_else(|| format!("{rel}: cannot locate the identifier of {name}"))?;
     let (mut hits, scoped) = match crate::scope::rename_sites(&p.text, lang, off) {
@@ -466,7 +578,7 @@ pub fn rename(root: &Root, path: &str, name: &str, new_name: &str, dry_run: bool
     let delta = new_name.len() as isize - word.len() as isize;
     let moved = |pos: usize| (pos as isize + delta * hits.iter().filter(|r| r.end <= pos).count() as isize) as usize;
     let focus = moved(d.start)..moved(d.end);
-    let mut res = simple(root, &rel, lang, p.text.clone(), new, dry_run, Some(focus))?;
+    let mut res = simple(root, &rel, lang, p.text.clone(), new, crlf, dry_run, Some(focus))?;
     for f in root.source_files() {
         if f == rel {
             continue;
@@ -495,7 +607,7 @@ pub fn rename(root: &Root, path: &str, name: &str, new_name: &str, dry_run: bool
 /// same file, or into `to_path` (after `after`, else appended). In a nimt repo
 /// the move is recorded as an intent so the next commit keeps its identity.
 pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, after: Option<&str>, dry_run: bool) -> Res<EditResult> {
-    let (rel, p) = load(root, path)?;
+    let (rel, p, crlf) = load_eol(root, path)?;
     let lang = lang_of(&rel);
     let d = unique(&p, &rel, name)?;
     let src_indent = indent_at(&p.text, d.start);
@@ -524,7 +636,7 @@ pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, a
             _ => return Err(format!("{rel}: `{after}` is ambiguous after removing {name}")),
         };
         let (new, r) = ins_after(&p1, a1, &block);
-        changes = vec![FileChange { rel: rel.clone(), lang, old: Some(p.text.clone()), new }];
+        changes = vec![FileChange { rel: rel.clone(), lang, old: Some(p.text.clone()), new, crlf }];
         focus_file = rel.clone();
         focus = r;
     } else {
@@ -535,6 +647,8 @@ pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, a
         }
         let dabs = root.dir().join(&to_rel);
         let dtext = if dabs.exists() { Some(root.read(&to_rel)?.0) } else { None };
+        let dcrlf = dtext.as_deref().map_or(crlf, |t| if t.contains('\n') { is_crlf(t) } else { crlf });
+        let dtext = dtext.map(|t| to_lf(&t));
         let (new, r) = match (&dtext, after) {
             (Some(t), Some(a)) => {
                 let pd = parse_file(t.clone(), lang).ok_or_else(|| format!("{to_rel}: could not parse"))?;
@@ -554,8 +668,8 @@ pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, a
             }
         };
         changes = vec![
-            FileChange { rel: rel.clone(), lang, old: Some(p.text.clone()), new: removed },
-            FileChange { rel: to_rel.clone(), lang, old: dtext, new },
+            FileChange { rel: rel.clone(), lang, old: Some(p.text.clone()), new: removed, crlf },
+            FileChange { rel: to_rel.clone(), lang, old: dtext, new, crlf: dcrlf },
         ];
         focus_file = to_rel;
         focus = r;
@@ -598,7 +712,7 @@ fn move_intent(root: &Root, rel: &str, p: &Parsed, d: &Decl, dest: &str) -> Opti
 /// a new function called `name`.
 pub fn extract_function(root: &Root, path: &str, start_line: usize, end_line: usize, name: &str, dry_run: bool) -> Res<EditResult> {
     check_ident(name)?;
-    let (rel, p) = load(root, path)?;
+    let (rel, p, crlf) = load_eol(root, path)?;
     let lang = lang_of(&rel);
     let n = p.lines.starts.len();
     if start_line == 0 || end_line < start_line || end_line > n {
@@ -616,5 +730,37 @@ pub fn extract_function(root: &Root, path: &str, start_line: usize, end_line: us
         flatten(&q.decls, &mut all);
         all.iter().find(|d| d.name == name).map(|d| d.start..d.end)
     });
-    simple(root, &rel, lang, p.text.clone(), text, dry_run, focus)
+    simple(root, &rel, lang, p.text.clone(), text, crlf, dry_run, focus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_write_restores_first_when_second_rename_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let ok = d.path().join("ok.rs");
+        std::fs::write(&ok, "old").unwrap();
+        let blocked = d.path().join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("x"), "x").unwrap();
+        // Renames run in reverse: `ok.rs` first, then the directory fails.
+        let err = write_all(&[(blocked.clone(), "new".into()), (ok.clone(), "new".into())]).unwrap_err();
+        assert!(err.contains("blocked"), "{err}");
+        assert_eq!(std::fs::read_to_string(&ok).unwrap(), "old");
+        let leftovers: Vec<_> = std::fs::read_dir(d.path()).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(leftovers.iter().all(|n| !n.contains("nimt-tmp")), "{leftovers:?}");
+    }
+
+    #[test]
+    fn error_set_compares_regions_not_counts() {
+        let old = "fn a( {\nfn b() {}\n";
+        // Fixing the old error while adding a different one keeps the count equal.
+        let fixed_but_new = "fn a() {}\nfn b( {\n";
+        assert!(!new_errors(old, fixed_but_new, Language::Rust).unwrap().is_empty());
+        // Editing elsewhere keeps the pre-existing error.
+        let unrelated = "fn a( {\nfn c() {}\n";
+        assert!(new_errors(old, unrelated, Language::Rust).unwrap().is_empty());
+    }
 }

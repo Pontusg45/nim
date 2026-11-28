@@ -206,3 +206,43 @@ fn atomic_write_keeps_permissions() {
         assert_eq!(leftovers.len(), 1);
     }
 }
+
+#[test]
+fn rename_accepts_line_selector() {
+    let src = "struct W;\n\nimpl W {\n    fn go(&self) {}\n}\n";
+    let (d, r) = proj(&[("w.rs", src)]);
+    let res = rename(&r, "w.rs", "W#1", "V", false).unwrap();
+    assert!(res.changed);
+    assert!(read(&d, "w.rs").starts_with("struct V;"), "{}", read(&d, "w.rs"));
+}
+
+#[test]
+fn refuses_new_error_even_when_count_is_unchanged() {
+    let src = "fn a() {}\nfn b( {\n}\nfn c() {}\n";
+    let (d, r) = proj(&[("e.rs", src)]);
+    // `b` is already broken; swapping `a` for a differently broken fn keeps the count but adds an error.
+    let before = read(&d, "e.rs");
+    let e = replace_symbol(&r, "e.rs", "c", "fn c( {", false).unwrap_err();
+    assert!(e.contains("refused"), "{e}");
+    assert_eq!(read(&d, "e.rs"), before);
+    // A clean edit next to the pre-existing error is still allowed.
+    replace_symbol(&r, "e.rs", "a", "fn a() -> i32 { 1 }", false).unwrap();
+}
+
+#[test]
+fn crlf_files_keep_crlf() {
+    let src = "fn a() {\r\n    1;\r\n}\r\n\r\nfn b() {\r\n    2;\r\n}\r\n";
+    let (d, r) = proj(&[("c.rs", src), ("dst.rs", "fn z() {}\r\n")]);
+    replace_symbol(&r, "c.rs", "a", "fn a() {\n    9;\n}", false).unwrap();
+    insert(&r, "c.rs", "fn m() {\n    3;\n}", InsertAt::After("b".into()), false).unwrap();
+    move_symbol(&r, "c.rs", "m", Some("dst.rs"), None, false).unwrap();
+    for f in ["c.rs", "dst.rs"] {
+        let t = read(&d, f);
+        assert_eq!(t.matches('\n').count(), t.matches("\r\n").count(), "{f}: {t:?}");
+    }
+    assert!(read(&d, "dst.rs").contains("fn m()"));
+    // LF files stay LF.
+    let (d, r) = proj(&[("l.rs", "fn a() {}\n")]);
+    replace_symbol(&r, "l.rs", "a", "fn a() {\n    1;\n}", false).unwrap();
+    assert!(!read(&d, "l.rs").contains('\r'));
+}

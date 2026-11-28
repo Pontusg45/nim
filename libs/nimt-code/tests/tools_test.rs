@@ -158,3 +158,14 @@ fn paths_cannot_escape_root() {
     assert!(outline(&root, "notes.txt", false, 10).unwrap_err().contains("unsupported"));
     let _ = fs::remove_file(d.path().parent().unwrap().join("outside_nimt_test.ts"));
 }
+
+#[test]
+fn index_warms_in_background_and_skips_huge_files() {
+    let (d, root) = setup();
+    let big = format!("export function hugeOne() {{}}\n// {}\n", "x".repeat(1_100_000));
+    fs::write(d.path().join("src/huge.ts"), big).unwrap();
+    let mut idx = SymbolIndex::new(root.clone());
+    idx.warm();
+    assert_eq!(idx.find("helper", 5).results[0].name, "helper");
+    assert!(idx.find("hugeOne", 5).results.is_empty());
+}

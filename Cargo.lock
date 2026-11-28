@@ -3743,6 +3743,7 @@ dependencies = [
  "nimt-core",
  "nimt-diff",
  "nimt-store",
+ "rayon",
  "serde",
  "serde_json",
  "similar",
