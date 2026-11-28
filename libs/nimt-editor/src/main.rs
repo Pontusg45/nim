@@ -1,70 +1,19 @@
-use gpui::{
-    px, size, App, AppContext, Application, Bounds, KeyBinding, Focusable, WindowBounds, WindowOptions,
-};
-use nimt_core::Language;
-use nimt_editor::buffer::Buffer;
-use nimt_store::Repo;
-use std::path::{Path, PathBuf};
-
+use futures::StreamExt;
+use gpui::{px, size, App, AppContext, Application, Bounds, KeyBinding, WindowBounds, WindowOptions};
+use nimt_editor::recent::{most_recent_existing, recent_file, url_to_path};
 use nimt_editor::view::*;
-
-/// `None`: no gutter (no repo, or HEAD lookup failed with a warning).
-/// `Some(None)`: in a repo but the file is not in HEAD (every line is Added).
-fn load_head(file: &Path) -> Option<Option<String>> {
-    let parent = match file.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let repo = Repo::open(&parent).ok()?;
-    let warn = |what: &str| eprintln!("nimt-editor: no gutter: {what}");
-    let rel = match repo.rel_path(file) {
-        Ok(r) => r,
-        Err(nimt_store::Error::OutsideRepo(_)) => {
-            warn("file is outside the repository root");
-            return None;
-        }
-        Err(e) => {
-            warn(&format!("cannot resolve {}: {e}", file.display()));
-            return None;
-        }
-    };
-    match repo.read_file(None, &rel) {
-        Ok(None) => Some(None),
-        Ok(Some(bytes)) => match String::from_utf8(bytes) {
-            Ok(s) => Some(Some(s)),
-            Err(_) => {
-                warn("HEAD version is not valid UTF-8");
-                None
-            }
-        },
-        Err(e) => {
-            warn(&format!("reading HEAD failed: {e}"));
-            None
-        }
-    }
-}
+use nimt_editor::workspace::*;
+use std::path::PathBuf;
 
 fn main() {
-    let Some(arg) = std::env::args().nth(1) else {
-        eprintln!("usage: nimt-editor <file>");
-        std::process::exit(2);
-    };
-    let file = PathBuf::from(arg);
-    let buffer = if file.exists() {
-        match Buffer::open(&file) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("nimt-editor: cannot read {}: {e}", file.display());
-                std::process::exit(1);
-            }
-        }
-    } else {
-        Buffer::from_text("").with_path(&file)
-    };
-    let lang = Language::detect(&file);
-    let head = load_head(&file);
+    let arg = std::env::args().nth(1).map(PathBuf::from);
+    let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let app = Application::new();
+    app.on_open_urls(move |urls| {
+        let _ = url_tx.unbounded_send(urls);
+    });
 
-    Application::new().run(move |cx: &mut App| {
+    app.run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("left", Left, None),
             KeyBinding::new("right", Right, None),
@@ -95,12 +44,22 @@ fn main() {
             KeyBinding::new("cmd-shift-k", DeleteNode, None),
             KeyBinding::new("f2", StartRename, None),
             KeyBinding::new("escape", CancelRename, None),
+            KeyBinding::new("cmd-o", OpenFile, None),
+            KeyBinding::new("cmd-w", CloseTab, None),
+            KeyBinding::new("cmd-p", QuickOpen, None),
+            KeyBinding::new("cmd-shift-]", NextTab, None),
+            KeyBinding::new("cmd-shift-[", PrevTab, None),
+            KeyBinding::new("up", SwitcherUp, Some("Switcher")),
+            KeyBinding::new("down", SwitcherDown, Some("Switcher")),
+            KeyBinding::new("enter", SwitcherConfirm, Some("Switcher")),
+            KeyBinding::new("escape", SwitcherCancel, Some("Switcher")),
+            KeyBinding::new("backspace", SwitcherBackspace, Some("Switcher")),
         ]);
-        // Quit goes through the view so unsaved changes are asked about.
+        // Quit goes through the workspace so every dirty tab is asked about.
         cx.on_action(|_: &Quit, cx| {
-            match cx.windows().into_iter().find_map(|w| w.downcast::<EditorView>()) {
+            match cx.windows().into_iter().find_map(|w| w.downcast::<Workspace>()) {
                 Some(w) => {
-                    let _ = w.update(cx, |v, window, cx| v.request_close(true, window, cx));
+                    let _ = w.update(cx, |ws, window, cx| ws.request_quit(window, cx));
                 }
                 None => cx.quit(),
             }
@@ -119,15 +78,38 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|cx| EditorView::new(buffer, file, lang, head, cx)),
+                |_, cx| cx.new(Workspace::new),
             )
             .unwrap();
+        let ws = window.entity(cx).unwrap();
+
+        // Initial content: the argument, else the most recent file.
+        let initial = arg.or_else(|| recent_file().and_then(|f| most_recent_existing(&f)));
+        if let Some(p) = initial {
+            ws.update(cx, |ws, cx| ws.open_path(&p, cx));
+        }
+
+        // Files opened from Finder / `open -a`.
+        let ws2 = ws.clone();
+        cx.spawn(async move |cx| {
+            while let Some(urls) = url_rx.next().await {
+                let _ = cx.update(|cx| {
+                    ws2.update(cx, |ws, cx| {
+                        for u in &urls {
+                            ws.open_path(&url_to_path(u), cx);
+                        }
+                    });
+                    cx.activate(true);
+                });
+            }
+        })
+        .detach();
+
         window
-            .update(cx, |view, window, cx| {
-                window.focus(&view.focus_handle(cx));
+            .update(cx, |_, window, cx| {
                 let entity = cx.entity();
                 window.on_window_should_close(cx, move |window, cx| {
-                    entity.update(cx, |v, cx| v.should_close(window, cx))
+                    entity.update(cx, |ws, cx| ws.should_close(window, cx))
                 });
                 cx.activate(true);
             })

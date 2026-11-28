@@ -153,7 +153,7 @@ impl Repo {
 
     /// Anchor id → object hash for every anchor at `rev`.
     pub(crate) fn anchor_objects(&self, rev: &Hash) -> Result<HashMap<NodeId, Hash>> {
-        Ok(self.identities(rev)?.values().flatten().map(|e| (e.id, e.object)).collect())
+        Ok(self.identities(rev)?.values().flat_map(|v| v.iter()).map(|e| (e.id, e.object)).collect())
     }
 
     /// Per-line blame of `path` at `rev`.
@@ -512,7 +512,7 @@ impl Repo {
     fn descendants(&self, rev: &Hash, x: NodeId) -> Result<Vec<(NodeId, Option<NodeId>)>> {
         let map = self.identities(rev)?;
         let parent_of: HashMap<NodeId, NodeId> =
-            map.values().flatten().filter_map(|e| e.parent.map(|p| (e.id, p))).collect();
+            map.values().flat_map(|v| v.iter()).filter_map(|e| e.parent.map(|p| (e.id, p))).collect();
         let mut out = Vec::new();
         for (&d, &p) in &parent_of {
             let mut a = d;

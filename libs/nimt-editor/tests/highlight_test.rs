@@ -91,3 +91,19 @@ fn highlight_range_matches_full_restricted() {
     // mid-token boundaries too
     assert_eq!(h.highlight_range(&tree, src, 3..40), clip(&full, 3..40));
 }
+
+#[test]
+fn rope_provider_equals_string_highlight() {
+    use nimt_core::incremental::IncrementalParser;
+    use nimt_editor::buffer::Buffer;
+    use nimt_editor::highlight::{BufferText, Highlighter};
+    let src = "// é✓\nfn main() {\n    let s = \"日本\";\n    let n = 42;\n}\n".repeat(200);
+    let buf = Buffer::from_text(&src);
+    let mut p = IncrementalParser::new(Language::Rust);
+    p.reparse_with(|b| buf.chunk_from(b)).unwrap();
+    let h = Highlighter::new(Language::Rust);
+    let want = h.highlight_range(p.tree().unwrap(), &src, 0..src.len());
+    let got = h.highlight_range_with(p.tree().unwrap(), buf.len(), BufferText(&buf), 0..src.len());
+    assert_eq!(got, want);
+    assert!(!got.is_empty());
+}

@@ -5,7 +5,8 @@ use std::path::Path;
 
 fn nimt(dir: &Path) -> Command {
     let mut c = Command::cargo_bin("nimt").unwrap();
-    c.current_dir(dir).env_remove("NIMT_AUTHOR");
+    // Isolate from the machine's git config (author falls back to user.name).
+    c.current_dir(dir).env_remove("NIMT_AUTHOR").env("HOME", dir).env("XDG_CONFIG_HOME", dir).env("GIT_CONFIG_NOSYSTEM", "1");
     c
 }
 
@@ -561,6 +562,90 @@ fn import_max_count() {
     stdout_of(nimt(&work).args(["vcs", "init"]));
     let out = stdout_of(nimt(&work).args(["vcs", "import", "../src", "-n", "3"]));
     assert!(out.starts_with("Imported 3 commit(s)"), "{out}");
+    assert!(out.contains("main -> ") && out.contains("(partial: 2 commit(s) not imported)"), "{out}");
     let out = stdout_of(nimt(&work).args(["vcs", "import", "../src"]));
     assert!(out.starts_with("Imported 2 commit(s) (3 already imported)"), "{out}");
+}
+
+#[test]
+fn author_from_config() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    stdout_of(nimt(p).args(["vcs", "init"]));
+    stdout_of(nimt(p).args(["vcs", "config", "user.name", "Robin"]));
+    assert_eq!(stdout_of(nimt(p).args(["vcs", "config", "user.name"])), "Robin\n");
+    fs::write(p.join("a.ts"), "let x = 1;\n").unwrap();
+    stdout_of(nimt(p).args(["vcs", "commit", "-m", "one"]));
+    assert!(stdout_of(nimt(p).args(["vcs", "log"])).contains("Robin one"));
+    stdout_of(nimt(p).args(["vcs", "config", "user.name", "--unset"]));
+    nimt(p).args(["vcs", "config", "user.name"]).assert().failure();
+}
+
+#[test]
+fn log_limit_all_and_dates() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let run = |args: &[&str]| stdout_of(nimt(p).args(args));
+    run(&["vcs", "init"]);
+    for i in 0..3 {
+        fs::write(p.join("a.ts"), format!("let x = {i};\n")).unwrap();
+        run(&["vcs", "commit", "-m", &format!("c{i}")]);
+    }
+    run(&["vcs", "bookmark", "main"]);
+    run(&["vcs", "bookmark", "side", "--rev", "HEAD~2"]);
+    run(&["vcs", "checkout", "side"]);
+    fs::write(p.join("b.ts"), "let y = 1;\n").unwrap();
+    run(&["vcs", "commit", "-m", "side"]);
+    let log = run(&["vcs", "log", "-n", "1"]);
+    assert_eq!(log.lines().count(), 1);
+    assert!(predicate::str::is_match(r"^[0-9a-f]{12} \d{4}-\d{2}-\d{2} \[side\] unknown side\n$").unwrap().eval(&log), "{log:?}");
+    let all = run(&["vcs", "log", "--all"]);
+    assert_eq!(all.lines().count(), 4, "{all}");
+    run(&["vcs", "bookmark", "main", "-d"]);
+    let stats = run(&["vcs", "stats"]);
+    assert!(stats.starts_with("changes: 4 stored, 2 reachable"), "{stats}");
+}
+
+#[test]
+fn show_a_change() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let run = |args: &[&str]| stdout_of(nimt(p).args(args));
+    run(&["vcs", "init"]);
+    fs::write(p.join("a.ts"), "function f() {\n  return 1;\n}\n").unwrap();
+    run(&["vcs", "commit", "-m", "first", "--author", "ann"]);
+    let root = run(&["vcs", "show"]);
+    assert!(root.contains("author  ann") && root.contains("    first") && root.contains("A a.ts"), "{root}");
+    fs::write(p.join("a.ts"), "function f() {\n  return 2;\n}\n").unwrap();
+    run(&["vcs", "commit", "-m", "second\n\nbody", "--author", "bob"]);
+    let out = run(&["vcs", "show", "HEAD"]);
+    assert!(out.contains("parents ") && out.contains("    second") && out.contains("    body"), "{out}");
+    assert!(out.contains("M a.ts") && out.contains("return_statement"), "{out}");
+    let stat = run(&["vcs", "show", "--stat"]);
+    assert!(stat.contains("M a.ts (1 edit(s))"), "{stat}");
+}
+
+#[test]
+fn path_filters_for_diff_status_log() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let run = |args: &[&str]| stdout_of(nimt(p).args(args));
+    run(&["vcs", "init"]);
+    fs::create_dir_all(p.join("api")).unwrap();
+    fs::create_dir_all(p.join("web")).unwrap();
+    fs::write(p.join("api/a.ts"), "let a = 1;\n").unwrap();
+    fs::write(p.join("web/w.ts"), "let w = 1;\n").unwrap();
+    run(&["vcs", "commit", "-m", "base"]);
+    fs::write(p.join("api/a.ts"), "let a = 2;\n").unwrap();
+    run(&["vcs", "commit", "-m", "api change"]);
+    fs::write(p.join("web/w.ts"), "let w = 2;\n").unwrap();
+    fs::write(p.join("api/a.ts"), "let a = 3;\n").unwrap();
+    let st = run(&["vcs", "status", "web"]);
+    assert!(st.contains("M web/w.ts") && !st.contains("api/a.ts"), "{st}");
+    let diff = run(&["vcs", "diff", "--", "api"]);
+    assert!(diff.contains("M api/a.ts") && !diff.contains("web/"), "{diff}");
+    run(&["vcs", "commit", "-m", "both"]);
+    let log = run(&["vcs", "log", "--", "web"]);
+    let msgs: Vec<&str> = log.lines().map(|l| l.rsplit(' ').next().unwrap()).collect();
+    assert_eq!(msgs, ["both", "base"], "{log}");
 }

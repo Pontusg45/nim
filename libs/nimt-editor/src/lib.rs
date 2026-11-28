@@ -1,6 +1,9 @@
 pub mod buffer;
 pub mod commands;
 pub mod conflicts;
+pub mod fuzzy;
+pub mod recent;
+pub mod workspace;
 pub mod gutter;
 pub mod highlight;
 pub mod history_panel;

@@ -89,3 +89,33 @@ impl Repo {
         Ok(())
     }
 }
+
+impl Repo {
+    fn config_path(&self) -> std::path::PathBuf {
+        self.root().join(".nimt").join("config")
+    }
+
+    /// A value from `.nimt/config` (`key = value` lines).
+    pub fn config_get(&self, key: &str) -> Option<String> {
+        let s = fs::read_to_string(self.config_path()).ok()?;
+        s.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Set (or, with `None`, remove) a `.nimt/config` value.
+    pub fn config_set(&self, key: &str, value: Option<&str>) -> Result<()> {
+        let old = fs::read_to_string(self.config_path()).unwrap_or_default();
+        let mut lines: Vec<String> =
+            old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key)).map(str::to_string).collect();
+        if let Some(v) = value {
+            lines.push(format!("{key} = {v}"));
+        }
+        let mut body = lines.join("\n");
+        body.push('\n');
+        fs::write(self.config_path(), body)?;
+        Ok(())
+    }
+}

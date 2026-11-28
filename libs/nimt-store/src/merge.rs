@@ -206,13 +206,15 @@ impl Repo {
     /// Error unless the working copy matches HEAD exactly.
     fn ensure_clean(&self) -> Result<Option<Hash>> {
         let head = self.head()?;
-        let carried = match head {
-            Some(h) => self.conflicted_files(&h)?,
-            None => HashMap::new(),
-        };
-        let (root, _) = self.snapshot(&carried)?;
+        // Compare instead of snapshotting: `diff` trusts the stat cache and
+        // stores nothing; exec bits are checked separately.
         let clean = match head {
-            Some(h) => self.change(&h)?.root_tree == root,
+            Some(h) => {
+                self.diff(&h, None)?.is_empty()
+                    && self.file_entries(&h)?.iter().all(|(p, (_, exec))| {
+                        crate::repo::is_executable(&self.root().join(p)) == *exec
+                    })
+            }
             None => self.walk_files()?.is_empty(),
         };
         if !clean {
@@ -328,7 +330,7 @@ impl Repo {
             Some(b) => self.file_entries(b)?,
             None => Entries::new(),
         };
-        let ids = |rev: &Option<Hash>| -> Result<BTreeMap<String, Vec<crate::object::AnchorEntry>>> {
+        let ids = |rev: &Option<Hash>| -> Result<crate::identity::IdentityMap> {
             match rev {
                 Some(r) => self.identities(r),
                 None => Ok(BTreeMap::new()),
@@ -336,7 +338,7 @@ impl Repo {
         };
         let (base_ids, ours_ids, theirs_ids) = (ids(&base)?, ids(&Some(head))?, ids(&Some(*theirs))?);
 
-        let load = |rev: Option<Hash>, files: &Entries, map: &BTreeMap<String, Vec<_>>, path: &str| -> Result<Side> {
+        let load = |rev: Option<Hash>, files: &Entries, map: &crate::identity::IdentityMap, path: &str| -> Result<Side> {
             let Some((_, exec)) = files.get(path) else { return Ok(Side { bytes: None, cst: None, exec: false }) };
             let bytes = self.read_view(rev, path)?;
             let cst = bytes.as_ref().and_then(|b| parse_anchors(path, b)).and_then(|t| {

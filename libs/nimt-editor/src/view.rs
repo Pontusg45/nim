@@ -10,12 +10,13 @@ use nimt_core::incremental::IncrementalParser;
 use std::time::Duration;
 use crate::select::SelectionStack;
 use crate::commands::{delete_anchor, identifier_at, move_anchor, rename_all, rename_target, replace_ranges, CommandEdit, Direction};
-use crate::outline::outline;
+use crate::outline::{outline, outline_from};
 use crate::panels::{ConflictPanel, HistoryPanel, JumpTo, OutlinePanel, Resolve};
 use nimt_core::Language;
 use crate::buffer::Buffer;
-use crate::gutter::{gutter_marks, GutterMark, MarkKind};
-use crate::highlight::{HighlightClass, HighlightSpan, Highlighter};
+use crate::gutter::{gutter_marks_with, GutterMark, HeadDoc, MarkKind};
+use std::sync::Arc;
+use crate::highlight::{BufferText, HighlightClass, HighlightSpan, Highlighter};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -90,12 +91,10 @@ pub struct EditorView {
     highlighter: Option<Highlighter>,
     lang: Option<Language>,
     /// `Some` when the file is inside a repo (inner `None`: not in HEAD).
-    head: Option<Option<String>>,
+    head: Option<Option<Arc<HeadDoc>>>,
     /// Highlight spans (absolute offsets) covering `span_range` only.
     spans: Vec<HighlightSpan>,
     span_range: Range<usize>,
-    /// Text the current tree was parsed from (spans are computed against it).
-    source: String,
     marks: Vec<GutterMark>,
     outline: Entity<OutlinePanel>,
     history: Entity<HistoryPanel>,
@@ -166,10 +165,9 @@ impl EditorView {
             is_selecting: false,
             highlighter: lang.map(Highlighter::new),
             lang,
-            head,
+            head: head.map(|h| h.map(|t| Arc::new(HeadDoc::new(t)))),
             spans: Vec::new(),
             span_range: 0..0,
-            source: String::new(),
             marks: Vec::new(),
             outline,
             history,
@@ -241,11 +239,10 @@ impl EditorView {
         let (Some(_), Some(syntax)) = (self.highlighter.as_ref(), self.syntax.as_mut()) else {
             return;
         };
-        let text = self.buffer.text();
-        if syntax.reparse(&text).is_none() {
+        let buffer = &self.buffer;
+        if syntax.reparse_with(|byte| buffer.chunk_from(byte)).is_none() {
             syntax.reset();
         }
-        self.source = text;
     }
 
     /// Make sure `spans` cover the given lines, highlighting those lines plus
@@ -263,13 +260,15 @@ impl EditorView {
         };
         let range = line_off(&self.buffer, lines.start.saturating_sub(MARGIN))
             ..line_off(&self.buffer, lines.end + MARGIN);
-        self.spans = h.highlight_range(tree, &self.source, range.clone());
+        self.spans = h.highlight_range_with(tree, self.buffer.len(), BufferText(&self.buffer), range.clone());
         self.span_range = range;
     }
 
     fn compute_marks(&self, text: &str) -> Vec<GutterMark> {
         match (&self.head, self.lang) {
-            (Some(head), Some(lang)) => gutter_marks(head.as_deref(), text, lang),
+            (Some(head), Some(lang)) => {
+                gutter_marks_with(head.as_deref(), text, nimt_core::parser::parse(text, lang).ok().as_ref(), lang)
+            }
             _ => Vec::new(),
         }
     }
@@ -297,12 +296,22 @@ impl EditorView {
             let (marks, items, anchors) = cx
                 .background_executor()
                 .spawn(async move {
+                    // One parse of the text feeds all three results.
+                    let parsed = lang.and_then(|l| nimt_core::parser::parse(&text, l).ok());
+                    let tree = parsed.as_ref().map(nimt_core::anchor::anchor_tree);
                     let marks = match (head, lang) {
-                        (Some(head), Some(lang)) => gutter_marks(head.as_deref(), &text, lang),
+                        (Some(head), Some(lang)) => gutter_marks_with(head.as_deref(), &text, parsed.as_ref(), lang),
                         _ => Vec::new(),
                     };
-                    let items = outline_lang.map(|l| outline(&text, l)).unwrap_or_default();
-                    let anchors = job.map(|j| j.run(&text));
+                    let items = match (outline_lang, lang, &tree) {
+                        (Some(ol), Some(l), Some(t)) if ol == l => outline_from(t, l),
+                        (Some(ol), _, _) => outline(&text, ol),
+                        _ => Vec::new(),
+                    };
+                    let anchors = job.map(|j| match (&parsed, tree) {
+                        (Some(ast), Some(t)) => j.run_parsed(&text, ast, t),
+                        _ => j.run(&text),
+                    });
                     (marks, items, anchors)
                 })
                 .await;
@@ -669,8 +678,19 @@ impl EditorView {
     /// Quit (`quit`) or close this window, asking first when there are
     /// unsaved changes. Returns true when it went ahead right away.
     pub fn request_close(&mut self, quit: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.request_close_then(move |window, cx| finish_close(quit, window, cx), window, cx)
+    }
+
+    /// Ask about unsaved changes, then run `then` (not run on Cancel or a
+    /// failed save). Returns true when `then` ran right away.
+    pub fn request_close_then(
+        &mut self,
+        then: impl Fn(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.buffer.is_dirty() {
-            finish_close(quit, window, cx);
+            then(window, cx);
             return true;
         }
         if self.prompting {
@@ -691,10 +711,10 @@ impl EditorView {
                 v.prompting = false;
                 match answer.map_or(CloseAction::Stay, close_action) {
                     CloseAction::Stay => {}
-                    CloseAction::Proceed => finish_close(quit, window, cx),
+                    CloseAction::Proceed => then(window, cx),
                     CloseAction::SaveThenProceed => {
                         if v.save_now(cx) {
-                            finish_close(quit, window, cx);
+                            then(window, cx);
                         }
                     }
                 }
@@ -702,6 +722,18 @@ impl EditorView {
         })
         .detach();
         false
+    }
+
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.buffer.path()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.buffer.is_dirty()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     // ---- mouse ----
@@ -972,13 +1004,6 @@ impl EntityInputHandler for EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_conflicts = !self.conflicts.read(cx).blocks().is_empty();
-        let title = format!(
-            "{}{} \u{2014} nimt",
-            if self.buffer.is_dirty() { "\u{2022} " } else { "" },
-            self.name
-        );
-        window.set_window_title(&title);
-
         let font = gpui::font(FONT);
         let font_id = window.text_system().resolve_font(&font);
         let adv = window

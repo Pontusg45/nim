@@ -24,6 +24,8 @@ pub struct RepoStats {
     pub kinds: BTreeMap<&'static str, Bucket>,
     /// Changes reachable from HEAD and the bookmarks.
     pub changes: u64,
+    /// Change objects in the store (reachable or not).
+    pub stored_changes: u64,
 }
 
 impl Repo {
@@ -46,6 +48,7 @@ impl Repo {
             b.raw += raw.len() as u64;
         })?;
         out.changes = self.reachable()?.len() as u64;
+        out.stored_changes = out.kinds.get("change").map_or(0, |b| b.objects);
         Ok(out)
     }
 }
@@ -78,6 +81,12 @@ impl Repo {
             }
             if let Some(b) = self.store().delta_base(&h)? {
                 stack.push(b);
+            }
+            // Leaves (opaque files, full identity maps, edits) have no
+            // children: the pack index says so without decoding them.
+            use crate::store::kind;
+            if matches!(self.store().packed_kind(&h), Some(kind::FILE_OPAQUE | kind::IDENTITIES_FULL | kind::EDITS)) {
+                continue;
             }
             match self.store().get(&h)? {
                 Object::Change(c) => {

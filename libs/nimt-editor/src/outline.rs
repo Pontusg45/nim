@@ -1,6 +1,6 @@
 //! Outline: declaration anchors of a buffer as a tree (spec §7.3).
 
-use nimt_core::anchor::anchor_tree;
+use nimt_core::anchor::{anchor_tree, AnchorTree};
 use nimt_core::parser::parse;
 use nimt_core::Language;
 
@@ -18,8 +18,12 @@ pub struct OutlineItem {
 /// borrows its child's name (`export function f`) is listed once, as the child.
 pub fn outline(text: &str, lang: Language) -> Vec<OutlineItem> {
     let Ok(ast) = parse(text, lang) else { return Vec::new() };
+    outline_from(&anchor_tree(&ast), lang)
+}
+
+/// `outline` from an already built anchor tree (so a pause parses once).
+pub fn outline_from(tree: &AnchorTree, lang: Language) -> Vec<OutlineItem> {
     let spec = lang.spec();
-    let tree = anchor_tree(&ast);
     let a = &tree.anchors;
     let listed = |i: usize| {
         let Some(name) = &a[i].name else { return false };

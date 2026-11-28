@@ -1,7 +1,8 @@
 use nimt_core::Language;
 use std::ops::Range;
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{Parser, Query, QueryCursor};
+use crate::buffer::Buffer;
+use tree_sitter::{Node, Parser, Query, QueryCursor, TextProvider};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HighlightClass {
@@ -22,6 +23,17 @@ pub enum HighlightClass {
 pub struct HighlightSpan {
     pub range: Range<usize>,
     pub class: HighlightClass,
+}
+
+/// Node text straight from a buffer's rope chunks (no whole-buffer `String`).
+pub struct BufferText<'a>(pub &'a Buffer);
+
+impl<'a> TextProvider<&'a [u8]> for BufferText<'a> {
+    type I = Box<dyn Iterator<Item = &'a [u8]> + 'a>;
+
+    fn text(&mut self, node: Node) -> Self::I {
+        Box::new(self.0.chunks(node.byte_range()))
+    }
 }
 
 pub struct Highlighter {
@@ -98,14 +110,26 @@ impl Highlighter {
         source: &str,
         byte_range: Range<usize>,
     ) -> Vec<HighlightSpan> {
-        let end = byte_range.end.min(source.len());
+        self.highlight_range_with(tree, source.len(), source.as_bytes(), byte_range)
+    }
+
+    /// `highlight_range` over any text provider (e.g. a rope's chunks) of
+    /// `len` bytes.
+    pub fn highlight_range_with<I: AsRef<[u8]>>(
+        &self,
+        tree: &tree_sitter::Tree,
+        len: usize,
+        text: impl TextProvider<I>,
+        byte_range: Range<usize>,
+    ) -> Vec<HighlightSpan> {
+        let end = byte_range.end.min(len);
         let base = byte_range.start.min(end);
 
         // (start, end, pattern_index, class)
         let mut raw: Vec<(usize, usize, usize, HighlightClass, usize)> = Vec::new();
         let mut cursor = QueryCursor::new();
         cursor.set_byte_range(base..end);
-        let mut caps = cursor.captures(&self.query, tree.root_node(), source.as_bytes());
+        let mut caps = cursor.captures(&self.query, tree.root_node(), text);
         while let Some((m, idx)) = caps.next() {
             let cap = m.captures[*idx];
             let Some(class) = self.classes[cap.index as usize] else {

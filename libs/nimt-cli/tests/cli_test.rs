@@ -136,3 +136,14 @@ fn diff_ref_range_with_invalid_ref_shows_error() {
         .failure()
         .stderr(predicate::str::contains("not found"));
 }
+
+#[test]
+fn completions_and_man() {
+    let out = Command::cargo_bin("nimt").unwrap().args(["completions", "zsh"]).assert().success().get_output().stdout.clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("#compdef nimt") && out.contains("vcs"), "{}", &out[..out.len().min(200)]);
+    let man = Command::cargo_bin("nimt").unwrap().arg("man").assert().success().get_output().stdout.clone();
+    assert!(String::from_utf8(man).unwrap().contains(".TH nimt"));
+    let v = Command::cargo_bin("nimt").unwrap().arg("--version").assert().success().get_output().stdout.clone();
+    assert!(String::from_utf8(v).unwrap().starts_with("nimt 0.1.0 ("));
+}

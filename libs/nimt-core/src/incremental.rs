@@ -84,6 +84,16 @@ impl IncrementalParser {
         self.tree.as_ref()
     }
 
+    /// Like `reparse`, but the text comes from `chunk_at(byte)`: the bytes of
+    /// the document starting at `byte` (any length >= 1, e.g. the rest of a
+    /// rope chunk), or an empty slice at or past the end. Chunk boundaries may
+    /// fall inside multi-byte characters. No `String` of the whole text needed.
+    pub fn reparse_with<'a>(&mut self, mut chunk_at: impl FnMut(usize) -> &'a [u8]) -> Option<&Tree> {
+        let tree = self.parser.parse_with(&mut |byte, _| chunk_at(byte), self.tree.as_ref())?;
+        self.tree = Some(tree);
+        self.tree.as_ref()
+    }
+
     pub fn tree(&self) -> Option<&Tree> {
         self.tree.as_ref()
     }

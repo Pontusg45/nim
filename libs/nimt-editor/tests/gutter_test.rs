@@ -61,3 +61,24 @@ fn added_comment_marks_line() {
     let marks = gutter_marks(Some("const a = 1;\n"), "const a = 1;\n// note\n", L);
     assert!(marks.contains(&m(1, MarkKind::Added)), "{marks:?}");
 }
+
+#[test]
+fn shared_parse_equals_gutter_marks() {
+    use nimt_core::parser::parse;
+    use nimt_editor::gutter::{gutter_marks_with, HeadDoc};
+    let cases = [
+        (Language::TypeScript, "function f() {\n  return 1;\n}\nlet a = 1;\n", "function f() {\n  return 2;\n}\nlet a = 1;\nlet b = 3;\n"),
+        (Language::TypeScript, "class A {\n  x = 1;\n  y() {}\n}\n", "class A {\n  y() {}\n}\n"),
+        (Language::Rust, "fn a() -> u8 {\n    1\n}\nfn b() {}\n", "fn a() -> u8 {\n    2\n}\nfn c() {}\nfn b() {}\n"),
+        (Language::Rust, "fn a() {}\n", "fn a() {}\n"),
+    ];
+    for (lang, head, cur) in cases {
+        let doc = HeadDoc::new(head.to_string());
+        let new = parse(cur, lang).ok();
+        // Twice: the second call reuses HEAD's cached parse.
+        for _ in 0..2 {
+            assert_eq!(gutter_marks_with(Some(&doc), cur, new.as_ref(), lang), gutter_marks(Some(head), cur, lang), "{cur}");
+        }
+        assert_eq!(gutter_marks_with(None, cur, new.as_ref(), lang), gutter_marks(None, cur, lang));
+    }
+}

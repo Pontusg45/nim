@@ -221,3 +221,23 @@ fn gc_prune_keeps_reachable_history_only() {
     assert_eq!(r2.read_file(Some(one), "data.txt").unwrap().unwrap(), big.as_bytes());
     assert_eq!(r2.blame(&two, "a.ts", HistoryOptions::default()).unwrap().len(), 1);
 }
+
+#[test]
+fn pack_index_records_object_kinds() {
+    use nimt_store::store::kind;
+    let d = TempDir::new().unwrap();
+    let s = Store::open(d.path()).unwrap();
+    let big: String = (0..5000).map(|i| format!("row {i}\n")).collect();
+    let v1 = Object::File(FileObject::Opaque { bytes: big.clone().into_bytes() });
+    let v2 = Object::File(FileObject::Opaque { bytes: big.replace("row 9\n", "nine\n").into_bytes() });
+    s.begin();
+    let h1 = s.put(&v1).unwrap();
+    let h2 = s.put_with_base(&v2, Some(h1)).unwrap();
+    let t = s.put(&Object::Tree(TreeObject { entries: vec![] })).unwrap();
+    s.finish().unwrap();
+    let s2 = Store::open(d.path()).unwrap();
+    assert_eq!(s2.packed_kind(&h1), Some(kind::FILE_OPAQUE));
+    assert_eq!(s2.packed_kind(&h2), Some(kind::FILE_OPAQUE), "delta entries keep their kind");
+    assert_eq!(s2.packed_kind(&t), Some(kind::TREE));
+    assert_eq!(s2.get(&h2).unwrap(), v2);
+}

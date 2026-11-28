@@ -1,7 +1,9 @@
+use nimt_core::format::AstFile;
 use nimt_core::parser::parse;
 use nimt_core::Language;
 use nimt_diff::{diff, Edit, NodeRef};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MarkKind {
@@ -29,22 +31,50 @@ fn span_lines(text: &str, n: &NodeRef) -> std::ops::RangeInclusive<usize> {
     first..=last.max(first)
 }
 
+/// HEAD's text with its parse, computed once on first use and shared across
+/// gutter updates.
+pub struct HeadDoc {
+    pub text: String,
+    ast: OnceLock<Option<AstFile>>,
+}
+
+impl HeadDoc {
+    pub fn new(text: String) -> HeadDoc {
+        HeadDoc { text, ast: OnceLock::new() }
+    }
+
+    fn ast(&self, lang: Language) -> Option<&AstFile> {
+        self.ast.get_or_init(|| parse(&self.text, lang).ok()).as_ref()
+    }
+}
+
+fn all_added(current: &str) -> Vec<GutterMark> {
+    (0..line_of(current, current.len()) + 1)
+        .map(|line| GutterMark { line, kind: MarkKind::Added })
+        .collect()
+}
+
 pub fn gutter_marks(head: Option<&str>, current: &str, lang: Language) -> Vec<GutterMark> {
-    let line_count = line_of(current, current.len()) + 1;
-    let Some(head) = head else {
-        return (0..line_count)
-            .map(|line| GutterMark {
-                line,
-                kind: MarkKind::Added,
-            })
-            .collect();
-    };
+    let Some(head) = head else { return all_added(current) };
     // `parse` only errs if tree-sitter fails to load the grammar or aborts
     // (cancellation/timeout); syntax errors still yield a tree. Show no marks then.
     let (Ok(old), Ok(new)) = (parse(head, lang), parse(current, lang)) else {
         return Vec::new();
     };
-    let edits = diff(&old, &new).edits;
+    marks_from(head, &old, current, &new)
+}
+
+/// `gutter_marks` with HEAD's parse cached in `head` and the parse of
+/// `current` supplied (`None`: it failed), so nothing is parsed here twice.
+pub fn gutter_marks_with(head: Option<&HeadDoc>, current: &str, new: Option<&AstFile>, lang: Language) -> Vec<GutterMark> {
+    let Some(head) = head else { return all_added(current) };
+    let (Some(old), Some(new)) = (head.ast(lang), new) else { return Vec::new() };
+    marks_from(&head.text, old, current, new)
+}
+
+fn marks_from(head: &str, old: &AstFile, current: &str, new: &AstFile) -> Vec<GutterMark> {
+    let line_count = line_of(current, current.len()) + 1;
+    let edits = diff(old, new).edits;
 
     let new_spans: Vec<(u32, u32)> = edits
         .iter()

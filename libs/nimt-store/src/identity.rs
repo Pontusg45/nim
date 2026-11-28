@@ -6,7 +6,7 @@ use nimt_core::anchor::AnchorTree;
 use nimt_diff::anchor::{assign_change_ids, match_change, NodeId};
 
 use crate::hash::Hash;
-use crate::object::{AnchorEntry, FileDelta, FileIdentities, Splice};
+use crate::object::{AnchorEntry, FileDelta, Splice};
 use std::collections::BTreeMap;
 
 /// Allocates NodeIds as the first 8 bytes of `blake3(seed ‖ ordinal)`, so
@@ -88,8 +88,9 @@ pub fn entries(tree: &AnchorTree, ids: &[NodeId], objects: &HashMap<u32, Hash>) 
         .collect()
 }
 
-/// Path → entries, as folded from identity objects.
-pub type IdentityMap = BTreeMap<String, Vec<AnchorEntry>>;
+/// Path → entries, as folded from identity objects. Entry lists are shared
+/// (`Arc`) between consecutive changes, so unchanged files cost nothing.
+pub type IdentityMap = BTreeMap<String, std::sync::Arc<Vec<AnchorEntry>>>;
 
 /// Splices turning `old` into `new`.
 pub fn splices(old: &[AnchorEntry], new: &[AnchorEntry]) -> Vec<Splice> {
@@ -134,21 +135,22 @@ pub fn apply_splices(list: &mut Vec<AnchorEntry>, splices: &[Splice]) {
     }
 }
 
-/// Per-file deltas from `old` to `new` (both sorted by path).
-pub fn delta(old: &IdentityMap, new: &[FileIdentities]) -> Vec<FileDelta> {
+/// Per-file deltas from `old` to `new`. Files sharing the same entry list
+/// (`Arc`) are skipped without comparing.
+pub fn delta(old: &IdentityMap, new: &IdentityMap) -> Vec<FileDelta> {
     let mut out = Vec::new();
-    let new_paths: std::collections::BTreeSet<&str> = new.iter().map(|f| f.path.as_str()).collect();
     for path in old.keys() {
-        if !new_paths.contains(path.as_str()) {
+        if !new.contains_key(path) {
             out.push(FileDelta::Removed(path.clone()));
         }
     }
-    for f in new {
-        let base = old.get(&f.path).map(Vec::as_slice).unwrap_or(&[]);
-        if base == f.anchors.as_slice() && old.contains_key(&f.path) {
+    for (path, anchors) in new {
+        let base = old.get(path);
+        if base.is_some_and(|b| std::sync::Arc::ptr_eq(b, anchors) || b == anchors) {
             continue;
         }
-        out.push(FileDelta::Splice { path: f.path.clone(), ops: splices(base, &f.anchors) });
+        let base = base.map(|b| b.as_slice()).unwrap_or(&[]);
+        out.push(FileDelta::Splice { path: path.clone(), ops: splices(base, anchors) });
     }
     out
 }
@@ -160,7 +162,9 @@ pub fn apply_delta(map: &mut IdentityMap, files: &[FileDelta]) {
             FileDelta::Removed(p) => {
                 map.remove(p);
             }
-            FileDelta::Splice { path, ops } => apply_splices(map.entry(path.clone()).or_default(), ops),
+            FileDelta::Splice { path, ops } => {
+                apply_splices(std::sync::Arc::make_mut(map.entry(path.clone()).or_default()), ops)
+            }
         }
     }
 }

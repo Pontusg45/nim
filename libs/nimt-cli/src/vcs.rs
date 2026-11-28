@@ -9,16 +9,46 @@ use std::collections::HashMap;
 
 pub fn command() -> Command {
     Command::new("vcs")
-        .about("Version control: init, commit, log, status, cat, diff, blame, history, bookmark, checkout, merge, export")
+        .about("Version control on syntax trees: commits, merges, blame and history per statement")
         .subcommand_required(true)
         .subcommand(Command::new("init").about("Create an empty nimt repository in the current directory"))
         .subcommand(
             Command::new("commit")
                 .about("Record the working copy as a new change")
                 .arg(Arg::new("message").short('m').long("message").required(true).help("Commit message"))
-                .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR or \"unknown\")")),
+                .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR, then `nimt vcs config user.name`, then git's user.name)")),
         )
-        .subcommand(Command::new("log").about("Show changes, newest first"))
+        .subcommand(
+            Command::new("show")
+                .about("Show one change: message and structural edits against its first parent")
+                .arg(Arg::new("rev").help("Revision (default: HEAD)"))
+                .arg(Arg::new("stat").long("stat").action(clap::ArgAction::SetTrue).help("Only list changed files")),
+        )
+        .subcommand(
+            Command::new("config")
+                .about("Get or set a repository setting (e.g. user.name)")
+                .arg(Arg::new("key").required(true))
+                .arg(Arg::new("value").help("New value (omit to print the current one)"))
+                .arg(Arg::new("unset").long("unset").action(clap::ArgAction::SetTrue).help("Remove the setting")),
+        )
+        .subcommand(
+            Command::new("log")
+                .about("Show changes, newest first (first parents from HEAD)")
+                .arg(
+                    Arg::new("max-count")
+                        .short('n')
+                        .long("max-count")
+                        .value_parser(clap::value_parser!(usize))
+                        .help("Show at most N changes"),
+                )
+                .arg(
+                    Arg::new("all")
+                        .long("all")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Every change reachable from HEAD and the bookmarks, all parents"),
+                )
+                .arg(paths_arg()),
+        )
         .subcommand(
             Command::new("gc").about("Repack all objects into one pack file").arg(
                 Arg::new("prune")
@@ -28,12 +58,17 @@ pub fn command() -> Command {
             ),
         )
         .subcommand(Command::new("stats").about("Show store size by object kind and the last import's commit times"))
-        .subcommand(Command::new("status").about("Show changed files and unresolved conflicts in the working copy"))
+        .subcommand(
+            Command::new("status")
+                .about("Show changed files and unresolved conflicts in the working copy")
+                .arg(Arg::new("paths").num_args(0..).help("Limit to these files or directories")),
+        )
         .subcommand(
             Command::new("diff")
                 .about("Show structural changes between revisions (default: HEAD vs working copy)")
                 .arg(Arg::new("from").help("Old revision (default: HEAD)"))
-                .arg(Arg::new("to").help("New revision (default: working copy)")),
+                .arg(Arg::new("to").help("New revision (default: working copy)"))
+                .arg(paths_arg()),
         )
         .subcommand(
             Command::new("blame")
@@ -84,7 +119,7 @@ pub fn command() -> Command {
                 .about("Merge a revision into HEAD (three-way, per anchor and token)")
                 .arg(Arg::new("rev").required(true).help("Revision or bookmark to merge"))
                 .arg(Arg::new("message").short('m').long("message").help("Merge message (default: \"Merge <rev>\")"))
-                .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR or \"unknown\")")),
+                .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR, then `nimt vcs config user.name`, then git's user.name)")),
         )
         .subcommand(
             Command::new("import")
@@ -135,17 +170,43 @@ pub fn run(m: &ArgMatches) -> Result<()> {
         Some(("commit", sub)) => {
             let repo = Repo::open(&cwd)?;
             let msg = sub.get_one::<String>("message").unwrap();
-            let h = repo.commit(msg, &author(sub))?;
+            let h = repo.commit(msg, &author(sub, &repo))?;
             println!("[{}] {}", h.short(), first_line(msg));
         }
-        Some(("log", _)) => {
+        Some(("log", sub)) => {
             let repo = Repo::open(&cwd)?;
             let mut marks: HashMap<Hash, Vec<String>> = HashMap::new();
             for (name, h) in repo.bookmarks()? {
                 marks.entry(h).or_default().push(name);
             }
-            for (h, c) in repo.log()? {
-                let mut deco = String::new();
+            let all = if sub.get_flag("all") { repo.log_all()? } else { repo.log()? };
+            let limit = sub.get_one::<usize>("max-count").copied().unwrap_or(usize::MAX);
+            let filters = path_filters(&repo, sub)?;
+            // With paths: only changes whose files there differ from the first parent.
+            let touches = |h: &Hash, c: &nimt_store::ChangeObject| -> Result<bool> {
+                if filters.is_empty() {
+                    return Ok(true);
+                }
+                let pick = |m: std::collections::BTreeMap<String, Hash>| -> Vec<(String, Hash)> {
+                    m.into_iter().filter(|(p, _)| nimt_store::path_matches(&filters, p)).collect()
+                };
+                let mine = pick(repo.file_hashes(h)?);
+                let theirs = match c.parents.first() {
+                    Some(p) => pick(repo.file_hashes(p)?),
+                    None => Vec::new(),
+                };
+                Ok(mine != theirs)
+            };
+            let mut shown = 0;
+            for (h, c) in all {
+                if shown >= limit {
+                    break;
+                }
+                if !touches(&h, &c)? {
+                    continue;
+                }
+                shown += 1;
+                let mut deco = format!(" {}", date(c.timestamp));
                 if let Some(names) = marks.get(&h) {
                     deco.push_str(&format!(" [{}]", names.join(", ")));
                 }
@@ -160,7 +221,7 @@ pub fn run(m: &ArgMatches) -> Result<()> {
             let repo = Repo::open(&cwd)?;
             let st = repo.stats()?;
             let mb = |b: u64| b as f64 / 1_048_576.0;
-            println!("changes: {}", st.changes);
+            println!("changes: {} stored, {} reachable from HEAD and bookmarks", st.stored_changes, st.changes);
             println!(
                 "store: {} loose ({:.1} MiB), {} packed in {} pack(s) ({:.1} MiB)",
                 st.store.loose_objects,
@@ -194,7 +255,7 @@ pub fn run(m: &ArgMatches) -> Result<()> {
             let st = repo.store().stats()?;
             println!("Packed {n} object(s) into {} pack(s), {} bytes", st.packs, st.pack_bytes);
         }
-        Some(("status", _)) => {
+        Some(("status", sub)) => {
             let repo = Repo::open(&cwd)?;
             match repo.active_bookmark()? {
                 Some(b) => println!("On bookmark {b}"),
@@ -204,7 +265,8 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                 println!("No changes yet");
                 return Ok(());
             };
-            let diffs = repo.diff(&head, None)?;
+            let filters = path_filters(&repo, sub)?;
+            let diffs = repo.diff_paths(&head, None, &filters)?;
             let conflicts = repo.conflicts(&head)?;
             let changed: std::collections::HashSet<&str> = diffs.iter().map(|d| d.path.as_str()).collect();
             if diffs.is_empty() && conflicts.is_empty() {
@@ -220,6 +282,62 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                     let n = cs.len();
                     println!("C {path} ({n} conflict{})", if n == 1 { "" } else { "s" });
                 }
+            }
+        }
+        Some(("show", sub)) => {
+            let repo = Repo::open(&cwd)?;
+            let rev = repo.resolve(sub.get_one::<String>("rev").map(String::as_str).unwrap_or("HEAD"))?;
+            let c = repo.change(&rev)?;
+            let mut out = std::io::stdout().lock();
+            let marks: Vec<String> = repo.bookmarks()?.into_iter().filter(|(_, h)| *h == rev).map(|(n, _)| n).collect();
+            write!(out, "change {rev}")?;
+            if !marks.is_empty() {
+                write!(out, " [{}]", marks.join(", "))?;
+            }
+            writeln!(out)?;
+            if !c.parents.is_empty() {
+                let ps: Vec<String> = c.parents.iter().map(|p| p.short()).collect();
+                writeln!(out, "parents {}", ps.join(" "))?;
+            }
+            writeln!(out, "author  {}", c.author)?;
+            writeln!(out, "date    {}", date(c.timestamp))?;
+            writeln!(out)?;
+            for l in c.message.lines() {
+                writeln!(out, "    {l}")?;
+            }
+            writeln!(out)?;
+            match c.parents.first() {
+                Some(p) => {
+                    if c.parents.len() > 1 {
+                        writeln!(out, "(diff against the first parent {})", p.short())?;
+                    }
+                    for fd in repo.diff(p, Some(&rev))? {
+                        if sub.get_flag("stat") {
+                            writeln!(out, "{} {} ({} edit(s))", status_char(fd.status), fd.path, fd.edits.len())?;
+                        } else {
+                            write_file_diff(&mut out, &fd)?;
+                        }
+                    }
+                }
+                None => {
+                    for path in repo.file_hashes(&rev)?.keys() {
+                        writeln!(out, "A {path}")?;
+                    }
+                }
+            }
+            out.flush()?;
+        }
+        Some(("config", sub)) => {
+            let repo = Repo::open(&cwd)?;
+            let key = sub.get_one::<String>("key").unwrap();
+            if sub.get_flag("unset") {
+                repo.config_set(key, None)?;
+            } else if let Some(v) = sub.get_one::<String>("value") {
+                repo.config_set(key, Some(v))?;
+            } else if let Some(v) = repo.config_get(key) {
+                println!("{v}");
+            } else {
+                anyhow::bail!("{key} is not set");
             }
         }
         Some(("bookmark", sub)) => {
@@ -255,7 +373,7 @@ pub fn run(m: &ArgMatches) -> Result<()> {
             let rev = sub.get_one::<String>("rev").unwrap();
             let theirs = repo.resolve(rev)?;
             let msg = sub.get_one::<String>("message").cloned().unwrap_or_else(|| format!("Merge {rev}"));
-            match repo.merge(&theirs, &msg, &author(sub))? {
+            match repo.merge(&theirs, &msg, &author(sub, &repo))? {
                 MergeOutcome::UpToDate => println!("Already up to date"),
                 MergeOutcome::FastForward(h) => println!("Fast-forward to {}", h.short()),
                 MergeOutcome::Merged { change, conflicts } => {
@@ -275,7 +393,8 @@ pub fn run(m: &ArgMatches) -> Result<()> {
             let from = repo.resolve(from_name)?;
             let to = sub.get_one::<String>("to").map(|r| repo.resolve(r)).transpose()?;
             let mut out = std::io::stdout().lock();
-            for fd in repo.diff(&from, to.as_ref())? {
+            let filters = path_filters(&repo, sub)?;
+            for fd in repo.diff_paths(&from, to.as_ref(), &filters)? {
                 write_file_diff(&mut out, &fd)?;
             }
             out.flush()?;
@@ -367,7 +486,10 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                 pct(0.95)
             );
             for (name, h) in r.bookmarks {
-                println!("  {name} -> {}", h.short());
+                match r.partial.iter().find(|(n, _)| *n == name) {
+                    Some((_, behind)) => println!("  {name} -> {} (partial: {behind} commit(s) not imported)", h.short()),
+                    None => println!("  {name} -> {}", h.short()),
+                }
             }
         }
         Some(("export", sub)) => {
@@ -398,11 +520,44 @@ pub fn run(m: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn author(sub: &ArgMatches) -> String {
+/// `--author`, else `$NIMT_AUTHOR`, else `.nimt/config` `user.name`, else
+/// git's `user.name`, else "unknown".
+fn author(sub: &ArgMatches, repo: &Repo) -> String {
     sub.get_one::<String>("author")
         .cloned()
         .or_else(|| std::env::var("NIMT_AUTHOR").ok().filter(|s| !s.is_empty()))
+        .or_else(|| repo.config_get("user.name"))
+        .or_else(|| {
+            git2::Config::open_default().ok().and_then(|c| c.get_string("user.name").ok()).filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Trailing `-- <paths>…` filter.
+fn paths_arg() -> Arg {
+    Arg::new("paths").num_args(0..).last(true).help("Limit to these files or directories (after --)")
+}
+
+/// Repo-relative forms of the `paths` argument.
+fn path_filters(repo: &Repo, sub: &ArgMatches) -> Result<Vec<String>> {
+    sub.get_many::<String>("paths")
+        .map(|v| v.map(|p| repo.rel_path(Path::new(p)).map_err(Into::into)).collect())
+        .unwrap_or_else(|| Ok(Vec::new()))
+}
+
+/// `YYYY-MM-DD` (UTC) of a unix timestamp.
+fn date(ts: i64) -> String {
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = ts.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn first_line(s: &str) -> &str {

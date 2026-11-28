@@ -13,8 +13,11 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Pack index: magic, count (u32 LE), then per object (sorted by hash):
 /// hash (32), block offset (u64), block length (u32), offset in the
 /// uncompressed block (u32), entry length (u32).
-const IDX_MAGIC: &[u8; 8] = b"NIMTIDX2";
-const IDX_ENTRY: usize = 32 + 8 + 4 + 4 + 4;
+const IDX_MAGIC: &[u8; 8] = b"NIMTIDX3";
+/// `NIMTIDX3` adds a kind byte per entry; `NIMTIDX2` indexes still load.
+const IDX_MAGIC_V2: &[u8; 8] = b"NIMTIDX2";
+const IDX_ENTRY: usize = 32 + 8 + 4 + 4 + 4 + 1;
+const IDX_ENTRY_V2: usize = 32 + 8 + 4 + 4 + 4;
 /// Entries are grouped into zstd blocks of about this many bytes, so small
 /// objects (CST nodes) compress together.
 const BLOCK_TARGET: usize = 256 * 1024;
@@ -27,6 +30,63 @@ const BLOCK_CACHE: usize = 32;
 const ENTRY_PLAIN: u8 = 0;
 const ENTRY_DELTA: u8 = 1;
 const DELTA_HEADER: usize = 1 + 1 + 32 + 4;
+/// Delta entry that also records its object kind (written from now on):
+/// `[2, depth, kind, base hash (32), raw len (u32 LE)] patch…`.
+const ENTRY_DELTA_K: u8 = 2;
+const DELTA_K_HEADER: usize = 1 + 1 + 1 + 32 + 4;
+
+/// Object kinds recorded per pack index entry (0 = unknown).
+pub mod kind {
+    pub const UNKNOWN: u8 = 0;
+    pub const NODE: u8 = 1;
+    pub const FILE_CST: u8 = 2;
+    pub const FILE_OPAQUE: u8 = 3;
+    pub const FILE_CONFLICTED: u8 = 4;
+    pub const TREE: u8 = 5;
+    pub const CHANGE: u8 = 6;
+    pub const IDENTITIES_FULL: u8 = 7;
+    pub const IDENTITIES_DELTA: u8 = 8;
+    pub const EDITS: u8 = 9;
+}
+
+/// Kind of a bincode-encoded `Object` from its enum tags (u32 LE each).
+fn kind_of_raw(raw: &[u8]) -> u8 {
+    let tag = |o: usize| raw.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    match (tag(0), tag(4)) {
+        (Some(0), _) => kind::NODE,
+        (Some(1), Some(0)) => kind::FILE_CST,
+        (Some(1), Some(1)) => kind::FILE_OPAQUE,
+        (Some(1), Some(2)) => kind::FILE_CONFLICTED,
+        (Some(2), _) => kind::TREE,
+        (Some(3), _) => kind::CHANGE,
+        (Some(4), Some(0)) => kind::IDENTITIES_FULL,
+        (Some(4), Some(1)) => kind::IDENTITIES_DELTA,
+        (Some(5), _) => kind::EDITS,
+        _ => kind::UNKNOWN,
+    }
+}
+
+/// Parts of a delta entry (either header form): depth, kind, base, raw
+/// length, patch.
+fn delta_parts(e: &[u8]) -> Option<(u8, u8, Hash, usize, &[u8])> {
+    let (kind, at) = match *e.first()? {
+        ENTRY_DELTA if e.len() >= DELTA_HEADER => (kind::UNKNOWN, 2),
+        ENTRY_DELTA_K if e.len() >= DELTA_K_HEADER => (e[2], 3),
+        _ => return None,
+    };
+    let mut b = [0u8; 32];
+    b.copy_from_slice(&e[at..at + 32]);
+    let len = u32::from_le_bytes(e[at + 32..at + 36].try_into().expect("4 bytes")) as usize;
+    Some((e[1], kind, Hash(b), len, &e[at + 36..]))
+}
+
+/// Kind of an uncompressed pack entry.
+fn entry_kind(e: &[u8]) -> u8 {
+    match e.first() {
+        Some(&ENTRY_PLAIN) => kind_of_raw(&e[1..]),
+        _ => delta_parts(e).map_or(kind::UNKNOWN, |p| p.1),
+    }
+}
 const MAX_DELTA_DEPTH: u8 = 50;
 
 /// Content-addressed object store rooted at a `.nimt` directory.
@@ -54,14 +114,25 @@ struct Inner {
     /// Batch size that triggers an early pack (`BATCH_FLUSH` unless set).
     flush_at: Option<usize>,
     /// Recently decoded large objects (delta bases): hash → bytes, newest
-    /// first, bounded by `DECODED_CACHE_BYTES`.
+    /// first, bounded by `decoded_cap()`.
     decoded: VecDeque<(Hash, Arc<Vec<u8>>)>,
     decoded_bytes: usize,
 }
 
 /// Objects at least this big are kept decoded for reuse as delta bases.
 const DECODED_MIN: usize = 64 * 1024;
-const DECODED_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Default size of the decoded-object cache; `$NIMT_CACHE_MB` overrides.
+const DECODED_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+fn decoded_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NIMT_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(DECODED_CACHE_BYTES, |mb| mb * 1024 * 1024)
+    })
+}
 
 impl Inner {
     fn decoded_get(&mut self, h: &Hash) -> Option<Arc<Vec<u8>>> {
@@ -73,12 +144,14 @@ impl Inner {
     }
 
     fn decoded_put(&mut self, h: Hash, v: Arc<Vec<u8>>) {
-        if v.len() < DECODED_MIN || v.len() > DECODED_CACHE_BYTES / 2 || self.decoded.iter().any(|(k, _)| *k == h) {
+        // One object may fill the cache: the newest version of a big file is
+        // exactly the base the next version needs.
+        if v.len() < DECODED_MIN || v.len() > decoded_cap() || self.decoded.iter().any(|(k, _)| *k == h) {
             return;
         }
         self.decoded_bytes += v.len();
         self.decoded.push_front((h, v));
-        while self.decoded_bytes > DECODED_CACHE_BYTES {
+        while self.decoded_bytes > decoded_cap() {
             let Some((_, old)) = self.decoded.pop_back() else { break };
             self.decoded_bytes -= old.len();
         }
@@ -94,6 +167,8 @@ struct Loc {
     block_len: u32,
     inner_off: u32,
     len: u32,
+    /// `kind::*` (UNKNOWN in `NIMTIDX2` indexes).
+    kind: u8,
 }
 
 #[derive(Debug)]
@@ -169,8 +244,11 @@ struct Batch {
     flushed: Vec<(PathBuf, PathBuf)>,
     /// Entries being written to a pack right now (outside the lock), still
     /// visible to lookups until the pack is registered.
-    flushing: Option<(Arc<Vec<(Hash, Vec<u8>)>>, HashMap<Hash, usize>)>,
+    flushing: Option<Flushing>,
 }
+
+/// Entries being flushed and their index.
+type Flushing = (Arc<Vec<(Hash, Vec<u8>)>>, HashMap<Hash, usize>);
 
 impl Batch {
     fn get(&self, h: &Hash) -> Option<&[u8]> {
@@ -187,7 +265,7 @@ impl Batch {
 }
 
 /// A batch buffering more than this writes its entries to a pack early.
-const BATCH_FLUSH: usize = 256 * 1024 * 1024;
+const BATCH_FLUSH: usize = 128 * 1024 * 1024;
 
 enum Entry {
     /// A loose zstd file.
@@ -470,7 +548,7 @@ impl Store {
     fn delta_entry(&self, bytes: &[u8], base: &Hash) -> Result<Option<Vec<u8>>> {
         let depth = match self.entry(base) {
             Ok(Entry::Loose(_)) => 0,
-            Ok(Entry::Packed(e)) if e.first() == Some(&ENTRY_DELTA) => e[1],
+            Ok(Entry::Packed(e)) if e.first() != Some(&ENTRY_PLAIN) => delta_parts(&e).map_or(MAX_DELTA_DEPTH, |p| p.0),
             Ok(Entry::Packed(_)) => 0,
             Err(Error::MissingObject(_)) => return Ok(None),
             Err(e) => return Err(e),
@@ -484,15 +562,16 @@ impl Store {
         // ~1/8 of raw), so a patch must beat that. Under 1/16 of the raw size
         // it always wins; otherwise compare with compressing the object alone
         // (and require half of it, for the block's extra gain).
-        if patch.len() + DELTA_HEADER >= bytes.len() / 16 {
+        if patch.len() + DELTA_K_HEADER >= bytes.len() / 16 {
             let alone = zstd::bulk::compress(bytes, 1)?.len();
-            if patch.len() + DELTA_HEADER >= alone / 2 {
+            if patch.len() + DELTA_K_HEADER >= alone / 2 {
                 return Ok(None);
             }
         }
-        let mut e = Vec::with_capacity(patch.len() + DELTA_HEADER);
-        e.push(ENTRY_DELTA);
+        let mut e = Vec::with_capacity(patch.len() + DELTA_K_HEADER);
+        e.push(ENTRY_DELTA_K);
         e.push(depth + 1);
+        e.push(kind_of_raw(bytes));
         e.extend_from_slice(&base.0);
         e.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         e.extend_from_slice(&patch);
@@ -578,14 +657,11 @@ impl Store {
         let corrupt = || Error::CorruptObject(*h);
         match e.first() {
             Some(&ENTRY_PLAIN) => Ok(e[1..].to_vec()),
-            Some(&ENTRY_DELTA) if e.len() >= DELTA_HEADER => {
-                let mut b = [0u8; 32];
-                b.copy_from_slice(&e[2..34]);
-                let len = u32::from_le_bytes(e[34..38].try_into().expect("4 bytes")) as usize;
-                let dict = self.raw_shared(&Hash(b))?;
-                decompress_with_prefix(&dict, &e[DELTA_HEADER..], len).ok_or_else(corrupt)
+            _ => {
+                let (_, _, base, len, patch) = delta_parts(e).ok_or_else(corrupt)?;
+                let dict = self.raw_shared(&base)?;
+                decompress_with_prefix(&dict, patch, len).ok_or_else(corrupt)
             }
-            _ => Err(corrupt()),
         }
     }
 
@@ -772,15 +848,21 @@ impl Store {
         Ok(true)
     }
 
+    /// The kind of a packed object, from its pack index (`None`: not packed
+    /// or recorded as unknown).
+    pub fn packed_kind(&self, h: &Hash) -> Option<u8> {
+        let inner = self.lock();
+        if let Some(e) = inner.batch.as_ref().and_then(|b| b.get(h)) {
+            return Some(entry_kind(e)).filter(|k| *k != kind::UNKNOWN);
+        }
+        inner.locate(h).map(|(_, l)| l.kind).filter(|k| *k != kind::UNKNOWN)
+    }
+
     /// The base object a packed delta entry depends on.
     pub fn delta_base(&self, h: &Hash) -> Result<Option<Hash>> {
         Ok(match self.entry(h)? {
-            Entry::Packed(e) if e.first() == Some(&ENTRY_DELTA) && e.len() >= DELTA_HEADER => {
-                let mut b = [0u8; 32];
-                b.copy_from_slice(&e[2..34]);
-                Some(Hash(b))
-            }
-            _ => None,
+            Entry::Packed(e) => delta_parts(&e).map(|p| p.2),
+            Entry::Loose(_) => None,
         })
     }
 
@@ -912,17 +994,22 @@ fn window_log(n: usize) -> u32 {
 fn load_pack(idx_path: &Path, pack_path: &Path) -> Result<Option<Pack>> {
     let Ok(idx) = fs::read(idx_path) else { return Ok(None) };
     let Ok(file) = fs::File::open(pack_path) else { return Ok(None) };
-    if idx.len() < 12 || &idx[..8] != IDX_MAGIC {
+    if idx.len() < 12 {
         return Ok(None);
     }
+    let width = match &idx[..8] {
+        m if m == IDX_MAGIC => IDX_ENTRY,
+        m if m == IDX_MAGIC_V2 => IDX_ENTRY_V2,
+        _ => return Ok(None),
+    };
     let n = u32::from_le_bytes(idx[8..12].try_into().expect("4 bytes")) as usize;
-    if idx.len() != 12 + n * IDX_ENTRY {
+    if idx.len() != 12 + n * width {
         return Ok(None);
     }
     let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"));
     let mut index = Vec::with_capacity(n);
     for k in 0..n {
-        let e = &idx[12 + k * IDX_ENTRY..12 + (k + 1) * IDX_ENTRY];
+        let e = &idx[12 + k * width..12 + (k + 1) * width];
         let mut h = [0u8; 32];
         h.copy_from_slice(&e[..32]);
         let loc = Loc {
@@ -930,6 +1017,7 @@ fn load_pack(idx_path: &Path, pack_path: &Path) -> Result<Option<Pack>> {
             block_len: u32_at(e, 40),
             inner_off: u32_at(e, 44),
             len: u32_at(e, 48),
+            kind: if width == IDX_ENTRY { e[52] } else { kind::UNKNOWN },
         };
         index.push((Hash(h), loc));
     }
@@ -947,10 +1035,10 @@ fn write_pack(dir: &Path, objects: &[(Hash, Vec<u8>)]) -> Result<Pack> {
     let mut index: Vec<(Hash, Loc)> = Vec::with_capacity(objects.len());
     let mut namer = blake3::Hasher::new();
     let mut block: Vec<u8> = Vec::new();
-    let mut members: Vec<(Hash, u32, u32)> = Vec::new();
+    let mut members: Vec<(Hash, u32, u32, u8)> = Vec::new();
     fn flush(
         block: &mut Vec<u8>,
-        members: &mut Vec<(Hash, u32, u32)>,
+        members: &mut Vec<(Hash, u32, u32, u8)>,
         data: &mut Vec<u8>,
         index: &mut Vec<(Hash, Loc)>,
     ) -> Result<()> {
@@ -961,8 +1049,8 @@ fn write_pack(dir: &Path, objects: &[(Hash, Vec<u8>)]) -> Result<Pack> {
         let block_len = u32::try_from(z.len()).map_err(|_| Error::Encode("pack block over 4 GiB".into()))?;
         let block_off = data.len() as u64;
         data.extend_from_slice(&z);
-        for (h, off, len) in members.drain(..) {
-            index.push((h, Loc { block_off, block_len, inner_off: off, len }));
+        for (h, off, len, kind) in members.drain(..) {
+            index.push((h, Loc { block_off, block_len, inner_off: off, len, kind }));
         }
         block.clear();
         Ok(())
@@ -972,7 +1060,7 @@ fn write_pack(dir: &Path, objects: &[(Hash, Vec<u8>)]) -> Result<Pack> {
         if !block.is_empty() && block.len() + e.len() > BLOCK_TARGET {
             flush(&mut block, &mut members, &mut data, &mut index)?;
         }
-        members.push((*h, block.len() as u32, len));
+        members.push((*h, block.len() as u32, len, entry_kind(e)));
         block.extend_from_slice(e);
         namer.update(&h.0);
     }
@@ -990,6 +1078,7 @@ fn write_pack(dir: &Path, objects: &[(Hash, Vec<u8>)]) -> Result<Pack> {
         idx.extend_from_slice(&l.block_len.to_le_bytes());
         idx.extend_from_slice(&l.inner_off.to_le_bytes());
         idx.extend_from_slice(&l.len.to_le_bytes());
+        idx.push(l.kind);
     }
     write_synced(&pack_path, &data)?;
     write_synced(&idx_path, &idx)?;

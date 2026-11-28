@@ -20,6 +20,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const DIR: &str = ".nimt";
 /// Store layout version, kept in `.nimt/format`.
 pub const FORMAT_VERSION: u32 = 3;
+/// Files parsed per parallel round (`snapshot`, `commit_files`). Default:
+/// all in one round (fastest; on vpg-platform 268 s / 1.97 GB vs 360 s /
+/// 1.29 GB with 256-file rounds). `$NIMT_PARSE_CHUNK=N` bounds memory.
+fn parse_chunk() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| match std::env::var("NIMT_PARSE_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(n) if n > 0 => n,
+        _ => usize::MAX,
+    })
+}
+
+/// Size the parse thread pool from `$NIMT_JOBS` (once per process; ignored
+/// when unset, invalid, or the pool already exists).
+pub fn init_jobs_from_env() {
+    if let Some(n) = std::env::var("NIMT_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0) {
+        let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+    }
+}
+
 /// Node objects smaller than this are left to block compression.
 const NODE_DELTA_MIN: usize = 1024;
 /// Oldest store layout this version still reads (loose objects only).
@@ -133,6 +152,27 @@ pub struct FileDiff {
     pub edits: Vec<Edit>,
     /// Labels for every NodeId in `edits` (new side preferred).
     pub labels: HashMap<NodeId, AnchorLabel>,
+}
+
+/// Drop what only matching against a parent needs (token items, token
+/// multisets): a root commit keeps just what its identity entries use.
+fn slim(c: &mut Option<CstAnchors>) {
+    if let Some((tree, _)) = c {
+        for a in &mut tree.anchors {
+            a.own = Vec::new();
+            a.token_bag = Vec::new();
+        }
+    }
+}
+
+/// Whether `path` is selected by `filters` (each a file or a directory
+/// prefix; empty selects everything).
+pub fn path_matches(filters: &[String], path: &str) -> bool {
+    filters.is_empty()
+        || filters.iter().any(|f| {
+            let f = f.trim_end_matches('/');
+            f.is_empty() || path == f || path.strip_prefix(f).is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 /// `dir`'s files as path → (object, executable).
@@ -341,6 +381,44 @@ impl Repo {
         Ok(h)
     }
 
+    /// `commit_files` given only the changes against the first parent
+    /// (`None` removes a path). The parent's file list comes from the memo of
+    /// the last tree built when it matches, so linear imports never walk trees.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_changes(
+        &self,
+        parents: Vec<Hash>,
+        changes: Vec<(String, Option<InputFile>)>,
+        message: &str,
+        author: &str,
+        timestamp: i64,
+        change_id: [u8; 16],
+    ) -> Result<(Hash, BTreeMap<String, Hash>)> {
+        let base: BTreeMap<String, (Hash, bool)> = match parents.first() {
+            None => BTreeMap::new(),
+            Some(p) => {
+                let root = self.change(p)?.root_tree;
+                let memo = self.last_tree.lock().unwrap_or_else(|e| e.into_inner());
+                match memo.as_ref().filter(|(_, dirs)| dirs.get("") == Some(&root)) {
+                    Some((files, _)) => files.clone(),
+                    None => {
+                        drop(memo);
+                        self.file_entries(p)?
+                    }
+                }
+            }
+        };
+        let mut files: BTreeMap<String, InputFile> =
+            base.into_iter().map(|(p, (h, x))| (p, InputFile { input: FileInput::Stored(h), exec: x })).collect();
+        for (path, f) in changes {
+            match f {
+                Some(f) => files.insert(path, f),
+                None => files.remove(&path),
+            };
+        }
+        self.commit_files(parents, files, message, author, timestamp, change_id)
+    }
+
     /// Commit in-memory files (no working copy, HEAD untouched): for imports.
     /// Returns the change and every file's object hash (reusable as
     /// `FileInput::Stored` in later calls).
@@ -370,10 +448,23 @@ impl Repo {
                     FileInput::Stored(_) => None,
                 })
                 .collect();
-            let mut stored: HashMap<String, (Hash, Option<CstAnchors>)> = fresh
-                .par_iter()
-                .map(|(p, b)| Ok(((*p).clone(), self.store_file_based(p, b, parent_files.get(*p).copied())?)))
-                .collect::<Result<_>>()?;
+            // In chunks, so only so many files' syntax trees are being built
+            // at once (bounds peak memory on big trees).
+            let mut stored: HashMap<String, (Hash, Option<CstAnchors>)> = HashMap::new();
+            for chunk in fresh.chunks(parse_chunk()) {
+                let root_commit = parents.is_empty();
+                let part: Vec<(String, (Hash, Option<CstAnchors>))> = chunk
+                    .par_iter()
+                    .map(|(p, b)| {
+                        let (h, mut c) = self.store_file_based(p, b, parent_files.get(*p).copied())?;
+                        if root_commit {
+                            slim(&mut c);
+                        }
+                        Ok(((*p).clone(), (h, c)))
+                    })
+                    .collect::<Result<_>>()?;
+                stored.extend(part);
+            }
             for (path, f) in files {
                 let (hash, cst, lazy) = match f.input {
                     FileInput::Bytes(_) => {
@@ -426,7 +517,8 @@ impl Repo {
             None => (BTreeMap::new(), BTreeMap::new()),
         };
         let mut alloc = IdAlloc::new(change_id);
-        let mut out: Vec<FileIdentities> = Vec::new();
+        // The new map: unchanged files share the parent's entry lists.
+        let mut out: IdentityMap = IdentityMap::new();
         // Changed files go through the change-wide matcher together, so
         // anchors moved between files keep their ids.
         // (path, parent side, new side, preassigned ids)
@@ -442,7 +534,7 @@ impl Repo {
             }
             if parent_files.get(path) == Some(&f.hash) {
                 if let Some(e) = parent_ids.get(path) {
-                    out.push(FileIdentities { path: path.clone(), anchors: e.clone() });
+                    out.insert(path.clone(), e.clone());
                     copied.insert(path);
                     continue;
                 }
@@ -462,7 +554,9 @@ impl Repo {
                 .flatten()
                 .and_then(|e| attach(&cst.0, e));
             match inherited {
-                Some(ids) => out.push(FileIdentities { path: path.clone(), anchors: entries(&cst.0, &ids, &cst.1) }),
+                Some(ids) => {
+                    out.insert(path.clone(), std::sync::Arc::new(entries(&cst.0, &ids, &cst.1)));
+                }
                 None => {
                     let pre = preassigned.get(path).filter(|ids| ids.len() == cst.0.len());
                     changed.push((path.clone(), None, Some(cst), pre))
@@ -496,10 +590,11 @@ impl Repo {
             .map(|(ids, (_, _, _, pre))| pre.map_or(ids, |p| p.to_vec()))
             .collect();
         // Editor intents pin anchors to the ids they had at the parent.
-        if parent.is_some() && parent == self.head()? {
-            let known: std::collections::HashSet<NodeId> = parent_ids.values().flatten().map(|e| e.id).collect();
+        let intents = if parent.is_some() && parent == self.head()? { self.intents()? } else { Vec::new() };
+        if !intents.is_empty() {
+            let known: std::collections::HashSet<NodeId> = parent_ids.values().flat_map(|v| v.iter()).map(|e| e.id).collect();
             let mut pins = Vec::new();
-            for intent in self.intents()? {
+            for intent in intents {
                 if !known.contains(&intent.id) {
                     continue;
                 }
@@ -516,10 +611,10 @@ impl Repo {
         // Merges: anchors still new after matching the first parent may come
         // from the second one (same path) and keep their ids from there.
         if let (Some(p2), Some(_)) = (second, parent) {
-            let known: std::collections::HashSet<NodeId> = parent_ids.values().flatten().map(|e| e.id).collect();
+            let known: std::collections::HashSet<NodeId> = parent_ids.values().flat_map(|v| v.iter()).map(|e| e.id).collect();
             let ids2 = self.identities(&p2)?;
             let mut used: std::collections::HashSet<NodeId> = new_ids.iter().flatten().copied().collect();
-            used.extend(out.iter().flat_map(|f| f.anchors.iter().map(|e| e.id)));
+            used.extend(out.values().flat_map(|v| v.iter().map(|e| e.id)));
             for ((path, _, new, pre), ids) in changed.iter().zip(new_ids.iter_mut()) {
                 let (Some((tree, _)), None) = (new, pre) else { continue };
                 if ids.iter().all(|id| known.contains(id)) {
@@ -542,7 +637,7 @@ impl Repo {
         }
         for ((path, _, new, _), ids) in changed.iter().zip(&new_ids) {
             if let Some((tree, objects)) = new {
-                out.push(FileIdentities { path: path.clone(), anchors: entries(tree, ids, objects) });
+                out.insert(path.clone(), std::sync::Arc::new(entries(tree, ids, objects)));
             }
         }
         let mut edits = EditsObject::default();
@@ -565,20 +660,27 @@ impl Repo {
             }
             edits.files.sort_by(|a, b| a.path.cmp(&b.path));
         }
-        out.sort_by(|a, b| a.path.cmp(&b.path));
         // Changed anchors' node objects are stored as deltas against the
         // previous version of the same anchor when that is smaller.
+        // Only changed files can hold changed nodes (moves stay among them).
         if parent.is_some() {
-            let old: HashMap<NodeId, Hash> = parent_ids.values().flatten().map(|e| (e.id, e.object)).collect();
-            for f in &out {
-                for e in &f.anchors {
+            let old: HashMap<NodeId, Hash> = changed
+                .iter()
+                .filter_map(|(p, ..)| parent_ids.get(p))
+                .flat_map(|v| v.iter())
+                .map(|e| (e.id, e.object))
+                .collect();
+            for (p, ..) in &changed {
+                for e in out.get(p).map(|v| v.as_slice()).unwrap_or(&[]) {
                     if let Some(o) = old.get(&e.id).filter(|o| **o != e.object) {
                         self.store.rebase(&e.object, o, NODE_DELTA_MIN)?;
                     }
                 }
             }
         }
-        let new_map: IdentityMap = out.iter().map(|f| (f.path.clone(), f.anchors.clone())).collect();
+        let full = |m: &IdentityMap| -> Vec<FileIdentities> {
+            m.iter().map(|(p, v)| FileIdentities { path: p.clone(), anchors: v.as_ref().clone() }).collect()
+        };
         // A full checkpoint is stored as a pack delta against the previous
         // one (they differ little), keeping lookups bounded and packs small.
         let mut pack_base = None;
@@ -594,12 +696,12 @@ impl Repo {
                         cur = b;
                     }
                     pack_base = Some(cur);
-                    IdentityObject::Full { files: out }
+                    IdentityObject::Full { files: full(&out) }
                 }
             }
-            None => IdentityObject::Full { files: out },
+            None => IdentityObject::Full { files: full(&out) },
         };
-        Ok((self.store.put_with_base(&Object::Identities(obj), pack_base)?, edits, new_map))
+        Ok((self.store.put_with_base(&Object::Identities(obj), pack_base)?, edits, out))
     }
 
     /// Anchor tree and stored ids of `path` at `rev`, if they still line up.
@@ -639,7 +741,7 @@ impl Repo {
         let mut map = loop {
             match self.identity_object(&cur)? {
                 IdentityObject::Full { files } => {
-                    break files.into_iter().map(|f| (f.path, f.anchors)).collect::<IdentityMap>();
+                    break files.into_iter().map(|f| (f.path, std::sync::Arc::new(f.anchors))).collect::<IdentityMap>();
                 }
                 IdentityObject::Delta { base, files, .. } => {
                     if deltas.len() >= CHECKPOINT_INTERVAL as usize {
@@ -684,7 +786,15 @@ impl Repo {
 
     /// Structural diff from `from` to `to` (`None` = working copy).
     pub fn diff(&self, from: &Hash, to: Option<&Hash>) -> Result<Vec<FileDiff>> {
-        let old_files = self.file_hashes(from)?;
+        self.diff_paths(from, to, &[])
+    }
+
+    /// `diff` limited to `paths` (repo-relative files or directories; empty:
+    /// everything). Other files are not read or rendered.
+    pub fn diff_paths(&self, from: &Hash, to: Option<&Hash>, paths: &[String]) -> Result<Vec<FileDiff>> {
+        let wanted = |p: &str| path_matches(paths, p);
+        let mut old_files = self.file_hashes(from)?;
+        old_files.retain(|p, _| wanted(p));
         let old_ids = self.identities(from)?;
         let (new_files, new_ids) = match to {
             Some(t) => (Some(self.file_hashes(t)?), self.identities(t)?),
@@ -697,6 +807,9 @@ impl Repo {
             let cache = (self.head()? == Some(*from)).then(|| self.stat_cache());
             for (comps, abs) in self.walk_files()? {
                 let rel = comps.join("/");
+                if !wanted(&rel) {
+                    continue;
+                }
                 match cache.as_ref().and_then(|c| cache_lookup(c, &rel, &abs)) {
                     Some(CacheHit::Trusted(h)) if old_files.get(&rel) == Some(&h) => {
                         unchanged.insert(rel);
@@ -717,7 +830,7 @@ impl Repo {
             }
         }
         let paths: BTreeSet<String> = match &new_files {
-            Some(nf) => old_files.keys().chain(nf.keys()).cloned().collect(),
+            Some(nf) => old_files.keys().chain(nf.keys().filter(|p| wanted(p))).cloned().collect(),
             None => old_files.keys().chain(new_bytes.keys()).filter(|p| !unchanged.contains(*p)).cloned().collect(),
         };
         struct Side {
@@ -725,7 +838,7 @@ impl Repo {
             tree: Option<AnchorTree>,
             ids: Option<Vec<NodeId>>,
         }
-        let side = |path: &str, bytes: Option<Vec<u8>>, ids: &BTreeMap<String, Vec<AnchorEntry>>| {
+        let side = |path: &str, bytes: Option<Vec<u8>>, ids: &IdentityMap| {
             let tree = bytes.as_ref().and_then(|b| parse_anchors(path, b));
             let ids = tree.as_ref().and_then(|t| ids.get(path).and_then(|e| attach(t, e)));
             Side { bytes, tree, ids }
@@ -972,18 +1085,28 @@ impl Repo {
         }
         // Read files are parsed and stored in parallel.
         use rayon::prelude::*;
-        let done: Vec<(Hash, Option<CstAnchors>)> = todo
-            .par_iter()
-            .map(|(_, _, rel_str, bytes, _)| match carried.get(rel_str) {
-                Some((marked, hash)) if marked == bytes => {
-                    let view = render_view(&self.store, &crate::cst::file_object(&self.store, hash)?)?;
-                    let cst = self.try_cst(rel_str, &view).ok().flatten().map(|(_, c)| c);
-                    Ok((*hash, cst))
-                }
-                Some(_) if has_conflict_markers(bytes) => Err(Error::UnresolvedConflicts(rel_str.clone())),
-                _ => self.store_file_based(rel_str, bytes, parent_files.get(rel_str).copied()),
-            })
-            .collect::<Result<_>>()?;
+        let mut done: Vec<(Hash, Option<CstAnchors>)> = Vec::with_capacity(todo.len());
+        for chunk in todo.chunks(parse_chunk()) {
+            let part: Vec<(Hash, Option<CstAnchors>)> = chunk
+                .par_iter()
+                .map(|(_, _, rel_str, bytes, _)| match carried.get(rel_str) {
+                    Some((marked, hash)) if marked == bytes => {
+                        let view = render_view(&self.store, &crate::cst::file_object(&self.store, hash)?)?;
+                        let cst = self.try_cst(rel_str, &view).ok().flatten().map(|(_, c)| c);
+                        Ok((*hash, cst))
+                    }
+                    Some(_) if has_conflict_markers(bytes) => Err(Error::UnresolvedConflicts(rel_str.clone())),
+                    _ => {
+                        let (h, mut c) = self.store_file_based(rel_str, bytes, parent_files.get(rel_str).copied())?;
+                        if parent_files.is_empty() {
+                            slim(&mut c);
+                        }
+                        Ok((h, c))
+                    }
+                })
+                .collect::<Result<_>>()?;
+            done.extend(part);
+        }
         for ((comps, abs, rel_str, bytes, stat), (fh, cst)) in todo.into_iter().zip(done) {
             let exec = is_executable(&abs);
             let (name, parents) = comps.split_last().expect("non-empty path");
@@ -1152,6 +1275,17 @@ impl Repo {
         }
     }
 
+    /// Every change reachable from HEAD and the bookmarks (all parents),
+    /// newest first: by generation, then timestamp.
+    pub fn log_all(&self) -> Result<Vec<(Hash, ChangeObject)>> {
+        let mut out: Vec<(u32, Hash, ChangeObject)> = Vec::new();
+        for h in self.reachable()? {
+            out.push((self.generation(&h)?, h, self.change(&h)?));
+        }
+        out.sort_by(|a, b| b.0.cmp(&a.0).then(b.2.timestamp.cmp(&a.2.timestamp)).then(a.1 .0.cmp(&b.1 .0)));
+        Ok(out.into_iter().map(|(_, h, c)| (h, c)).collect())
+    }
+
     pub fn log(&self) -> Result<Vec<(Hash, ChangeObject)>> {
         let mut out = Vec::new();
         let mut cur = self.head()?;
@@ -1283,13 +1417,13 @@ mod tests {
 }
 
 #[cfg(unix)]
-fn is_executable(p: &Path) -> bool {
+pub(crate) fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(p).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }
 
 #[cfg(not(unix))]
-fn is_executable(_: &Path) -> bool {
+pub(crate) fn is_executable(_: &Path) -> bool {
     false
 }
 
