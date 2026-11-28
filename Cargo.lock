@@ -3744,6 +3744,7 @@ dependencies = [
  "nimt-store",
  "serde",
  "serde_json",
+ "similar",
  "streaming-iterator",
  "tempfile",
  "tree-sitter",

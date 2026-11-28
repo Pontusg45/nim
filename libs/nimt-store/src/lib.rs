@@ -1,6 +1,7 @@
 pub mod cst;
 pub mod edits;
 pub mod error;
+pub mod fmt;
 pub mod hash;
 pub mod history;
 pub mod identity;

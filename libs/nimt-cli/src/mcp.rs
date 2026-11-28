@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use nimt_code::edit::{self, InsertAt};
 use nimt_code::tools::{self, RefTarget, Root, SymbolIndex};
 use serde_json::{json, Value};
 
@@ -58,11 +59,122 @@ pub fn code_command() -> Command {
                 .arg(Arg::new("col").long("col").value_parser(clap::value_parser!(usize)))
                 .arg(max("Maximum results")),
         )
+        .subcommand(
+            Command::new("replace-symbol")
+                .about("Replace a declaration (its full span incl. doc comment/attributes)")
+                .arg(Arg::new("path").required(true))
+                .arg(Arg::new("name").required(true))
+                .arg(text_arg("new_text"))
+                .arg(stdin_arg())
+                .arg(dry()),
+        )
+        .subcommand(
+            Command::new("insert")
+                .about("Insert text after/before/inside a declaration")
+                .arg(Arg::new("path").required(true))
+                .arg(text_arg("text"))
+                .arg(stdin_arg())
+                .arg(Arg::new("after").long("after").conflicts_with_all(["before", "inside"]))
+                .arg(Arg::new("before").long("before").conflicts_with("inside"))
+                .arg(Arg::new("inside").long("inside"))
+                .arg(Arg::new("position").long("position").value_parser(["start", "end"]))
+                .arg(dry()),
+        )
+        .subcommand(
+            Command::new("delete-symbol")
+                .about("Delete a declaration with its doc comment")
+                .arg(Arg::new("path").required(true))
+                .arg(Arg::new("name").required(true))
+                .arg(dry()),
+        )
+        .subcommand(
+            Command::new("rename")
+                .about("Scope-aware in-file rename; reports other-file textual matches")
+                .arg(Arg::new("path").required(true))
+                .arg(Arg::new("name").required(true))
+                .arg(Arg::new("new_name").required(true))
+                .arg(dry()),
+        )
+        .subcommand(
+            Command::new("move-symbol")
+                .about("Move a declaration within a file (--after) or to another file")
+                .arg(Arg::new("path").required(true))
+                .arg(Arg::new("name").required(true))
+                .arg(Arg::new("to_path").long("to"))
+                .arg(Arg::new("after").long("after"))
+                .arg(dry()),
+        )
+        .subcommand(
+            Command::new("extract-function")
+                .about("Extract whole statements in a line range into a new function")
+                .arg(Arg::new("path").required(true))
+                .arg(Arg::new("start_line").required(true).value_parser(clap::value_parser!(usize)))
+                .arg(Arg::new("end_line").required(true).value_parser(clap::value_parser!(usize)))
+                .arg(Arg::new("name").required(true))
+                .arg(dry()),
+        )
+}
+
+fn dry() -> Arg {
+    Arg::new("dry_run").long("dry-run").action(ArgAction::SetTrue).help("Compute and show the result without writing")
+}
+
+fn text_arg(id: &'static str) -> Arg {
+    Arg::new(id).long("text").help("Text to write (or --stdin)")
+}
+
+fn stdin_arg() -> Arg {
+    Arg::new("stdin").long("stdin").action(ArgAction::SetTrue).help("Read the text from stdin")
+}
+
+const EDIT_NOTE: &str = " Prefer this over rewriting the whole file: it edits just this declaration, refuses (file untouched) if the result would not parse, and returns a compact diff plus the declaration's new line range. Set dry_run=true to preview.";
+
+fn edit_tools() -> Vec<Value> {
+    let dry = json!({"type": "boolean", "description": "Compute and return the result without writing (default false)"});
+    let path = json!({"type": "string", "description": "File, relative to the project root"});
+    let name = json!({"type": "string", "description": "Qualified dotted name, e.g. Cart.checkout; `name#LINE` picks among same-named declarations (a Rust struct and its impl)"});
+    let d = |s: &str| format!("{s}{EDIT_NOTE}");
+    vec![
+        json!({
+            "name": "replace_symbol",
+            "description": d("Replace one declaration with new_text. The replaced range is the declaration's FULL span: its doc comments, attributes and `export` prefix are part of it, so include them in new_text if they should stay. Indentation is adapted to the declaration's position."),
+            "inputSchema": {"type": "object", "properties": {"path": path, "name": name, "new_text": {"type": "string", "description": "Complete replacement declaration, incl. doc comment/attributes"}, "dry_run": dry}, "required": ["path", "name", "new_text"]}
+        }),
+        json!({
+            "name": "insert",
+            "description": d("Insert a declaration or statement relative to a named declaration: exactly one of `after`, `before`, or `inside` (into its class/impl/function body, at `position` end (default) or start). Indentation and blank-line conventions of the surroundings are matched; new_text needs no indentation."),
+            "inputSchema": {"type": "object", "properties": {
+                "path": path, "text": {"type": "string", "description": "Text to insert (one or more declarations/statements)"},
+                "after": name, "before": name, "inside": name,
+                "position": {"type": "string", "enum": ["start", "end"], "description": "With `inside`: where in the body (default end)"},
+                "dry_run": dry}, "required": ["path", "text"]}
+        }),
+        json!({
+            "name": "delete_symbol",
+            "description": d("Delete a declaration together with its doc comment, removing whole lines."),
+            "inputSchema": {"type": "object", "properties": {"path": path, "name": name, "dry_run": dry}, "required": ["path", "name"]}
+        }),
+        json!({
+            "name": "rename",
+            "description": d("Scope-aware rename of a declaration within its file (shadowed same-named locals are untouched). Same-named identifiers in OTHER files are returned in `textual_matches` and are NOT changed: review and edit them yourself."),
+            "inputSchema": {"type": "object", "properties": {"path": path, "name": name, "new_name": {"type": "string"}, "dry_run": dry}, "required": ["path", "name", "new_name"]}
+        }),
+        json!({
+            "name": "move_symbol",
+            "description": d("Move a declaration with its doc comment: within the file behind another declaration (`after`), or to `to_path` (after `after`, else appended; created if missing). In a nimt repo the move is recorded so the next commit keeps the declaration's history. Imports are not updated."),
+            "inputSchema": {"type": "object", "properties": {"path": path, "name": name, "to_path": {"type": "string", "description": "Destination file (same language)"}, "after": name, "dry_run": dry}, "required": ["path", "name"]}
+        }),
+        json!({
+            "name": "extract_function",
+            "description": d("Extract the statements fully covered by lines start_line..end_line into a new function `name`, replacing them with a call (parameters and return value inferred)."),
+            "inputSchema": {"type": "object", "properties": {"path": path, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}, "name": {"type": "string", "description": "New function name"}, "dry_run": dry}, "required": ["path", "start_line", "end_line", "name"]}
+        }),
+    ]
 }
 
 /// Tool descriptors for `tools/list`.
 fn tool_list() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "outline",
             "description": "Declaration tree (classes, functions, methods, structs, impls, ...) of a TypeScript/TSX/Rust file or of every such file under a directory, with start/end lines. Prefer this over reading a file or running ls/grep when you need to learn what a file or module contains. Set skeleton=true to also get each declaration's signature with bodies elided (`{ … }`): a compact API overview of a whole directory.",
@@ -128,7 +240,9 @@ fn tool_list() -> Value {
                 "required": ["path"]
             }
         }
-    ])
+    ]);
+    tools.as_array_mut().unwrap().extend(edit_tools());
+    tools
 }
 
 fn get_str<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
@@ -140,6 +254,10 @@ fn get_usize(a: &Value, k: &str) -> Result<Option<usize>> {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_u64().map(|n| Some(n as usize)).ok_or_else(|| anyhow!("argument `{k}` must be a non-negative integer")),
     }
+}
+
+fn dry_run(a: &Value) -> bool {
+    a.get("dry_run").and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn to_json<T: serde::Serialize>(r: Result<T, String>) -> Result<Value> {
@@ -168,6 +286,38 @@ fn call_tool(root: &Root, index: &mut SymbolIndex, name: &str, a: &Value) -> Res
                 _ => return Err(anyhow!("give `name`, or `line` and `col`")),
             };
             to_json(tools::references(root, get_str(a, "path")?, target, get_usize(a, "max_results")?.unwrap_or(100)))
+        }
+        "replace_symbol" => {
+            to_json(edit::replace_symbol(root, get_str(a, "path")?, get_str(a, "name")?, get_str(a, "new_text")?, dry_run(a)))
+        }
+        "insert" => {
+            let end = match a.get("position").and_then(Value::as_str) {
+                None | Some("end") => true,
+                Some("start") => false,
+                Some(o) => return Err(anyhow!("position must be \"start\" or \"end\", got `{o}`")),
+            };
+            let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
+            let at = match (s("after"), s("before"), s("inside")) {
+                (Some(n), None, None) => InsertAt::After(n),
+                (None, Some(n), None) => InsertAt::Before(n),
+                (None, None, Some(n)) => InsertAt::Inside(n, end),
+                _ => return Err(anyhow!("give exactly one of `after`, `before`, `inside`")),
+            };
+            to_json(edit::insert(root, get_str(a, "path")?, get_str(a, "text")?, at, dry_run(a)))
+        }
+        "delete_symbol" => to_json(edit::delete_symbol(root, get_str(a, "path")?, get_str(a, "name")?, dry_run(a))),
+        "rename" => to_json(edit::rename(root, get_str(a, "path")?, get_str(a, "name")?, get_str(a, "new_name")?, dry_run(a))),
+        "move_symbol" => to_json(edit::move_symbol(
+            root,
+            get_str(a, "path")?,
+            get_str(a, "name")?,
+            a.get("to_path").and_then(Value::as_str),
+            a.get("after").and_then(Value::as_str),
+            dry_run(a),
+        )),
+        "extract_function" => {
+            let line = |k: &str| get_usize(a, k)?.ok_or_else(|| anyhow!("missing integer argument `{k}`"));
+            to_json(edit::extract_function(root, get_str(a, "path")?, line("start_line")?, line("end_line")?, get_str(a, "name")?, dry_run(a)))
         }
         other => Err(anyhow!("unknown tool `{other}`")),
     }
@@ -244,12 +394,12 @@ pub fn run_code(m: &ArgMatches) -> Result<()> {
     let mut index = SymbolIndex::new(root.clone());
     let (tool, sub) = m.subcommand().expect("required");
     let mut a = serde_json::Map::new();
-    for key in ["path", "name", "query"] {
+    for key in ["path", "name", "query", "new_name", "to_path", "after", "before", "inside", "position", "text", "new_text"] {
         if let Ok(Some(v)) = sub.try_get_one::<String>(key) {
             a.insert(key.into(), json!(v));
         }
     }
-    for key in ["line", "col", "max_lines"] {
+    for key in ["line", "col", "max_lines", "start_line", "end_line"] {
         if let Ok(Some(v)) = sub.try_get_one::<usize>(key) {
             a.insert(key.into(), json!(v));
         }
@@ -260,10 +410,20 @@ pub fn run_code(m: &ArgMatches) -> Result<()> {
     if let Ok(Some(true)) = sub.try_get_one::<bool>("skeleton").map(|v| v.copied()) {
         a.insert("skeleton".into(), json!(true));
     }
+    for key in ["dry_run"] {
+        if let Ok(Some(true)) = sub.try_get_one::<bool>(key).map(|v| v.copied()) {
+            a.insert(key.into(), json!(true));
+        }
+    }
+    if let Ok(Some(true)) = sub.try_get_one::<bool>("stdin").map(|v| v.copied()) {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+        a.insert(if tool == "replace-symbol" { "new_text" } else { "text" }.into(), json!(s));
+    }
     let tool = match tool {
         "find" => "find_symbol",
         "refs" => "references",
-        t => t,
+        t => &t.replace('-', "_"),
     };
     let v = call_tool(&root, &mut index, tool, &Value::Object(a))?;
     let pretty = m.get_flag("pretty");

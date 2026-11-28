@@ -68,7 +68,7 @@ impl Root {
 
     /// Absolute path and `/`-separated relative path of `p` (relative to the
     /// root, or absolute inside it). Rejects anything escaping the root.
-    fn resolve(&self, p: &str) -> Res<(PathBuf, String)> {
+    pub(crate) fn resolve(&self, p: &str) -> Res<(PathBuf, String)> {
         let path = Path::new(p);
         let joined = if path.is_absolute() { path.to_path_buf() } else { self.dir.join(path) };
         let canon = joined.canonicalize().map_err(|_| format!("{p}: not found"))?;
@@ -79,14 +79,14 @@ impl Root {
         Ok((canon, if rel.is_empty() { ".".into() } else { rel }))
     }
 
-    fn read(&self, rel: &str) -> Res<(String, Language)> {
+    pub(crate) fn read(&self, rel: &str) -> Res<(String, Language)> {
         let abs = self.dir.join(rel);
         let lang = Language::detect(&abs).ok_or_else(|| format!("{rel}: unsupported file type (TypeScript, TSX, Rust only)"))?;
         let text = std::fs::read_to_string(&abs).map_err(|e| format!("{rel}: {e}"))?;
         Ok((text, lang))
     }
 
-    fn source_files(&self) -> Vec<String> {
+    pub(crate) fn source_files(&self) -> Vec<String> {
         list_files(&self.dir, FILE_CAP).into_iter().filter(|f| Language::detect(Path::new(f)).is_some()).collect()
     }
 }
@@ -95,29 +95,29 @@ impl Root {
 // Declarations
 
 #[derive(Debug, Clone)]
-struct Decl {
-    name: String,
-    qname: String,
-    kind: String,
-    start: usize,
-    end: usize,
-    /// Start of the body's opening brace, when the declaration has a body.
-    body: Option<usize>,
-    children: Vec<Decl>,
+pub(crate) struct Decl {
+    pub(crate) name: String,
+    pub(crate) qname: String,
+    pub(crate) kind: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// Byte range of the body, braces included, when the declaration has one.
+    pub(crate) body: Option<(usize, usize)>,
+    pub(crate) children: Vec<Decl>,
 }
 
-struct Lines {
-    starts: Vec<usize>,
+pub(crate) struct Lines {
+    pub(crate) starts: Vec<usize>,
 }
 
 impl Lines {
-    fn new(text: &str) -> Lines {
+    pub(crate) fn new(text: &str) -> Lines {
         let mut starts = vec![0];
         starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
         Lines { starts }
     }
     /// 1-based line of a byte offset.
-    fn line(&self, off: usize) -> usize {
+    pub(crate) fn line(&self, off: usize) -> usize {
         self.starts.partition_point(|&s| s <= off)
     }
     fn col(&self, off: usize) -> usize {
@@ -128,11 +128,11 @@ impl Lines {
     }
 }
 
-struct Parsed {
-    text: String,
-    lines: Lines,
-    tree: AnchorTree,
-    decls: Vec<Decl>,
+pub(crate) struct Parsed {
+    pub(crate) text: String,
+    pub(crate) lines: Lines,
+    pub(crate) tree: AnchorTree,
+    pub(crate) decls: Vec<Decl>,
 }
 
 struct Walker<'a> {
@@ -173,7 +173,7 @@ impl Walker<'_> {
             }
             let body = self.ast.children(a[i].node).find_map(|c| {
                 let n = &self.ast.nodes[c as usize];
-                self.ast.kind_str(n).filter(|k| BODY_KINDS.contains(k)).map(|_| n.span_start as usize)
+                self.ast.kind_str(n).filter(|k| BODY_KINDS.contains(k)).map(|_| (n.span_start as usize, n.span_end as usize))
             });
             let mut children = Vec::new();
             self.walk(&a[i].children, &qname, &a[i].kind, &mut children);
@@ -182,7 +182,7 @@ impl Walker<'_> {
     }
 }
 
-fn parse_file(text: String, lang: Language) -> Option<Parsed> {
+pub(crate) fn parse_file(text: String, lang: Language) -> Option<Parsed> {
     let ast = parse(&text, lang).ok()?;
     let tree = anchor_tree(&ast);
     let mut decls = Vec::new();
@@ -199,14 +199,14 @@ fn sort_decls(d: &mut [Decl]) {
     }
 }
 
-fn flatten<'a>(d: &'a [Decl], out: &mut Vec<&'a Decl>) {
+pub(crate) fn flatten<'a>(d: &'a [Decl], out: &mut Vec<&'a Decl>) {
     for x in d {
         out.push(x);
         flatten(&x.children, out);
     }
 }
 
-fn load(root: &Root, path: &str) -> Res<(String, Parsed)> {
+pub(crate) fn load(root: &Root, path: &str) -> Res<(String, Parsed)> {
     let (_, rel) = root.resolve(path)?;
     let (text, lang) = root.read(&rel)?;
     let p = parse_file(text, lang).ok_or_else(|| format!("{rel}: could not parse"))?;
@@ -256,7 +256,7 @@ fn code_start(p: &Parsed, d: &Decl) -> usize {
 fn signature(p: &Parsed, d: &Decl) -> String {
     let start = code_start(p, d);
     match d.body {
-        Some(b) if b > start => format!("{} {{ … }}", p.text[start..b].trim_end()),
+        Some((b, _)) if b > start => format!("{} {{ … }}", p.text[start..b].trim_end()),
         _ => {
             let t = &p.text[start..d.end];
             let first = t.lines().next().unwrap_or("");
@@ -265,7 +265,7 @@ fn signature(p: &Parsed, d: &Decl) -> String {
     }
 }
 
-fn end_line(p: &Parsed, d: &Decl) -> usize {
+pub(crate) fn end_line(p: &Parsed, d: &Decl) -> usize {
     p.lines.line(d.end.saturating_sub(1).max(d.start))
 }
 
@@ -351,7 +351,7 @@ pub struct SymbolResult {
     pub candidates: Vec<Candidate>,
 }
 
-fn find_decls<'a>(p: &'a Parsed, name: &str) -> Vec<&'a Decl> {
+pub(crate) fn find_decls<'a>(p: &'a Parsed, name: &str) -> Vec<&'a Decl> {
     let mut all = Vec::new();
     flatten(&p.decls, &mut all);
     let exact: Vec<&Decl> = all.iter().copied().filter(|d| d.qname == name).collect();
@@ -362,7 +362,7 @@ fn find_decls<'a>(p: &'a Parsed, name: &str) -> Vec<&'a Decl> {
     all.into_iter().filter(|d| d.qname.ends_with(&suffix)).collect()
 }
 
-fn candidate(p: &Parsed, d: &Decl) -> Candidate {
+pub(crate) fn candidate(p: &Parsed, d: &Decl) -> Candidate {
     Candidate { name: d.qname.clone(), kind: d.kind.clone(), start_line: p.lines.line(d.start), end_line: end_line(p, d) }
 }
 
@@ -580,11 +580,11 @@ pub struct RefsResult {
     pub truncated: bool,
 }
 
-fn is_ident(c: u8) -> bool {
+pub(crate) fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
 }
 
-fn word_matches(text: &str, word: &str) -> Vec<usize> {
+pub(crate) fn word_matches(text: &str, word: &str) -> Vec<usize> {
     let b = text.as_bytes();
     text.match_indices(word)
         .map(|(i, _)| i)
@@ -592,7 +592,7 @@ fn word_matches(text: &str, word: &str) -> Vec<usize> {
         .collect()
 }
 
-fn site(rel: &str, lines: &Lines, text: &str, off: usize, exact: bool) -> RefSite {
+pub(crate) fn site(rel: &str, lines: &Lines, text: &str, off: usize, exact: bool) -> RefSite {
     let l = lines.line(off);
     let s = lines.starts[l - 1];
     let e = lines.starts.get(l).copied().unwrap_or(text.len());

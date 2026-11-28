@@ -32,3 +32,4 @@ Review after slice 4 (one fix round), then final verification.
 ## Status
 (updated per slice)
 - Slice 2 done: `nimt-code::tools` (outline, symbol, find_symbol, context, references), `nimt mcp`, `nimt code`.
+- Slice 3 done: `nimt-code::edit` (replace_symbol, insert, delete_symbol, rename, move_symbol, extract_function), shared diff formatter `nimt_store::fmt`, MCP + `nimt code` wiring.

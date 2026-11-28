@@ -44,7 +44,7 @@ fn mcp_session_initialize_list_call() {
 
     let list = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).unwrap();
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["outline", "symbol", "find_symbol", "context", "references"]);
+    assert_eq!(names, ["outline", "symbol", "find_symbol", "context", "references", "replace_symbol", "insert", "delete_symbol", "rename", "move_symbol", "extract_function"]);
     for t in list["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
         assert!(t["description"].as_str().unwrap().len() > 40);
@@ -68,6 +68,24 @@ fn mcp_session_initialize_list_call() {
     let unknown = rpc(json!({"jsonrpc":"2.0","id":7,"method":"nope"})).unwrap();
     assert_eq!(unknown["error"]["code"], -32601);
 
+    let call = |id: u64, name: &str, args: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+    // Edit tool: dry run, refusal, then a real replace.
+    let new = "checkout(total: number): number {\n  return total * 2;\n}";
+    let dry = rpc(call(8, "replace_symbol", json!({"path":"cart.ts","name":"Cart.checkout","new_text":new,"dry_run":true}))).unwrap();
+    assert_eq!(dry["result"]["isError"], false);
+    let v: Value = serde_json::from_str(dry["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((v["changed"].clone(), v["dry_run"].clone()), (json!(false), json!(true)));
+    assert_eq!(std::fs::read_to_string(d.path().join("cart.ts")).unwrap(), TS);
+    let bad = rpc(call(9, "replace_symbol", json!({"path":"cart.ts","name":"Cart.checkout","new_text":"checkout( {"}))).unwrap();
+    assert_eq!(bad["result"]["isError"], true);
+    assert!(bad["result"]["content"][0]["text"].as_str().unwrap().contains("refused"));
+    assert_eq!(std::fs::read_to_string(d.path().join("cart.ts")).unwrap(), TS);
+    let ok = rpc(call(10, "replace_symbol", json!({"path":"cart.ts","name":"Cart.checkout","new_text":new}))).unwrap();
+    assert_eq!(ok["result"]["isError"], false);
+    let v: Value = serde_json::from_str(ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((v["changed"].clone(), v["start_line"].clone(), v["end_line"].clone()), (json!(true), json!(2), json!(4)));
+    assert!(std::fs::read_to_string(d.path().join("cart.ts")).unwrap().contains("return total * 2;"));
+
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
@@ -88,4 +106,23 @@ fn code_cli_mirrors_tools() {
     assert!(run(&["refs", "cart.ts", "total"])["references"].as_array().unwrap().len() >= 2);
     let o = Command::new(env!("CARGO_BIN_EXE_nimt")).args(["code", "--root", d.path().to_str().unwrap(), "symbol", "nope.ts", "x"]).output().unwrap();
     assert!(!o.status.success());
+}
+
+#[test]
+fn code_cli_edit_tools() {
+    let d = project();
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_nimt")).arg("code").args(["--root", d.path().to_str().unwrap()]).args(args).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    let v = run(&["rename", "cart.ts", "Cart.checkout", "pay", "--dry-run"]);
+    assert_eq!(v["changed"], false);
+    assert_eq!(std::fs::read_to_string(d.path().join("cart.ts")).unwrap(), TS);
+    run(&["rename", "cart.ts", "Cart.checkout", "pay"]);
+    run(&["insert", "cart.ts", "--inside", "Cart", "--position", "start", "--text", "n = 1;"]);
+    let t = std::fs::read_to_string(d.path().join("cart.ts")).unwrap();
+    assert!(t.contains("class Cart {\n  n = 1;\n\n  pay(total"), "{t}");
+    run(&["delete-symbol", "cart.ts", "Cart.pay"]);
+    assert!(!std::fs::read_to_string(d.path().join("cart.ts")).unwrap().contains("pay"));
 }

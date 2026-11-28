@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod edit;
 pub mod fuzzy;
 pub mod outline;
 pub mod refactor;

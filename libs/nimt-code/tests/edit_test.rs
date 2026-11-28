@@ -1,0 +1,208 @@
+use nimt_code::edit::*;
+use nimt_code::tools::Root;
+use std::fs;
+
+const TS: &str = "/** Adds. */
+export function add(a: number, b: number): number {
+  return a + b;
+}
+
+export class Cart {
+  items: number[] = [];
+
+  total(): number {
+    return add(1, 2);
+  }
+}
+";
+
+const RS: &str = "/// Doubles.
+fn double(x: i32) -> i32 {
+    x * 2
+}
+
+struct S;
+
+impl S {
+    fn run(&self) -> i32 {
+        double(2)
+    }
+}
+";
+
+fn proj(files: &[(&str, &str)]) -> (tempfile::TempDir, Root) {
+    let d = tempfile::tempdir().unwrap();
+    for (n, t) in files {
+        fs::write(d.path().join(n), t).unwrap();
+    }
+    let r = Root::exact(d.path()).unwrap();
+    (d, r)
+}
+
+fn read(d: &tempfile::TempDir, n: &str) -> String {
+    fs::read_to_string(d.path().join(n)).unwrap()
+}
+
+#[test]
+fn replace_symbol_ts_and_rust() {
+    let (d, r) = proj(&[("a.ts", TS), ("a.rs", RS)]);
+    let res = replace_symbol(&r, "a.ts", "Cart.total", "total(): number {\n  return 42;\n}", false).unwrap();
+    assert!(res.changed);
+    let t = read(&d, "a.ts");
+    assert!(t.contains("  total(): number {\n    return 42;\n  }\n}"), "{t}");
+    assert_eq!((res.start_line, res.end_line), (Some(9), Some(11)));
+    assert!(res.diff.contains("return 42"), "{}", res.diff);
+
+    // Doc comment is part of the span: replacing without it drops it.
+    replace_symbol(&r, "a.rs", "double", "/// Triples.\nfn double(x: i32) -> i32 {\n    x * 3\n}", false).unwrap();
+    let t = read(&d, "a.rs");
+    assert!(t.starts_with("/// Triples.\nfn double") && !t.contains("Doubles"), "{t}");
+    replace_symbol(&r, "a.rs", "double", "fn double(x: i32) -> i32 { x }", false).unwrap();
+    assert!(!read(&d, "a.rs").contains("Triples"));
+}
+
+#[test]
+fn refuses_syntax_breaking_replace() {
+    let (d, r) = proj(&[("a.ts", TS)]);
+    let e = replace_symbol(&r, "a.ts", "add", "export function add(a {", false).unwrap_err();
+    assert!(e.contains("refused"), "{e}");
+    assert_eq!(read(&d, "a.ts"), TS);
+}
+
+#[test]
+fn dry_run_leaves_file_unchanged() {
+    let (d, r) = proj(&[("a.ts", TS)]);
+    let res = delete_symbol(&r, "a.ts", "Cart.total", true).unwrap();
+    assert!(!res.changed && res.dry_run);
+    assert!(res.diff.contains("-  total()"), "{}", res.diff);
+    assert_eq!(read(&d, "a.ts"), TS);
+}
+
+#[test]
+fn insert_after_before_inside() {
+    let (d, r) = proj(&[("a.ts", TS), ("a.rs", RS)]);
+    insert(&r, "a.ts", "export function sub(a: number): number {\n  return -a;\n}", InsertAt::After("add".into()), false).unwrap();
+    let t = read(&d, "a.ts");
+    assert!(t.contains("}\n\nexport function sub(a: number): number {\n  return -a;\n}\n\nexport class Cart"), "{t}");
+
+    insert(&r, "a.ts", "reset(): void {\n  this.items = [];\n}", InsertAt::Inside("Cart".into(), true), false).unwrap();
+    let t = read(&d, "a.ts");
+    assert!(t.contains("  }\n\n  reset(): void {\n    this.items = [];\n  }\n}\n"), "{t}");
+    insert(&r, "a.ts", "id = 1;", InsertAt::Inside("Cart".into(), false), false).unwrap();
+    assert!(read(&d, "a.ts").contains("export class Cart {\n  id = 1;\n\n  items"), "{}", read(&d, "a.ts"));
+
+    let res = insert(&r, "a.rs", "/// Halves.\nfn half(x: i32) -> i32 {\n    x / 2\n}", InsertAt::Before("double".into()), false).unwrap();
+    let t = read(&d, "a.rs");
+    assert!(t.starts_with("/// Halves.\nfn half(x: i32) -> i32 {\n    x / 2\n}\n\n/// Doubles."), "{t}");
+    assert_eq!(res.start_line, Some(1));
+    insert(&r, "a.rs", "fn two(&self) -> i32 {\n    2\n}", InsertAt::After("S.run".into()), false).unwrap();
+    assert!(read(&d, "a.rs").contains("    }\n\n    fn two(&self) -> i32 {\n        2\n    }\n}"), "{}", read(&d, "a.rs"));
+    // Inside a function body (statement), no blank line.
+    insert(&r, "a.rs", "let y = 1;", InsertAt::Inside("double".into(), false), false).unwrap();
+    assert!(read(&d, "a.rs").contains("fn double(x: i32) -> i32 {\n    let y = 1;\n    x * 2\n}"), "{}", read(&d, "a.rs"));
+}
+
+#[test]
+fn insert_into_empty_body() {
+    let (d, r) = proj(&[("e.rs", "struct A;\n\nimpl A {}\n")]);
+    insert(&r, "e.rs", "fn f(&self) {}", InsertAt::Inside("A#3".into(), true), false).unwrap();
+    assert_eq!(read(&d, "e.rs"), "struct A;\n\nimpl A {\n    fn f(&self) {}\n}\n");
+    insert(&r, "e.rs", "fn g(&self) {}", InsertAt::Inside("A#3".into(), true), false).unwrap();
+    assert!(read(&d, "e.rs").contains("fn f(&self) {}\n    fn g(&self) {}\n}"), "{}", read(&d, "e.rs"));
+}
+
+#[test]
+fn delete_symbol_whole_lines() {
+    let (d, r) = proj(&[("a.ts", TS), ("a.rs", RS)]);
+    delete_symbol(&r, "a.ts", "add", false).unwrap();
+    assert!(read(&d, "a.ts").starts_with("export class Cart"), "{}", read(&d, "a.ts"));
+    delete_symbol(&r, "a.rs", "double", false).unwrap();
+    assert!(read(&d, "a.rs").starts_with("struct S;"), "{}", read(&d, "a.rs"));
+}
+
+#[test]
+fn rename_is_scope_aware_and_reports_other_files() {
+    let (d, r) = proj(&[
+        ("a.ts", "export function add(a: number): number {\n  const add = 1;\n  return a + add;\n}\nexport const x = add(2);\n"),
+        ("b.ts", "import { add } from './a';\nadd(1);\n"),
+    ]);
+    let res = rename(&r, "a.ts", "add", "plus", false).unwrap();
+    let t = read(&d, "a.ts");
+    assert!(t.contains("function plus(") && t.contains("const add = 1") && t.contains("a + add") && t.contains("= plus(2)"), "{t}");
+    assert_eq!(res.textual_matches.len(), 2);
+    assert!(res.textual_matches.iter().all(|m| m.path == "b.ts" && !m.exact));
+    assert_eq!(read(&d, "b.ts"), "import { add } from './a';\nadd(1);\n");
+    assert!(rename(&r, "a.ts", "plus", "1bad", false).is_err());
+}
+
+#[test]
+fn move_within_file_and_across_files_keeps_docs() {
+    let (d, r) = proj(&[("a.rs", RS), ("b.rs", "fn other() {}\n"), ("a.ts", TS), ("b.ts", "export const z = 1;\n")]);
+    move_symbol(&r, "a.rs", "double", None, Some("S#6"), false).unwrap();
+    let t = read(&d, "a.rs");
+    assert!(t.starts_with("struct S;\n\n/// Doubles.\nfn double"), "{t}");
+    // Across files: appended.
+    let res = move_symbol(&r, "a.rs", "double", Some("b.rs"), None, false).unwrap();
+    assert!(!read(&d, "a.rs").contains("double(x"));
+    assert_eq!(read(&d, "b.rs"), "fn other() {}\n\n/// Doubles.\nfn double(x: i32) -> i32 {\n    x * 2\n}\n");
+    assert_eq!(res.path, "b.rs");
+    assert_eq!(res.files, ["a.rs", "b.rs"]);
+    // A method cannot become a top-level statement: refused, nothing written.
+    let before = read(&d, "a.ts");
+    assert!(move_symbol(&r, "a.ts", "Cart.total", Some("b.ts"), Some("z"), false).unwrap_err().contains("refused"));
+    assert_eq!(read(&d, "a.ts"), before);
+    move_symbol(&r, "a.ts", "add", Some("b.ts"), Some("z"), false).unwrap();
+    let b = read(&d, "b.ts");
+    assert!(b.contains("export const z = 1;\n\n/** Adds. */\nexport function add(a: number, b: number): number {\n  return a + b;\n}\n"), "{b}");
+    // New destination file.
+    move_symbol(&r, "a.ts", "Cart", Some("new.ts"), None, false).unwrap();
+    assert!(read(&d, "new.ts").starts_with("export class Cart {"));
+}
+
+#[test]
+fn move_records_intent_in_nimt_repo() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("a.rs"), RS).unwrap();
+    fs::write(d.path().join("b.rs"), "fn other() {}\n").unwrap();
+    let repo = nimt_store::Repo::init(d.path()).unwrap();
+    repo.commit("init", "t").unwrap();
+    let r = Root::detect(Some(d.path())).unwrap();
+    let res = move_symbol(&r, "a.rs", "double", Some("b.rs"), None, true).unwrap();
+    assert_eq!(res.intent_recorded, None, "dry run records nothing");
+    assert!(repo.intents().unwrap().is_empty());
+    let res = move_symbol(&r, "a.rs", "double", Some("b.rs"), None, false).unwrap();
+    assert_eq!(res.intent_recorded, Some(true));
+    let intents = repo.intents().unwrap();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].path, "b.rs");
+    assert_eq!(res.diff_kind, "structural", "{}", res.diff);
+    assert!(res.diff.contains("double"), "{}", res.diff);
+    // Not in a repo: no intent field.
+    let (_d2, r2) = proj(&[("a.rs", RS), ("b.rs", "")]);
+    assert_eq!(move_symbol(&r2, "a.rs", "double", Some("b.rs"), None, false).unwrap().intent_recorded, None);
+}
+
+#[test]
+fn extract_function_by_lines() {
+    let src = "function f(a: number) {\n  const x = a + 1;\n  console.log(x);\n  return a;\n}\n";
+    let (d, r) = proj(&[("e.ts", src)]);
+    let res = extract_function(&r, "e.ts", 2, 3, "bump", false).unwrap();
+    let t = read(&d, "e.ts");
+    assert!(t.contains("function bump(") && t.contains("bump(a)"), "{t}");
+    assert!(res.start_line.is_some());
+    assert!(extract_function(&r, "e.ts", 1, 2, "z", true).is_err());
+}
+
+#[test]
+fn atomic_write_keeps_permissions() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, r) = proj(&[("a.ts", TS)]);
+        fs::set_permissions(d.path().join("a.ts"), fs::Permissions::from_mode(0o751)).unwrap();
+        delete_symbol(&r, "a.ts", "add", false).unwrap();
+        assert_eq!(fs::metadata(d.path().join("a.ts")).unwrap().permissions().mode() & 0o777, 0o751);
+        let leftovers: Vec<_> = fs::read_dir(d.path()).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(leftovers.len(), 1);
+    }
+}
