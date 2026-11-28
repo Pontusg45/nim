@@ -51,3 +51,11 @@ Branch: `t3/scale-phase-5`. Data model approved 2026-11-28. Benchmark repo:
   open; `pread` reads. `Store::gc` repacks loose + packs into one (no
   pruning); `nimt vcs gc`. Format 3; format 2 opens. Tiny-file commit, release
   build, including process start: 24 ms median (was ~35 ms).
+- Slice 2 done: `Repo::commit_files(parents, files, message, author,
+  timestamp, change_id)` with `FileInput::{Bytes, Stored(hash)}`, in one
+  batch, HEAD untouched; `write_change` shared with commit. Lazily taken files
+  (stored or stat-cached) copy the parent's identity entries when unchanged,
+  else are parsed on demand. Merges: anchors still new after the first-parent
+  match are matched (same path) against parent 2 and keep its ids. Working
+  copy: `.nimt/stat-cache` (mtime ns + size → file object), written after
+  each commit; entries modified within 2 s of the write are not trusted.
