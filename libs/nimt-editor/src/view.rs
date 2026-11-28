@@ -12,8 +12,15 @@ use crate::select::SelectionStack;
 use crate::commands::{delete_anchor, identifier_at, move_anchor, rename_all, rename_target, replace_ranges, CommandEdit, Direction};
 use crate::outline::{outline, outline_from};
 use crate::panels::{ConflictPanel, HistoryPanel, JumpTo, OutlinePanel, Resolve};
+use crate::changes_panel::ChangesPanel;
+use crate::find;
+use crate::selections::{self, MultiEdit, Selection, Selections};
+use crate::input::{one_line, typed_text};
+use crate::reload::{self, FileStamp, Reaction};
+use crate::status;
 use nimt_core::Language;
 use crate::buffer::Buffer;
+use crate::editing::{self, PairAction};
 use crate::gutter::{gutter_marks_with, GutterMark, HeadDoc, MarkKind};
 use std::sync::Arc;
 use crate::highlight::{BufferText, HighlightClass, HighlightSpan, Highlighter};
@@ -26,9 +33,38 @@ actions!(
         Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown, Home, End,
         Backspace, Delete, Enter, Tab, SelectAll, Copy, Cut, Paste, Undo, Redo, Save, Quit,
         ExpandSelection, ShrinkSelection, MoveNodeUp, MoveNodeDown, DeleteNode, StartRename,
-        CancelRename,
+        CancelRename, WordLeft, WordRight, SelectWordLeft, SelectWordRight, LineStart, LineEnd,
+        SelectLineStart, SelectLineEnd, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp,
+        PageDown, SelectPageUp, SelectPageDown, DeleteWordLeft, DeleteToLineStart, Dedent,
+        ToggleComment, Find, FindNext, FindPrev, FindEnter, FindEnterPrev, FindTab, FindBackspace,
+        FindClose, FindReplaceAll, FindToggleCase, FindPaste, AddNextOccurrence, SelectAllOccurrences,
+        AddCursorAbove, AddCursorBelow,
     ]
 );
+
+/// The file was written or reloaded: repo state (bookmark, HEAD, changes)
+/// may have moved.
+pub struct FileSynced;
+
+/// State of the cmd-f bar.
+#[derive(Default)]
+struct FindState {
+    query: String,
+    replace: String,
+    case_sensitive: bool,
+    /// The replace field has focus.
+    in_replace: bool,
+    matches: Vec<Range<usize>>,
+}
+
+/// What the workspace status bar shows about a tab.
+pub struct ViewStatus {
+    pub cursor: String,
+    pub language: &'static str,
+    pub indent: String,
+    pub conflicts: usize,
+    pub first_conflict: Option<usize>,
+}
 
 const LINE_HEIGHT: f32 = 20.;
 const FONT_SIZE: f32 = 14.;
@@ -49,6 +85,12 @@ struct RenameSession {
     end: usize,
     old_name: String,
     target: Option<(usize, String)>,
+}
+
+/// A double/triple-click selection that a drag extends by words or lines.
+struct DragUnit {
+    origin: Range<usize>,
+    line: bool,
 }
 
 /// Button labels of the unsaved-changes prompt, in `close_action` order.
@@ -85,9 +127,13 @@ pub struct EditorView {
     name: String,
     cursor: usize,
     anchor: usize,
+    /// The other selections of a multi-cursor session (cursor/anchor above
+    /// are the primary). Empty with a single cursor.
+    others: Vec<Selection>,
     goal_col: Option<usize>,
     marked_range: Option<Range<usize>>,
     is_selecting: bool,
+    drag_unit: Option<DragUnit>,
     highlighter: Option<Highlighter>,
     lang: Option<Language>,
     /// `Some` when the file is inside a repo (inner `None`: not in HEAD).
@@ -108,7 +154,48 @@ pub struct EditorView {
     prompting: bool,
     sel_stack: SelectionStack,
     rename: Option<RenameSession>,
+    find: Option<FindState>,
+    find_focus: FocusHandle,
+    /// (mtime, size) of the file when last read or written.
+    stamp: Option<FileStamp>,
+    /// `Some`: the file changed on disk while the buffer has unsaved edits
+    /// (the stamp the user is being asked about).
+    external: Option<FileStamp>,
+    changes: Option<Entity<ChangesPanel>>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl gpui::EventEmitter<FileSynced> for EditorView {}
+
+/// The edit typing `ch` makes at one selection of a multi-cursor session.
+fn plan_typed(b: &Buffer, sel: Selection, ch: char, single_quote: bool, smart: bool, unit: editing::IndentUnit) -> MultiEdit {
+    let plain = || MultiEdit::insert(sel.range(), &ch.to_string());
+    if !smart || !sel.is_empty() {
+        return plain();
+    }
+    let c = sel.head;
+    let next_b = b.next_boundary(c);
+    let prev = b.slice(b.prev_boundary(c)..c).chars().next();
+    let next = b.slice(c..next_b).chars().next();
+    match editing::pair_action(ch, prev, next, single_quote) {
+        // Re-type the char being stepped over: the caret lands after it.
+        PairAction::StepOver => MultiEdit::insert(c..next_b, &ch.to_string()),
+        PairAction::Insert(closer) => MultiEdit {
+            range: c..c,
+            text: format!("{ch}{closer}"),
+            anchor_rel: ch.len_utf8(),
+            cursor_rel: ch.len_utf8(),
+        },
+        PairAction::None => {
+            if ch == '}' {
+                let ls = b.line_start(c);
+                if let Some(ind) = editing::close_brace_indent(&b.slice(ls..c), unit) {
+                    return MultiEdit::insert(ls..c, &format!("{ind}}}"));
+                }
+            }
+            plain()
+        }
+    }
 }
 
 fn class_color(c: HighlightClass) -> u32 {
@@ -160,9 +247,11 @@ impl EditorView {
             name,
             cursor: 0,
             anchor: 0,
+            others: Vec::new(),
             goal_col: None,
             marked_range: None,
             is_selecting: false,
+            drag_unit: None,
             highlighter: lang.map(Highlighter::new),
             lang,
             head: head.map(|h| h.map(|t| Arc::new(HeadDoc::new(t)))),
@@ -178,6 +267,11 @@ impl EditorView {
             prompting: false,
             sel_stack: SelectionStack::default(),
             rename: None,
+            find: None,
+            find_focus: cx.focus_handle(),
+            stamp: FileStamp::of(&file),
+            external: None,
+            changes: None,
             _subscriptions: subs,
         };
         v.recompute();
@@ -339,12 +433,81 @@ impl EditorView {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
     }
 
+    /// Every selection, sorted and merged, with the primary marked.
+    fn sels(&self) -> Selections {
+        let mut v = self.others.clone();
+        v.push(Selection::new(self.anchor, self.cursor));
+        let p = v.len() - 1;
+        Selections::from_parts(v, p)
+    }
+
+    fn set_sels(&mut self, s: Selections) {
+        let p = s.primary();
+        self.anchor = p.anchor.min(self.buffer.len());
+        self.cursor = p.head.min(self.buffer.len());
+        let pi = s.primary_index();
+        self.others = s.all().iter().enumerate().filter(|(i, _)| *i != pi).map(|(_, x)| *x).collect();
+    }
+
+    fn is_multi(&self) -> bool {
+        !self.others.is_empty()
+    }
+
+    /// Merge selections that ran into each other (after a drag).
+    fn normalize_sels(&mut self) {
+        if self.is_multi() {
+            let s = self.sels();
+            self.set_sels(s);
+        }
+    }
+
+    /// Replace every selection by `f(buffer, selection, primary)`; movement
+    /// only (no text change).
+    fn map_sels(
+        &mut self,
+        keep_goal: bool,
+        extend: bool,
+        mut f: impl FnMut(&Buffer, Selection, bool) -> usize,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = self.sels();
+        let pi = cur.primary_index();
+        let buf = &self.buffer;
+        let next = cur.map_each(|i, s| {
+            let head = f(buf, s, i == pi);
+            if extend { Selection::new(s.anchor, head) } else { Selection::caret(head) }
+        });
+        self.buffer.break_undo_group();
+        self.set_sels(next);
+        if !keep_goal {
+            self.goal_col = None;
+        }
+        if !extend {
+            self.marked_range = None;
+        }
+        self.reveal();
+        self.cursor_moved(cx);
+        cx.notify();
+    }
+
+    /// Selections after a command that changes them (not the text).
+    fn put_sels(&mut self, s: Selections, cx: &mut Context<Self>) {
+        self.buffer.break_undo_group();
+        self.set_sels(s);
+        self.goal_col = None;
+        self.marked_range = None;
+        self.reveal();
+        self.cursor_moved(cx);
+        cx.notify();
+    }
+
     fn reveal(&mut self) {
         let (line, _) = self.buffer.line_col(self.cursor);
         self.scroll.scroll_to_item(line, ScrollStrategy::Top);
     }
 
     fn move_to(&mut self, offset: usize, keep_goal: bool, cx: &mut Context<Self>) {
+        self.others.clear();
         self.buffer.break_undo_group();
         self.cursor = offset;
         self.anchor = offset;
@@ -371,6 +534,7 @@ impl EditorView {
     /// Select `r` (anchor at the start, cursor at the end) without
     /// touching the structural-selection history.
     fn set_selection(&mut self, r: Range<usize>, cx: &mut Context<Self>) {
+        self.others.clear();
         self.buffer.break_undo_group();
         self.anchor = r.start;
         self.cursor = r.end;
@@ -435,8 +599,14 @@ impl EditorView {
         self.set_selection(r, cx);
     }
 
-    fn cancel_rename(&mut self, _: &CancelRename, _: &mut Window, _: &mut Context<Self>) {
+    fn cancel_rename(&mut self, _: &CancelRename, _: &mut Window, cx: &mut Context<Self>) {
         self.rename = None;
+        // Escape also drops the extra cursors.
+        if self.is_multi() {
+            self.others.clear();
+            self.anchor = self.cursor;
+            cx.notify();
+        }
     }
 
     /// Enter during a rename: rename the other occurrences to what the
@@ -484,6 +654,7 @@ impl EditorView {
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        self.others.clear();
         // A rename session only survives edits inside its occurrence.
         if let Some(r) = &mut self.rename {
             if range.start >= r.start && range.end <= r.end {
@@ -505,36 +676,40 @@ impl EditorView {
         self.anchor = self.cursor;
         self.goal_col = None;
         self.recompute();
+        self.refresh_matches();
         self.reveal();
         self.schedule_anchors(cx);
         cx.notify();
     }
 
     fn vertical(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        let (off, goal) = self.buffer.move_vertical(self.cursor, delta, self.goal_col);
-        self.goal_col = Some(goal);
-        if extend {
-            self.select_to(off, true, cx);
-        } else {
-            self.move_to(off, true, cx);
-        }
+        let goal = self.goal_col;
+        let mut new_goal = None;
+        self.map_sels(
+            true,
+            extend,
+            |b, s, primary| {
+                let (off, g) = b.move_vertical(s.head, delta, if primary { goal } else { None });
+                if primary {
+                    new_goal = Some(g);
+                }
+                off
+            },
+            cx,
+        );
+        self.goal_col = new_goal;
+    }
+
+    /// Move (or extend) every selection's head with `f`.
+    fn mv(&mut self, extend: bool, f: impl Fn(&Buffer, usize) -> usize, cx: &mut Context<Self>) {
+        self.map_sels(false, extend, |b, s, _| f(b, s.head), cx);
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
-        let sel = self.selection();
-        if sel.is_empty() {
-            self.move_to(self.buffer.prev_boundary(self.cursor), false, cx);
-        } else {
-            self.move_to(sel.start, false, cx);
-        }
+        self.map_sels(false, false, |b, s, _| if s.is_empty() { b.prev_boundary(s.head) } else { s.start() }, cx);
     }
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
-        let sel = self.selection();
-        if sel.is_empty() {
-            self.move_to(self.buffer.next_boundary(self.cursor), false, cx);
-        } else {
-            self.move_to(sel.end, false, cx);
-        }
+        self.map_sels(false, false, |b, s, _| if s.is_empty() { b.next_boundary(s.head) } else { s.end() }, cx);
     }
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
         self.vertical(-1, false, cx);
@@ -543,10 +718,10 @@ impl EditorView {
         self.vertical(1, false, cx);
     }
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.buffer.prev_boundary(self.cursor), false, cx);
+        self.mv(true, |b, h| b.prev_boundary(h), cx);
     }
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.buffer.next_boundary(self.cursor), false, cx);
+        self.mv(true, |b, h| b.next_boundary(h), cx);
     }
     fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
         self.vertical(-1, true, cx);
@@ -555,35 +730,238 @@ impl EditorView {
         self.vertical(1, true, cx);
     }
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        let (line, _) = self.buffer.line_col(self.cursor);
-        self.move_to(self.buffer.offset_at(line, 0), false, cx);
+        self.mv(false, |b, h| b.line_start(h), cx);
     }
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        let (line, _) = self.buffer.line_col(self.cursor);
-        self.move_to(self.buffer.offset_at(line, usize::MAX), false, cx);
+        self.mv(false, |b, h| b.line_end(h), cx);
+    }
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(false, |b, h| b.word_left(h), cx);
+    }
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(false, |b, h| b.word_right(h), cx);
+    }
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(true, |b, h| b.word_left(h), cx);
+    }
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(true, |b, h| b.word_right(h), cx);
+    }
+    fn line_start(&mut self, _: &LineStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(false, |b, h| b.smart_line_start(h), cx);
+    }
+    fn line_end(&mut self, _: &LineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(false, |b, h| b.line_end(h), cx);
+    }
+    fn select_line_start(&mut self, _: &SelectLineStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(true, |b, h| b.smart_line_start(h), cx);
+    }
+    fn select_line_end(&mut self, _: &SelectLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(true, |b, h| b.line_end(h), cx);
+    }
+    fn doc_start(&mut self, _: &DocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(false, |_, _| 0, cx);
+    }
+    fn doc_end(&mut self, _: &DocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(false, |b, _| b.len(), cx);
+    }
+    fn select_doc_start(&mut self, _: &SelectDocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(true, |_, _| 0, cx);
+    }
+    fn select_doc_end(&mut self, _: &SelectDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.mv(true, |b, _| b.len(), cx);
+    }
+    /// Lines per page: the viewport height from the last layout.
+    fn page_lines(&self) -> isize {
+        let size = self.scroll.0.borrow().last_item_size.map(|s| s.item.height / px(LINE_HEIGHT));
+        size.map_or(30, |n| (n as isize - 1).max(1))
+    }
+    fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(-self.page_lines(), false, cx);
+    }
+    fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(self.page_lines(), false, cx);
+    }
+    fn select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(-self.page_lines(), true, cx);
+    }
+    fn select_page_down(&mut self, _: &SelectPageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(self.page_lines(), true, cx);
     }
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.others.clear();
         self.anchor = 0;
         self.select_to(self.buffer.len(), false, cx);
     }
 
-    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
-        let mut sel = self.selection();
-        if sel.is_empty() {
-            sel = self.buffer.prev_boundary(self.cursor)..self.cursor;
+    // ---- multi-cursor commands ----
+
+    /// The primary's text, or the word under it (selecting that word first).
+    /// None when there is nothing to search for.
+    fn needle(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let sels = self.sels();
+        let p = sels.primary();
+        if !p.is_empty() {
+            return Some(self.buffer.slice(p.range()));
         }
-        if !sel.is_empty() {
-            self.edit(sel, "", cx);
+        let w = self.buffer.word_at(p.head);
+        if w.is_empty() || !self.buffer.slice(w.clone()).chars().any(editing::is_word_char) {
+            return None;
+        }
+        let pi = sels.primary_index();
+        let next = sels.map_each(|i, s| if i == pi { Selection::new(w.start, w.end) } else { s });
+        self.put_sels(next, cx);
+        None
+    }
+
+    fn add_next_occurrence(&mut self, _: &AddNextOccurrence, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(needle) = self.needle(cx) else { return };
+        let matches = find::find_all(&self.buffer.text(), &needle, true);
+        let sels = self.sels();
+        if let Some(r) = selections::next_occurrence(&matches, &sels) {
+            self.put_sels(sels.add(Selection::new(r.start, r.end)), cx);
         }
     }
+
+    fn select_all_occurrences(&mut self, _: &SelectAllOccurrences, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(needle) = self.needle(cx) else { return };
+        let matches = find::find_all(&self.buffer.text(), &needle, true);
+        if let Some(s) = selections::select_occurrences(&matches, &self.selection()) {
+            self.put_sels(s, cx);
+        }
+    }
+
+    fn add_cursor_vertical(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let (off, goal) = self.buffer.move_vertical(self.cursor, delta, self.goal_col);
+        if self.buffer.line_col(off).0 == self.buffer.line_col(self.cursor).0 {
+            return;
+        }
+        let sels = self.sels().add(Selection::caret(off));
+        self.put_sels(sels, cx);
+        self.goal_col = Some(goal);
+    }
+    fn add_cursor_above(&mut self, _: &AddCursorAbove, _: &mut Window, cx: &mut Context<Self>) {
+        self.add_cursor_vertical(-1, cx);
+    }
+    fn add_cursor_below(&mut self, _: &AddCursorBelow, _: &mut Window, cx: &mut Context<Self>) {
+        self.add_cursor_vertical(1, cx);
+    }
+
+    // ---- multi-selection editing ----
+
+    /// One edit per selection (ascending), plus the primary's index.
+    fn plan_each(&self, mut f: impl FnMut(&Buffer, Selection) -> MultiEdit) -> (Vec<MultiEdit>, usize) {
+        let s = self.sels();
+        (s.all().iter().map(|sel| f(&self.buffer, *sel)).collect(), s.primary_index())
+    }
+
+    fn edit_each(&mut self, f: impl FnMut(&Buffer, Selection) -> MultiEdit, cx: &mut Context<Self>) {
+        let (edits, primary) = self.plan_each(f);
+        self.edit_multi(edits, primary, cx);
+    }
+
+    /// `edit_multi` for edits whose order may differ from the selections'
+    /// (the primary's range was replaced): sorts them, tracking the primary.
+    fn edit_multi_unordered(&mut self, edits: Vec<MultiEdit>, primary: usize, cx: &mut Context<Self>) {
+        let mut tagged: Vec<(MultiEdit, bool)> = edits.into_iter().enumerate().map(|(i, e)| (e, i == primary)).collect();
+        tagged.sort_by_key(|(e, _)| (e.range.start, e.range.end));
+        let pi = tagged.iter().position(|(_, p)| *p).unwrap_or(0);
+        self.edit_multi(tagged.into_iter().map(|(e, _)| e).collect(), pi, cx);
+    }
+
+    /// Apply one edit per selection as a single undo step and put the
+    /// selections where the edits say. With one edit this is exactly `edit`.
+    fn edit_multi(&mut self, mut edits: Vec<MultiEdit>, primary: usize, cx: &mut Context<Self>) {
+        if edits.len() == 1 {
+            let e = edits.remove(0);
+            if e.range.is_empty() && e.text.is_empty() {
+                return;
+            }
+            self.edit(e.range.clone(), &e.text, cx);
+            let len = self.buffer.len();
+            self.anchor = (e.range.start + e.anchor_rel).min(len);
+            self.cursor = (e.range.start + e.cursor_rel).min(len);
+            self.cursor_moved(cx);
+            return;
+        }
+        selections::clamp_overlaps(&mut edits);
+        let finals = selections::final_selections(&edits);
+        let real: Vec<(Range<usize>, String)> = edits
+            .iter()
+            .filter(|e| self.buffer.slice(e.range.clone()) != e.text)
+            .map(|e| (e.range.clone(), e.text.clone()))
+            .collect();
+        let next = Selections::from_parts(finals, primary);
+        if real.is_empty() {
+            self.put_sels(next, cx);
+            return;
+        }
+        self.rename = None;
+        self.marked_range = None;
+        if let Some(syntax) = &mut self.syntax {
+            for (r, text) in real.iter().rev() {
+                syntax.edit_points(r.clone(), text, self.buffer.point(r.start), self.buffer.point(r.end));
+            }
+        }
+        self.buffer.replace_many(&real);
+        self.set_sels(next);
+        self.goal_col = None;
+        self.recompute();
+        self.refresh_matches();
+        self.reveal();
+        self.schedule_anchors(cx);
+        self.cursor_moved(cx);
+        cx.notify();
+    }
+
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        let pairs = self.rename.is_none();
+        self.edit_each(
+            |b, s| {
+                let mut r = s.range();
+                if r.is_empty() {
+                    let prev = b.prev_boundary(s.head);
+                    let next = b.next_boundary(s.head);
+                    r = prev..s.head;
+                    if pairs && prev < s.head && next > s.head {
+                        let p = b.slice(prev..s.head).chars().next();
+                        let n = b.slice(s.head..next).chars().next();
+                        if editing::is_empty_pair(p, n) {
+                            r = prev..next;
+                        }
+                    }
+                }
+                MultiEdit::insert(r, "")
+            },
+            cx,
+        );
+    }
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit_each(
+            |b, s| MultiEdit::insert(if s.is_empty() { b.word_left(s.head)..s.head } else { s.range() }, ""),
+            cx,
+        );
+    }
+    fn delete_to_line_start(&mut self, _: &DeleteToLineStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit_each(
+            |b, s| {
+                let r = if s.is_empty() {
+                    let ls = b.line_start(s.head);
+                    let from = if ls == s.head { b.prev_boundary(s.head) } else { ls };
+                    from..s.head
+                } else {
+                    s.range()
+                };
+                MultiEdit::insert(r, "")
+            },
+            cx,
+        );
+    }
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
-        let mut sel = self.selection();
-        if sel.is_empty() {
-            sel = self.cursor..self.buffer.next_boundary(self.cursor);
-        }
-        if !sel.is_empty() {
-            self.edit(sel, "", cx);
-        }
+        self.edit_each(
+            |b, s| MultiEdit::insert(if s.is_empty() { s.head..b.next_boundary(s.head) } else { s.range() }, ""),
+            cx,
+        );
     }
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
         let in_rename = self.rename.as_ref().is_some_and(|r| (r.start..=r.end).contains(&self.cursor));
@@ -591,15 +969,152 @@ impl EditorView {
             return self.finish_rename(cx);
         }
         self.rename = None;
-        self.edit(self.selection(), "\n", cx);
+        self.edit_each(
+            |b, s| {
+                let sel = s.range();
+                let ls = b.line_start(sel.start);
+                let prefix = b.slice(ls..sel.start);
+                let next_end = b.next_boundary(sel.end);
+                let next = b.slice(sel.end..next_end).chars().next();
+                let (ins, rel) = editing::enter_insert(&prefix, next, b.indent_unit());
+                MultiEdit { range: sel, text: ins, anchor_rel: rel, cursor_rel: rel }
+            },
+            cx,
+        );
     }
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
-        self.edit(self.selection(), "  ", cx);
+        let unit = self.buffer.indent_unit();
+        let multiline = |b: &Buffer, s: &Selection| !s.is_empty() && b.slice(s.range()).contains('\n');
+        let sels = self.sels();
+        if !sels.all().iter().any(|s| multiline(&self.buffer, s)) {
+            return self.edit_each(
+                |b, s| {
+                    let ls = b.line_start(s.start());
+                    MultiEdit::insert(s.range(), &editing::tab_insert(&b.slice(ls..s.start()), unit))
+                },
+                cx,
+            );
+        }
+        let flags: Vec<bool> = sels.all().iter().map(|s| multiline(&self.buffer, s)).collect();
+        let tabs: Vec<String> = sels
+            .all()
+            .iter()
+            .map(|s| editing::tab_insert(&self.buffer.slice(self.buffer.line_start(s.start())..s.start()), unit))
+            .collect();
+        self.line_edit_each(
+            |text, i, s| {
+                if flags[i] {
+                    editing::indent_lines(text, s.anchor, s.head, unit)
+                } else {
+                    let p = s.start() + tabs[i].len();
+                    Some(editing::TextEdit { range: s.range(), text: tabs[i].clone(), anchor: p, cursor: p })
+                }
+            },
+            cx,
+        );
+    }
+    fn dedent(&mut self, _: &Dedent, _: &mut Window, cx: &mut Context<Self>) {
+        let unit = self.buffer.indent_unit();
+        self.line_edit_each(|text, _, s| editing::dedent_lines(text, s.anchor, s.head, unit), cx);
+    }
+    fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
+        if self.lang.is_none() {
+            return;
+        }
+        self.line_edit_each(|text, _, s| editing::toggle_comment(text, s.anchor, s.head, "//"), cx);
     }
 
+    /// A line-oriented edit per selection (called in selection order), as
+    /// one undo record. Selections sharing a line would collide, so then
+    /// only the primary is edited.
+    fn line_edit_each(&mut self, mut f: impl FnMut(&str, usize, Selection) -> Option<editing::TextEdit>, cx: &mut Context<Self>) {
+        let text = self.buffer.text();
+        let sels = self.sels();
+        let tes: Vec<Option<editing::TextEdit>> = sels.all().iter().enumerate().map(|(i, s)| f(&text, i, *s)).collect();
+        if tes.iter().all(Option::is_none) {
+            return;
+        }
+        let edits: Vec<MultiEdit> = sels
+            .all()
+            .iter()
+            .zip(tes)
+            .map(|(s, te)| match te {
+                Some(te) => MultiEdit {
+                    anchor_rel: te.anchor.saturating_sub(te.range.start),
+                    cursor_rel: te.cursor.saturating_sub(te.range.start),
+                    range: te.range,
+                    text: te.text,
+                },
+                None => MultiEdit::keep(*s, &text[s.range()]),
+            })
+            .collect();
+        let primary = sels.primary_index();
+        if edits.len() > 1 && selections::overlapping(&edits) {
+            let only = edits.into_iter().nth(primary).unwrap();
+            self.set_sels(Selections::single(sels.primary()));
+            self.buffer.break_undo_group();
+            self.edit_multi(vec![only], 0, cx);
+            self.buffer.break_undo_group();
+            return;
+        }
+        self.buffer.break_undo_group();
+        self.edit_multi(edits, primary, cx);
+        self.buffer.break_undo_group();
+    }
+
+    /// Auto-closing pairs and `}` dedent for one typed character. True when
+    /// handled.
+    fn typed_char(&mut self, ch: char, cx: &mut Context<Self>) -> bool {
+        let single = self.lang != Some(Language::Rust);
+        let unit = self.buffer.indent_unit();
+        if self.is_multi() {
+            let (smart, primary) = self.plan_each(|b, s| plan_typed(b, s, ch, single, true, unit));
+            let (edits, primary) =
+                if selections::overlapping(&smart) { self.plan_each(|_, s| MultiEdit::insert(s.range(), &ch.to_string())) } else { (smart, primary) };
+            self.edit_multi(edits, primary, cx);
+            return true;
+        }
+        if !self.selection().is_empty() {
+            return false;
+        }
+        let c = self.cursor;
+        let prev = self.buffer.slice(self.buffer.prev_boundary(c)..c).chars().next();
+        let next = self.buffer.slice(c..self.buffer.next_boundary(c)).chars().next();
+        match editing::pair_action(ch, prev, next, single) {
+            PairAction::StepOver => {
+                self.map_sels(false, false, |b, s, _| b.next_boundary(s.head), cx);
+                true
+            }
+            PairAction::Insert(closer) => {
+                let s = format!("{ch}{closer}");
+                self.edit_multi(
+                    vec![MultiEdit { range: c..c, text: s, anchor_rel: ch.len_utf8(), cursor_rel: ch.len_utf8() }],
+                    0,
+                    cx,
+                );
+                true
+            }
+            PairAction::None => {
+                if ch != '}' {
+                    return false;
+                }
+                let ls = self.buffer.line_start(c);
+                let before = self.buffer.slice(ls..c);
+                let Some(ind) = editing::close_brace_indent(&before, self.buffer.indent_unit()) else {
+                    return false;
+                };
+                let s = format!("{ind}}}");
+                self.edit(ls..c, &s, cx);
+                true
+            }
+        }
+    }
+
+    /// The non-empty selections' text, one per line.
     fn selected_text(&self) -> Option<String> {
-        let sel = self.selection();
-        (!sel.is_empty()).then(|| self.buffer.slice(sel))
+        let parts: Vec<String> =
+            self.sels().all().iter().filter(|s| !s.is_empty()).map(|s| self.buffer.slice(s.range())).collect();
+        (!parts.is_empty()).then(|| parts.join("\n"))
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.selected_text() {
@@ -609,36 +1124,42 @@ impl EditorView {
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(t));
-            self.edit(self.selection(), "", cx);
+            self.edit_each(|_, s| MultiEdit::insert(s.range(), ""), cx);
         }
     }
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            let parts = selections::distribute(&t, self.sels().len());
+            let mut parts = parts.into_iter();
             self.buffer.break_undo_group();
-            self.edit(self.selection(), &t, cx);
+            self.edit_each(|_, s| MultiEdit::insert(s.range(), &parts.next().unwrap_or_default()), cx);
             self.buffer.break_undo_group();
         }
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(off) = self.buffer.undo() {
-            self.after_history(off, cx);
+        if let Some(offs) = self.buffer.undo_all() {
+            self.after_history(offs, cx);
         }
     }
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(off) = self.buffer.redo() {
-            self.after_history(off, cx);
+        if let Some(offs) = self.buffer.redo_all() {
+            self.after_history(offs, cx);
         }
     }
-    fn after_history(&mut self, off: usize, cx: &mut Context<Self>) {
-        self.cursor = off.min(self.buffer.len());
-        self.anchor = self.cursor;
+    /// One caret per edit of the undone/redone record (the last is primary).
+    fn after_history(&mut self, offs: Vec<usize>, cx: &mut Context<Self>) {
+        let len = self.buffer.len();
+        let carets: Vec<Selection> = offs.iter().map(|o| Selection::caret((*o).min(len))).collect();
+        let last = carets.len().saturating_sub(1);
+        self.set_sels(Selections::from_parts(carets, last));
         self.goal_col = None;
         // Undo/redo ranges are not tracked: parse from scratch.
         if let Some(syntax) = &mut self.syntax {
             syntax.reset();
         }
         self.recompute();
+        self.refresh_matches();
         self.reveal();
         self.schedule_anchors(cx);
         cx.notify();
@@ -650,11 +1171,24 @@ impl EditorView {
 
     /// Write the buffer to disk; false (and a message) on failure.
     fn save_now(&mut self, cx: &mut Context<Self>) -> bool {
+        // Never overwrite a newer file the user has not seen: ask first.
+        if let Some(path) = self.buffer.path() {
+            let now = FileStamp::of(path);
+            if reload::save_blocked(self.stamp, now) {
+                self.external = now;
+                eprintln!("nimt-editor: {} changed on disk; save refused until reload / keep mine", self.name);
+                cx.notify();
+                return false;
+            }
+        }
         let ok = match self.buffer.save() {
             Ok(()) => {
                 self.recompute();
+                self.stamp = self.buffer.path().and_then(FileStamp::of);
+                self.external = None;
                 let text = self.buffer.text();
                 self.history.update(cx, |p, cx| p.invalidate(&text, cx));
+                cx.emit(FileSynced);
                 true
             }
             Err(e) => {
@@ -736,6 +1270,273 @@ impl EditorView {
         &self.name
     }
 
+    // ---- find / replace ----
+
+    fn refresh_matches(&mut self) {
+        if self.find.is_none() {
+            return;
+        }
+        let text = self.buffer.text();
+        if let Some(f) = &mut self.find {
+            f.matches = find::find_all(&text, &f.query, f.case_sensitive);
+        }
+    }
+
+    /// Select the match after (`forward`) or before the selection.
+    fn find_jump(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let from = if forward { sel.end } else { sel.start };
+        let Some(f) = &self.find else { return };
+        if let Some(ix) = find::step(&f.matches, from, forward) {
+            let r = f.matches[ix].clone();
+            self.set_selection(r, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let seed = (!sel.is_empty()).then(|| self.buffer.slice(sel.clone())).filter(|t| !t.contains('\n'));
+        let f = self.find.get_or_insert_with(FindState::default);
+        if let Some(t) = seed {
+            f.query = t;
+        }
+        f.in_replace = false;
+        self.refresh_matches();
+        // Start the search at the selection's start so an exact match stays.
+        let start = self.selection().start;
+        if let Some(f) = &self.find {
+            if let Some(ix) = find::step(&f.matches, start, true) {
+                let r = f.matches[ix].clone();
+                self.set_selection(r, cx);
+            }
+        }
+        window.focus(&self.find_focus);
+        cx.notify();
+    }
+
+    fn close_find(&mut self, _: &FindClose, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_jump(true, cx);
+    }
+    fn find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_jump(false, cx);
+    }
+    fn find_enter_prev(&mut self, _: &FindEnterPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_jump(false, cx);
+    }
+    fn find_tab(&mut self, _: &FindTab, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = &mut self.find {
+            f.in_replace = !f.in_replace;
+            cx.notify();
+        }
+    }
+    fn find_enter(&mut self, _: &FindEnter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.find.as_ref().is_some_and(|f| f.in_replace) {
+            self.replace_one(cx);
+        } else {
+            self.find_jump(true, cx);
+        }
+    }
+    fn find_toggle_case(&mut self, _: &FindToggleCase, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_case(cx);
+    }
+    fn toggle_case(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = &mut self.find {
+            f.case_sensitive = !f.case_sensitive;
+        }
+        self.query_changed(cx);
+    }
+
+    /// The query changed: recompute matches and keep/select the nearest one.
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_matches();
+        let start = self.selection().start;
+        let Some(f) = &self.find else { return };
+        if let Some(ix) = find::step(&f.matches, start, true) {
+            let r = f.matches[ix].clone();
+            self.set_selection(r, cx);
+        }
+        cx.notify();
+    }
+
+    fn find_input(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(f) = &mut self.find else { return };
+        if f.in_replace {
+            f.replace.push_str(text);
+            cx.notify();
+        } else {
+            f.query.push_str(text);
+            self.query_changed(cx);
+        }
+    }
+    fn find_key(&mut self, e: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = typed_text(e) {
+            self.find_input(t, cx);
+        }
+    }
+    fn find_backspace(&mut self, _: &FindBackspace, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(f) = &mut self.find else { return };
+        if f.in_replace {
+            f.replace.pop();
+            cx.notify();
+        } else {
+            f.query.pop();
+            self.query_changed(cx);
+        }
+    }
+    fn find_paste(&mut self, _: &FindPaste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            self.find_input(&one_line(&t), cx);
+        }
+    }
+
+    /// Replace the selected match (when the selection is one), then move on.
+    fn replace_one(&mut self, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let Some(f) = &self.find else { return };
+        if find::current(&f.matches, &sel).is_some() {
+            let with = f.replace.clone();
+            self.buffer.break_undo_group();
+            self.edit(sel, &with, cx);
+            self.buffer.break_undo_group();
+        }
+        self.find_jump(true, cx);
+    }
+
+    fn replace_all(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = &self.find else { return };
+        let text = self.buffer.text();
+        let Some((range, new)) = find::replace_all_edit(&text, &f.matches, &f.replace) else { return };
+        // One buffer replace: a single undo record.
+        self.buffer.break_undo_group();
+        self.edit(range.clone(), &new, cx);
+        self.buffer.break_undo_group();
+        self.anchor = range.start;
+        self.cursor = range.start;
+        self.cursor_moved(cx);
+    }
+    fn find_replace_all(&mut self, _: &FindReplaceAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.replace_all(cx);
+    }
+
+    // ---- navigation and status for the workspace ----
+
+    pub fn goto_line_col(&mut self, line: usize, col: Option<usize>, cx: &mut Context<Self>) {
+        let l = line.saturating_sub(1).min(self.buffer.line_count().saturating_sub(1));
+        let off = self.buffer.offset_at(l, col.map_or(0, |c| c.saturating_sub(1)));
+        self.move_to(off, false, cx);
+    }
+
+    pub fn goto_offset(&mut self, off: usize, cx: &mut Context<Self>) {
+        self.move_to(off.min(self.buffer.len()), false, cx);
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.buffer.line_count()
+    }
+
+    pub fn outline_items(&self, cx: &App) -> Vec<crate::outline::OutlineItem> {
+        self.outline.read(cx).items().to_vec()
+    }
+
+    pub fn status(&self, cx: &App) -> ViewStatus {
+        let (line, col) = self.buffer.line_col(self.cursor);
+        let sel = self.selection();
+        let selected = self.buffer.char_count(sel);
+        let blocks = self.conflicts.read(cx).blocks();
+        ViewStatus {
+            cursor: status::cursor_text(line, col, selected),
+            language: status::language_name(self.lang),
+            indent: status::indent_label(self.buffer.indent_unit()),
+            conflicts: blocks.len(),
+            first_conflict: blocks.first().map(|b| b.range.start),
+        }
+    }
+
+    pub fn set_changes(&mut self, panel: Entity<ChangesPanel>) {
+        self.changes = Some(panel);
+    }
+
+    // ---- external changes ----
+
+    /// Compare the file's stamp with what we read; reload a clean buffer,
+    /// or raise the "changed on disk" bar over a dirty one.
+    pub fn check_external(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else { return };
+        let now = FileStamp::of(&path);
+        match reload::decide(self.stamp, now, self.buffer.is_dirty(), self.external) {
+            Reaction::Nothing => {}
+            Reaction::Reload => self.reload_from_disk(cx),
+            Reaction::Prompt => {
+                self.external = now;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Re-read HEAD for the gutter and the history panel.
+    pub fn refresh_head(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else { return };
+        self.head = crate::workspace::load_head(&path).map(|h| h.map(|t| Arc::new(HeadDoc::new(t))));
+        let text = self.buffer.text();
+        self.marks = self.compute_marks(&text);
+        self.history.update(cx, |p, cx| p.invalidate(&text, cx));
+        cx.notify();
+    }
+
+    /// Replace the buffer with the file on disk, keeping the cursor's
+    /// line and column. Drops undo history and HEAD caches.
+    pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else { return };
+        let stamp = FileStamp::of(&path);
+        let nb = match Buffer::open(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("nimt-editor: reload of {} failed: {e}", path.display());
+                // Don't retry this version every tick; a later change retries.
+                self.stamp = stamp;
+                return;
+            }
+        };
+        let (line, col) = self.buffer.line_col(self.cursor);
+        self.buffer = nb;
+        self.stamp = stamp;
+        self.external = None;
+        self.rename = None;
+        self.marked_range = None;
+        self.sel_stack = SelectionStack::default();
+        let off = self.buffer.offset_at(line, col);
+        self.cursor = off;
+        self.anchor = off;
+        self.others.clear();
+        self.goal_col = None;
+        if let Some(syntax) = &mut self.syntax {
+            syntax.reset();
+        }
+        self.recompute();
+        self.refresh_matches();
+        self.text_changed(cx);
+        self.refresh_head(cx);
+        self.schedule_anchors(cx);
+        if std::env::var_os("NIMT_EDITOR_TRACE").is_some() {
+            eprintln!("reload: {} reloaded from disk", self.name);
+        }
+        cx.emit(FileSynced);
+        cx.notify();
+    }
+
+    fn keep_mine(&mut self, cx: &mut Context<Self>) {
+        self.stamp = self.buffer.path().and_then(FileStamp::of);
+        self.external = None;
+        cx.notify();
+    }
+
     // ---- mouse ----
 
     fn offset_for(&self, line: usize, x: Pixels, adv: Pixels) -> usize {
@@ -747,20 +1548,46 @@ impl EditorView {
         w.focus(&self.focus_handle);
         self.is_selecting = true;
         let off = self.offset_for(line, e.position.x, adv);
-        if e.modifiers.shift {
-            self.select_to(off, false, cx);
-        } else {
-            self.move_to(off, false, cx);
+        self.drag_unit = None;
+        match e.click_count {
+            2 => {
+                let r = self.buffer.word_at(off);
+                self.drag_unit = Some(DragUnit { origin: r.clone(), line: false });
+                self.set_selection(r, cx);
+            }
+            3 => {
+                let r = self.buffer.line_range(off);
+                self.drag_unit = Some(DragUnit { origin: r.clone(), line: true });
+                self.set_selection(r, cx);
+            }
+            _ if e.modifiers.alt => {
+                let sels = self.sels().add(Selection::caret(off));
+                self.put_sels(sels, cx);
+            }
+            _ if e.modifiers.shift => {
+                self.others.clear();
+                self.select_to(off, false, cx)
+            }
+            _ => self.move_to(off, false, cx),
         }
     }
     fn mouse_move(&mut self, line: usize, adv: Pixels, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.is_selecting && e.dragging() {
             let off = self.offset_for(line, e.position.x, adv);
-            self.select_to(off, false, cx);
+            if let Some(u) = &self.drag_unit {
+                let target = if u.line { self.buffer.line_range(off) } else { self.buffer.word_at(off) };
+                let (a, c) = editing::extend_by_unit(&u.origin, &target);
+                self.anchor = a;
+                self.select_to(c, false, cx);
+            } else {
+                self.select_to(off, false, cx);
+            }
         }
     }
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
+        self.drag_unit = None;
+        self.normalize_sels();
     }
 
     // ---- utf16 ----
@@ -798,7 +1625,7 @@ impl EditorView {
 
     // ---- rendering ----
 
-    fn line_runs(&self, line_start: usize, len: usize) -> Vec<(Range<usize>, HighlightStyle)> {
+    fn line_runs(&self, line_start: usize, len: usize, pair: Option<(usize, usize)>) -> Vec<(Range<usize>, HighlightStyle)> {
         let end = line_start + len;
         let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
         let mut last = 0;
@@ -815,10 +1642,141 @@ impl EditorView {
             out.push((a..b, HighlightStyle { color: Some(color), ..Default::default() }));
             last = b;
         }
+        for p in pair.into_iter().flat_map(|(a, b)| [a, b]) {
+            if p >= line_start && p < end {
+                out = editing::overlay_runs(out, p - line_start..p - line_start + 1, |s| HighlightStyle {
+                    background_color: Some(rgba(0x3e86ff66).into()),
+                    ..s.cloned().unwrap_or_default()
+                });
+            }
+        }
+        if let Some(f) = &self.find {
+            let cur = self.selection();
+            for m in find::in_range(&f.matches, line_start..end) {
+                let color = if *m == cur { 0xe5c07bcc } else { 0xe5c07b55 };
+                out = editing::overlay_runs(
+                    out,
+                    m.start.max(line_start) - line_start..m.end.min(end) - line_start,
+                    |s| HighlightStyle { background_color: Some(rgba(color).into()), ..s.cloned().unwrap_or_default() },
+                );
+            }
+        }
         out
     }
 
-    fn render_line(&self, ix: usize, adv: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Bracket pair around the cursor, from the incremental tree.
+    fn bracket_pair(&self) -> Option<(usize, usize)> {
+        let tree = self.syntax.as_ref()?.tree()?;
+        editing::matching_bracket(tree, self.buffer.len(), self.cursor)
+    }
+
+    fn bar_button(label: &'static str, on: bool) -> gpui::Div {
+        div()
+            .px_2()
+            .border_1()
+            .border_color(rgb(if on { 0x61afef } else { 0x3e4451 }))
+            .text_color(rgb(0x61afef))
+            .hover(|s| s.bg(rgb(0x2c313a)))
+            .child(label)
+    }
+
+    fn render_external_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(26.))
+            .bg(rgb(0x3a3320))
+            .border_b_1()
+            .border_color(rgb(0x5c4a1e))
+            .text_size(px(12.))
+            .child(div().flex_1().child("Changed on disk"))
+            .child(Self::bar_button("Reload", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.reload_from_disk(cx)),
+            ))
+            .child(Self::bar_button("Keep mine", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.keep_mine(cx)),
+            ))
+    }
+
+    fn render_find_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = self.find.as_ref().expect("find bar open");
+        let sel = self.selection();
+        let count = match find::current(&f.matches, &sel) {
+            Some(i) => format!("{}/{}", i + 1, f.matches.len()),
+            None if f.query.is_empty() => String::new(),
+            None if f.matches.is_empty() => "no results".to_string(),
+            None => format!("{}", f.matches.len()),
+        };
+        let field = |text: &str, hint: &'static str, active: bool, replace: bool| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .px_1()
+                .border_1()
+                .border_color(rgb(if active { 0x61afef } else { 0x3e4451 }))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_color(rgb(if text.is_empty() { 0x7f848e } else { 0xdcdfe4 }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(f) = &mut this.find {
+                            f.in_replace = replace;
+                        }
+                        window.focus(&this.find_focus);
+                        cx.notify();
+                    }),
+                )
+                .child(SharedString::from(if text.is_empty() { hint.to_string() } else { text.to_string() }))
+        };
+        let focused = self.find_focus.is_focused(window);
+        div()
+            .key_context("FindBar")
+            .track_focus(&self.find_focus)
+            .on_key_down(cx.listener(Self::find_key))
+            .on_action(cx.listener(Self::find_enter))
+            .on_action(cx.listener(Self::find_enter_prev))
+            .on_action(cx.listener(Self::find_tab))
+            .on_action(cx.listener(Self::find_backspace))
+            .on_action(cx.listener(Self::close_find))
+            .on_action(cx.listener(Self::find_replace_all))
+            .on_action(cx.listener(Self::find_toggle_case))
+            .on_action(cx.listener(Self::find_paste))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .h(px(28.))
+            .bg(rgb(0x21252b))
+            .border_b_1()
+            .border_color(rgb(if focused { 0x3e4451 } else { 0x2c313a }))
+            .text_size(px(12.))
+            .child(field(&f.query, "Find", !f.in_replace, false))
+            .child(field(&f.replace, "Replace", f.in_replace, true))
+            .child(div().w(px(64.)).flex_none().text_color(rgb(0x7f848e)).child(SharedString::from(count)))
+            .child(Self::bar_button("Aa", f.case_sensitive).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.toggle_case(cx)),
+            ))
+            .child(Self::bar_button("Replace", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.replace_one(cx)),
+            ))
+            .child(Self::bar_button("All", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.replace_all(cx)),
+            ))
+    }
+
+    fn render_line(&self, ix: usize, adv: Pixels, pair: Option<(usize, usize)>, sels: &Selections, cx: &mut Context<Self>) -> impl IntoElement {
         let text = self.buffer.line(ix);
         let start = self.buffer.offset_at(ix, 0);
         let end = start + text.len();
@@ -834,19 +1792,25 @@ impl EditorView {
                 MarkKind::Deleted => 0xf85149,
             });
 
-        let sel = self.selection();
-        let mut sel_rect = None;
-        if !sel.is_empty() && sel.start <= end && sel.end > start {
-            let a = col_of(sel.start.max(start));
-            let mut b = col_of(sel.end.min(end));
-            if sel.end > end {
-                b += 1; // covers the newline
+        let near = sels.in_range(start, end);
+        let mut sel_rects = Vec::new();
+        for sel in near {
+            if !sel.is_empty() && sel.start() <= end && sel.end() > start {
+                let a = col_of(sel.start().max(start));
+                let mut b = col_of(sel.end().min(end));
+                if sel.end() > end {
+                    b += 1; // covers the newline
+                }
+                sel_rects.push((a, b));
             }
-            sel_rect = Some((a, b));
         }
-        let cursor_col = (self.cursor >= start && self.cursor <= end).then(|| col_of(self.cursor));
+        let cursors: Vec<(usize, bool)> = near
+            .iter()
+            .filter(|s| s.head >= start && s.head <= end)
+            .map(|s| (col_of(s.head), s.head == self.cursor && s.anchor == self.anchor))
+            .collect();
 
-        let runs = self.line_runs(start, text.len());
+        let runs = self.line_runs(start, text.len(), pair);
         let mut row = div()
             .relative()
             .overflow_hidden()
@@ -871,7 +1835,7 @@ impl EditorView {
                     .text_color(rgb(0x636d83))
                     .child(format!("{}", ix + 1)),
             );
-        if let Some((a, b)) = sel_rect {
+        for (a, b) in sel_rects {
             row = row.child(
                 div()
                     .absolute()
@@ -885,7 +1849,10 @@ impl EditorView {
         if !text.is_empty() {
             row = row.child(div().flex_none().whitespace_nowrap().child(StyledText::new(text.clone()).with_highlights(runs)));
         }
-        if let Some(c) = cursor_col {
+        let multi = sels.is_multi();
+        for (c, primary) in cursors {
+            // With several cursors the primary is the brighter one.
+            let color = if primary || !multi { rgb(0x528bff) } else { rgba(0x528bffaa) };
             row = row.child(
                 div()
                     .absolute()
@@ -893,7 +1860,7 @@ impl EditorView {
                     .left(px(TEXT_LEFT) + adv * c as f32)
                     .w(px(2.))
                     .h(px(LINE_HEIGHT))
-                    .bg(rgb(0x528bff)),
+                    .bg(color),
             );
         }
         row
@@ -946,13 +1913,36 @@ impl EntityInputHandler for EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if range_utf16.is_none() && self.marked_range.is_none() && self.rename.is_none() {
+            let mut it = text.chars();
+            if let (Some(ch), None) = (it.next(), it.next()) {
+                if self.typed_char(ch, cx) {
+                    return;
+                }
+            }
+        }
+        let committing = self.marked_range.is_some();
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or_else(|| self.selection());
         self.marked_range = None;
-        self.edit(range, text, cx);
+        if !self.is_multi() {
+            return self.edit(range, text, cx);
+        }
+        // The explicit / marked range belongs to the primary; the others
+        // take the text too unless this is a bare ranged replacement.
+        let replace_others = range_utf16.is_none() || committing;
+        let (mut edits, pi) = self.plan_each(|b, s| {
+            if replace_others {
+                MultiEdit::insert(s.range(), text)
+            } else {
+                MultiEdit::keep(s, &b.slice(s.range()))
+            }
+        });
+        edits[pi] = MultiEdit::insert(range, text);
+        self.edit_multi_unordered(edits, pi, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -968,11 +1958,19 @@ impl EntityInputHandler for EditorView {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or_else(|| self.selection());
-        self.edit(range.clone(), text, cx);
-        self.marked_range = (!text.is_empty()).then(|| range.start..range.start + text.len());
+        if self.is_multi() {
+            // Composition shows at the primary only; the others wait for the commit.
+            let (mut edits, pi) = self.plan_each(|b, s| MultiEdit::keep(s, &b.slice(s.range())));
+            edits[pi] = MultiEdit::insert(range.clone(), text);
+            self.edit_multi_unordered(edits, pi, cx);
+        } else {
+            self.edit(range.clone(), text, cx);
+        }
+        // The primary's caret sits right after the inserted text.
+        let base = self.cursor.saturating_sub(text.len());
+        self.marked_range = (!text.is_empty()).then(|| base..base + text.len());
         if let Some(sel) = new_selected_utf16 {
             // Offsets are relative to the start of the replaced text.
-            let base = range.start;
             let s = self.off_from_utf16(self.off_to_utf16(base) + sel.start);
             let e = self.off_from_utf16(self.off_to_utf16(base) + sel.end);
             self.anchor = s;
@@ -1014,6 +2012,8 @@ impl Render for EditorView {
         let entity: Entity<EditorView> = cx.entity();
         let focus = self.focus_handle.clone();
         let count = self.buffer.line_count();
+        let external_bar = self.external.is_some().then(|| self.render_external_bar(cx));
+        let find_bar = self.find.is_some().then(|| self.render_find_bar(window, cx));
 
         div()
             .key_context("Editor")
@@ -1039,6 +2039,26 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::tab))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_to_line_start))
+            .on_action(cx.listener(Self::dedent))
+            .on_action(cx.listener(Self::toggle_comment))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::line_start))
+            .on_action(cx.listener(Self::line_end))
+            .on_action(cx.listener(Self::select_line_start))
+            .on_action(cx.listener(Self::select_line_end))
+            .on_action(cx.listener(Self::doc_start))
+            .on_action(cx.listener(Self::doc_end))
+            .on_action(cx.listener(Self::select_doc_start))
+            .on_action(cx.listener(Self::select_doc_end))
+            .on_action(cx.listener(Self::page_up))
+            .on_action(cx.listener(Self::page_down))
+            .on_action(cx.listener(Self::select_page_up))
+            .on_action(cx.listener(Self::select_page_down))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
@@ -1046,6 +2066,13 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::open_find))
+            .on_action(cx.listener(Self::find_next))
+            .on_action(cx.listener(Self::find_prev))
+            .on_action(cx.listener(Self::add_next_occurrence))
+            .on_action(cx.listener(Self::select_all_occurrences))
+            .on_action(cx.listener(Self::add_cursor_above))
+            .on_action(cx.listener(Self::add_cursor_below))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .size_full()
@@ -1061,6 +2088,15 @@ impl Render for EditorView {
                     .flex_1()
                     .h_full()
                     .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .children(external_bar)
+                    .children(find_bar)
+                    .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .relative()
                     .child(
                         canvas(
@@ -1082,13 +2118,16 @@ impl Render for EditorView {
                             count,
                             cx.processor(move |this, range: Range<usize>, _w, cx| {
                                 this.ensure_spans(range.clone());
+                                let pair = this.bracket_pair();
+                                let sels = this.sels();
                                 range
-                                    .map(|ix| this.render_line(ix, adv, cx))
+                                    .map(|ix| this.render_line(ix, adv, pair, &sels, cx))
                                     .collect::<Vec<_>>()
                             }),
                         )
                         .track_scroll(self.scroll.clone())
                         .size_full(),
+                    ),
                     ),
             )
             .child(
@@ -1115,7 +2154,17 @@ impl Render for EditorView {
                                 .child(self.conflicts.clone()),
                         )
                     })
-                    .child(div().flex().flex_col().h(gpui::relative(0.4)).min_h_0().child(self.outline.clone()))
+                    .child(div().flex().flex_col().h(gpui::relative(0.3)).min_h_0().child(self.outline.clone()))
+                    .children(self.changes.clone().map(|c| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .h(gpui::relative(0.3))
+                            .min_h_0()
+                            .border_t_1()
+                            .border_color(rgb(0x2c313a))
+                            .child(c)
+                    }))
                     .child(
                         div()
                             .flex()
