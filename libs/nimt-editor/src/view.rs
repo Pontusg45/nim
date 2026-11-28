@@ -48,8 +48,13 @@ actions!(
         AddCursorAbove, AddCursorBelow, FontBigger, FontSmaller, FontReset,
         ToggleBlame, OlderRevision, NewerRevision, RestoreStatement, InsertStatement, DiffWithHead,
         ExtractFunction, SwapPrev, SwapNext, SelectSiblings, DuplicateStatement,
+        GotoDefinition, HoverInfo, TriggerCompletion,
     ]
 );
+
+#[path = "view_lsp.rs"]
+mod lsp_ui;
+pub use lsp_ui::OpenLocations;
 
 /// The file was written or reloaded: repo state (bookmark, HEAD, changes)
 /// may have moved.
@@ -75,6 +80,10 @@ pub struct ViewStatus {
     pub first_conflict: Option<usize>,
     /// A transient message (format failure, bad settings file).
     pub note: Option<String>,
+    /// Language server status (`rs: language server`, `ts: language server not found`).
+    pub lsp: Option<String>,
+    /// Diagnostic counts and whether any are errors.
+    pub diagnostics: Option<(String, bool)>,
 }
 
 const BAR_W: f32 = 4.;
@@ -202,6 +211,10 @@ pub struct EditorView {
     travel: Option<TravelState>,
     /// `Some`: a read-only structural diff tab (this view only hosts it).
     diff: Option<Entity<DiffView>>,
+    lsp: Option<lsp_ui::LspLink>,
+    diag_marks: Vec<crate::lsp::diag::Mark>,
+    popup: Option<lsp_ui::Popup>,
+    completion: Option<lsp_ui::CompletionState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -339,6 +352,10 @@ impl EditorView {
             blame_sched: blame::BlameSched::default(),
             travel: None,
             diff: None,
+            lsp: None,
+            diag_marks: Vec::new(),
+            popup: None,
+            completion: None,
             _subscriptions: subs,
         };
         v.buffer.set_tab_size(settings::current().tab_size);
@@ -954,6 +971,9 @@ impl EditorView {
     }
 
     fn cancel_rename(&mut self, _: &CancelRename, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_popups(cx) {
+            return;
+        }
         self.rename = None;
         // Escape also drops the extra cursors.
         if self.is_multi() {
@@ -1078,14 +1098,18 @@ impl EditorView {
                 self.buffer.point(range.end),
             );
         }
+        let lsp_edits = [(range.clone(), text)];
+        let lsp_events = self.lsp_events(&lsp_edits);
         self.buffer.replace(range.clone(), text);
         self.cursor = range.start + text.len();
         self.anchor = self.cursor;
         self.goal_col = None;
+        self.lsp_edited(lsp_events, &lsp_edits, cx);
         self.recompute();
         self.refresh_matches();
         self.reveal();
         self.schedule_anchors(cx);
+        self.lsp_typed(text, cx);
         cx.notify();
     }
 
@@ -1119,9 +1143,15 @@ impl EditorView {
         self.map_sels(false, false, |b, s, _| if s.is_empty() { b.next_boundary(s.head) } else { s.end() }, cx);
     }
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_nav(-1, cx) {
+            return;
+        }
         self.vertical(-1, false, cx);
     }
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_nav(1, cx) {
+            return;
+        }
         self.vertical(1, false, cx);
     }
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -1313,7 +1343,11 @@ impl EditorView {
                 syntax.edit_points(r.clone(), text, self.buffer.point(r.start), self.buffer.point(r.end));
             }
         }
+        let lsp_edits: Vec<(Range<usize>, &str)> = real.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
+        let lsp_events = self.lsp_events(&lsp_edits);
         self.buffer.replace_many(&real);
+        self.lsp_edited(lsp_events, &lsp_edits, cx);
+        self.completion = None;
         self.set_sels(next);
         self.goal_col = None;
         self.recompute();
@@ -1374,6 +1408,9 @@ impl EditorView {
         );
     }
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.accept_completion(cx) {
+            return;
+        }
         let in_rename = self.rename.as_ref().is_some_and(|r| (r.start..=r.end).contains(&self.cursor));
         if in_rename {
             return self.finish_rename(cx);
@@ -1393,6 +1430,9 @@ impl EditorView {
         );
     }
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.accept_completion(cx) {
+            return;
+        }
         let unit = self.buffer.indent_unit();
         let multiline = |b: &Buffer, s: &Selection| !s.is_empty() && b.slice(s.range()).contains('\n');
         let sels = self.sels();
@@ -1568,6 +1608,8 @@ impl EditorView {
         if let Some(syntax) = &mut self.syntax {
             syntax.reset();
         }
+        self.completion = None;
+        self.lsp_full(cx);
         self.recompute();
         self.refresh_matches();
         self.reveal();
@@ -1679,6 +1721,7 @@ impl EditorView {
                 let text = self.buffer.text();
                 self.history.update(cx, |p, cx| p.invalidate(&text, cx));
                 self.request_blame(cx);
+                self.lsp_saved(cx);
                 cx.emit(FileSynced);
                 true
             }
@@ -2003,6 +2046,7 @@ impl EditorView {
         let sel = self.selection();
         let selected = self.buffer.char_count(sel);
         let blocks = self.conflicts.read(cx).blocks();
+        let lsp = self.lsp_status(cx);
         ViewStatus {
             cursor: status::cursor_text(line, col, selected),
             language: status::language_name(self.lang),
@@ -2010,6 +2054,8 @@ impl EditorView {
             conflicts: blocks.len(),
             first_conflict: blocks.first().map(|b| b.range.start),
             note: self.note.clone().or_else(settings::note),
+            lsp: lsp.0,
+            diagnostics: lsp.1,
         }
     }
 
@@ -2075,6 +2121,8 @@ impl EditorView {
         if let Some(syntax) = &mut self.syntax {
             syntax.reset();
         }
+        self.completion = None;
+        self.lsp_full(cx);
         self.recompute();
         self.refresh_matches();
         self.text_changed(cx);
@@ -2105,6 +2153,13 @@ impl EditorView {
         self.is_selecting = true;
         let off = self.offset_for(line, e.position.x, adv);
         self.drag_unit = None;
+        self.popup = None;
+        if e.modifiers.platform && e.click_count == 1 {
+            self.is_selecting = false;
+            self.move_to(off, false, cx);
+            self.request_definition(off, cx);
+            return;
+        }
         match e.click_count {
             2 => {
                 let r = self.buffer.word_at(off);
@@ -2128,6 +2183,10 @@ impl EditorView {
         }
     }
     fn mouse_move(&mut self, line: usize, adv: Pixels, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.is_selecting && !self.diag_marks.is_empty() {
+            let off = self.offset_for(line, e.position.x, adv);
+            self.hover_diagnostic(off, cx);
+        }
         if self.is_selecting && e.dragging() {
             let off = self.offset_for(line, e.position.x, adv);
             if let Some(u) = &self.drag_unit {
@@ -2181,7 +2240,8 @@ impl EditorView {
 
     // ---- rendering ----
 
-    fn line_runs(&self, line_start: usize, len: usize, pair: Option<(usize, usize)>) -> Vec<(Range<usize>, HighlightStyle)> {
+    fn line_runs(&self, line_start: usize, line_text: &str, pair: Option<(usize, usize)>) -> Vec<(Range<usize>, HighlightStyle)> {
+        let len = line_text.len();
         let end = line_start + len;
         let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
         let mut last = 0;
@@ -2205,6 +2265,12 @@ impl EditorView {
                     ..s.cloned().unwrap_or_default()
                 });
             }
+        }
+        for (r, style) in self.underlines(line_start, line_text) {
+            out = editing::overlay_runs(out, r, |s| HighlightStyle {
+                underline: style.underline,
+                ..s.cloned().unwrap_or_default()
+            });
         }
         if let Some(f) = &self.find {
             let cur = self.selection();
@@ -2422,7 +2488,7 @@ impl EditorView {
             .map(|s| (col_of(s.head), s.head == self.cursor && s.anchor == self.anchor))
             .collect();
 
-        let runs = self.line_runs(start, text.len(), pair);
+        let runs = self.line_runs(start, &text, pair);
         let mut row = div()
             .relative()
             .overflow_hidden()
@@ -2475,6 +2541,17 @@ impl EditorView {
                         )
                     })
                     .child(SharedString::from(cell.map(|c| c.label.clone()).unwrap_or_default())),
+            );
+        }
+        if let Some(color) = self.gutter_dot(start, end) {
+            row = row.child(
+                div()
+                    .absolute()
+                    .left(px(BAR_W + 1.))
+                    .top(px((line_height() - 6.) / 2.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(rgb(color)),
             );
         }
         for (a, b) in sel_rects {
@@ -2686,6 +2763,9 @@ impl EditorView {
             .on_action(cx.listener(Self::swap_next))
             .on_action(cx.listener(Self::select_siblings))
             .on_action(cx.listener(Self::duplicate_statement))
+            .on_action(cx.listener(Self::goto_definition))
+            .on_action(cx.listener(Self::hover_info))
+            .on_action(cx.listener(Self::trigger_completion))
             .on_action(cx.listener(Self::expand_selection))
             .on_action(cx.listener(Self::shrink_selection))
             .on_action(cx.listener(Self::left))
@@ -2794,7 +2874,8 @@ impl EditorView {
                         )
                         .track_scroll(self.scroll.clone())
                         .size_full(),
-                    ),
+                    )
+                    .children(self.render_lsp_popups(adv)),
                     ),
             )
             .child(

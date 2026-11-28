@@ -77,6 +77,10 @@ fn main() {
             KeyBinding::new("cmd-alt-a", SelectSiblings, None),
             KeyBinding::new("cmd-shift-d", DuplicateStatement, None),
             KeyBinding::new("f2", StartRename, None),
+            KeyBinding::new("f12", GotoDefinition, None),
+            KeyBinding::new("f1", HoverInfo, None),
+            KeyBinding::new("cmd-k cmd-i", HoverInfo, None),
+            KeyBinding::new("ctrl-space", TriggerCompletion, None),
             KeyBinding::new("escape", CancelRename, None),
             KeyBinding::new("cmd-o", OpenFile, None),
             KeyBinding::new("cmd-w", CloseTab, None),
@@ -144,6 +148,12 @@ fn main() {
                 None => cx.quit(),
             }
         });
+        // Stop language servers however the app quits.
+        cx.on_app_quit(|cx| {
+            nimt_editor::lsp::shutdown_all(cx);
+            async {}
+        })
+        .detach();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -14,7 +14,8 @@ use crate::goto::{parse_line_col, qualified_names, rank_symbols};
 use crate::input::typed_text;
 use crate::status::{conflict_text, read_repo_info, RepoInfo};
 use crate::timetravel::{self, OpenRevision, RestoreRequest};
-use crate::view::{EditorView, FileSynced};
+use crate::lsp::{nav::Location, pos::Encoding};
+use crate::view::{EditorView, FileSynced, OpenLocations};
 use gpui::{
     actions, div, prelude::*, px, rgb, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
     MouseButton, PathPromptOptions, Render, SharedString, Subscription, Window,
@@ -150,6 +151,8 @@ enum SwitchMode {
     Symbol(Vec<usize>),
     /// Bookmarks (sorted); `Switcher::labels` holds their rows, `results` indexes both.
     Bookmarks(Vec<BookmarkEntry>),
+    /// Definition targets; `Switcher::labels` holds their rows.
+    Locations(Vec<Location>, Encoding),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,6 +174,7 @@ enum Target {
     File(String),
     Offset(usize),
     Line(usize, Option<usize>),
+    Location(Location, Encoding),
 }
 
 enum FocusTarget {
@@ -184,6 +188,8 @@ pub struct Workspace {
     focused: usize,
     focus: FocusHandle,
     switcher_focus: FocusHandle,
+    /// Move focus to the switcher on the next render (opened without a window).
+    focus_switcher: bool,
     switcher: Option<Switcher>,
     files: Vec<String>,
     want_focus: FocusTarget,
@@ -242,6 +248,7 @@ impl Workspace {
             focused: 0,
             focus: cx.focus_handle(),
             switcher_focus: cx.focus_handle(),
+            focus_switcher: false,
             switcher: None,
             files: Vec::new(),
             want_focus: FocusTarget::Content,
@@ -489,10 +496,40 @@ impl Workspace {
             cx.subscribe(view, |ws: &mut Self, v, ev: &RestoreRequest, cx| ws.restore_statement(&v, ev, cx)),
             cx.subscribe(view, |ws: &mut Self, _, ev: &DiffRequest, cx| ws.open_diff(ev, cx)),
             cx.subscribe(view, |ws: &mut Self, _, ev: &OpenLiveAt, cx| ws.open_live_at(ev, cx)),
+            cx.subscribe(view, |ws: &mut Self, _, ev: &OpenLocations, cx| ws.open_locations(ev, cx)),
         ]
     }
 
     /// (pane, index) of the tab with `key`, in any pane.
+    /// Go to a definition target in whichever file holds it.
+    fn jump_to_location(&mut self, loc: &Location, enc: Encoding, cx: &mut Context<Self>) {
+        self.open_path(&loc.path, cx);
+        let (line, character) = (loc.line, loc.character);
+        self.with_active(cx, |v, cx| v.goto_lsp(line, character, enc, cx));
+    }
+
+    /// One definition: jump. Several: pick from a list.
+    fn open_locations(&mut self, ev: &OpenLocations, cx: &mut Context<Self>) {
+        if let [loc] = ev.locations.as_slice() {
+            return self.jump_to_location(loc, ev.enc, cx);
+        }
+        let root = self.root.clone();
+        let labels = ev
+            .locations
+            .iter()
+            .map(|l| {
+                let shown = root.as_ref().and_then(|r| l.path.strip_prefix(r).ok()).unwrap_or(&l.path);
+                format!("{}:{}:{}", shown.display(), l.line + 1, l.character + 1)
+            })
+            .collect::<Vec<_>>();
+        let results = (0..labels.len().min(MAX_RESULTS)).collect();
+        self.switcher =
+            Some(Switcher { mode: SwitchMode::Locations(ev.locations.clone(), ev.enc), query: String::new(), selected: 0, results, labels });
+        self.search_open = false;
+        self.focus_switcher = true;
+        cx.notify();
+    }
+
     fn find_tab(&self, key: &Path) -> Option<(usize, usize)> {
         self.panes.iter().enumerate().find_map(|(pi, p)| p.tabs.iter().position(|t| t.path == key).map(|ix| (pi, ix)))
     }
@@ -644,9 +681,13 @@ impl Workspace {
         };
         let file = path.to_path_buf();
         let panel = self.changes.clone();
+        let root = self.root.clone();
         let view = cx.new(|cx| {
             let mut v = EditorView::new(buffer, file, lang, head, cx);
             v.set_changes(panel);
+            if let Some(root) = root {
+                v.attach_lsp(&root, cx);
+            }
             v
         });
         let subs = self.view_subs(&view, cx);
@@ -966,6 +1007,7 @@ impl Workspace {
                 SwitchMode::Symbol(_) => rank_symbols(&sw.query, &sw.labels, MAX_RESULTS),
                 SwitchMode::Bookmarks(entries) => bookmarks::filter(&sw.query, entries, MAX_RESULTS),
                 SwitchMode::Line => Vec::new(),
+                SwitchMode::Locations(..) => rank_symbols(&sw.query, &sw.labels, MAX_RESULTS),
             };
             sw.selected = 0;
         }
@@ -1013,6 +1055,7 @@ impl Workspace {
             SwitchMode::Symbol(offsets) => pick.map(|i| Target::Offset(offsets[i])),
             SwitchMode::Line => parse_line_col(&sw.query).map(|(l, c)| Target::Line(l, c)),
             SwitchMode::Bookmarks(_) => None,
+            SwitchMode::Locations(locs, enc) => pick.map(|i| Target::Location(locs[i].clone(), *enc)),
         };
         self.close_switcher(cx);
         match target {
@@ -1023,6 +1066,7 @@ impl Workspace {
             }
             Some(Target::Offset(off)) => self.with_active(cx, |v, cx| v.goto_offset(off, cx)),
             Some(Target::Line(l, c)) => self.with_active(cx, |v, cx| v.goto_line_col(l, c, cx)),
+            Some(Target::Location(loc, enc)) => self.jump_to_location(&loc, enc, cx),
             None => {}
         }
     }
@@ -1325,6 +1369,7 @@ impl Workspace {
             SwitchMode::Symbol(_) => "Go to symbol...".to_string(),
             SwitchMode::Line => format!("Go to line (1-{line_count}, LINE:COL)..."),
             SwitchMode::Bookmarks(_) => "Bookmarks: filter, or type a new name...".to_string(),
+            SwitchMode::Locations(..) => "Definitions...".to_string(),
         };
         let footer = match &sw.mode {
             SwitchMode::Bookmarks(entries) => {
@@ -1401,6 +1446,9 @@ impl Render for Workspace {
                 Some(v) => window.focus(&v.focus_handle(cx)),
                 None => window.focus(&self.focus),
             }
+        }
+        if std::mem::take(&mut self.focus_switcher) && self.switcher.is_some() {
+            window.focus(&self.switcher_focus);
         }
         if self.activation_sub.is_none() {
             self.activation_sub = Some(cx.observe_window_activation(window, |ws, window, cx| {
@@ -1541,6 +1589,13 @@ impl Render for Workspace {
                 .child(item(st.cursor))
                 .child(item(st.language.to_string()))
                 .child(item(st.indent))
+                .children(st.lsp.clone().map(|t| item(t)))
+                .children(st.diagnostics.clone().map(|(t, errors)| {
+                    div()
+                        .flex_none()
+                        .text_color(rgb(if errors { theme::p().red } else { theme::p().yellow }))
+                        .child(SharedString::from(t))
+                }))
                 .children(st.note.clone().map(|n| div().text_color(rgb(theme::p().red)).child(SharedString::from(n))))
                                 .children(self.repo_info.as_ref().map(|r| {
                     div()
