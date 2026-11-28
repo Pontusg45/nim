@@ -35,6 +35,10 @@ pub enum Error {
     NotStructural(String),
     #[error("{0}: stored identities do not match the file")]
     IdentityMismatch(String),
+    #[error("no anchor named {0}")]
+    UnknownSymbol(String),
+    #[error("ambiguous symbol {symbol}: {candidates}")]
+    AmbiguousSymbol { symbol: String, candidates: String },
     #[error("object {hash} is not a {expected}")]
     WrongObjectType { hash: Hash, expected: &'static str },
 }

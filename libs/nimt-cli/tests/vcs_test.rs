@@ -223,3 +223,46 @@ fn blame_rejects_text_files() {
         .failure()
         .stderr(predicate::str::contains("not a structural"));
 }
+
+/// Commit messages listed by `nimt vcs history`, newest first.
+fn history_messages(dir: &Path, args: &[&str]) -> Vec<String> {
+    let mut a = vec!["vcs", "history"];
+    a.extend_from_slice(args);
+    stdout_of(nimt(dir).args(&a))
+        .lines()
+        .filter(|l| !l.starts_with(' '))
+        .map(|l| l.splitn(3, ' ').nth(2).unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn history_of_method_covers_body_deletes_and_moves() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    nimt(p).args(["vcs", "init"]).assert().success();
+    let v1 = "class A {\n  run() {\n    log(1);\n    log(2);\n  }\n  other() {\n    return 0;\n  }\n}\n";
+    fs::write(p.join("a.ts"), v1).unwrap();
+    commit_as(p, "ann", "one");
+    let v2 = v1.replace("    log(2);\n", "");
+    fs::write(p.join("a.ts"), &v2).unwrap();
+    commit_as(p, "bob", "drop log 2");
+    let v3 = v2.replace("return 0;", "return 1;");
+    fs::write(p.join("a.ts"), &v3).unwrap();
+    commit_as(p, "cy", "touch other");
+    let v4 = v3.replace("    log(1);", "      log(1);");
+    fs::write(p.join("a.ts"), &v4).unwrap();
+    commit_as(p, "dee", "indent");
+    fs::write(p.join("a.ts"), "class A {\n  other() {\n    return 1;\n  }\n}\n").unwrap();
+    fs::write(p.join("b.ts"), "class B {\n  run() {\n      log(1);\n    log(3);\n  }\n}\n").unwrap();
+    commit_as(p, "eve", "move run to B");
+
+    assert_eq!(history_messages(p, &["b.ts", "B.run"]), ["move run to B", "indent", "drop log 2", "one"]);
+    assert_eq!(history_messages(p, &["--ignore-format", "b.ts", "B.run"]), ["move run to B", "drop log 2", "one"]);
+    assert_eq!(history_messages(p, &["a.ts", "A.other"]), ["touch other", "one"]);
+    // `:3` is `log(1);`: its own history; moving the enclosing method is not an edit of it.
+    assert_eq!(history_messages(p, &["b.ts", ":3"]), ["indent", "one"]);
+    let out = stdout_of(nimt(p).args(["vcs", "history", "b.ts", "B.run"]));
+    assert!(out.contains("- expression_statement"), "deleted statement is labelled: {out}");
+    assert!(out.contains("in b.ts"), "{out}");
+    nimt(p).args(["vcs", "history", "a.ts", "A.nope"]).assert().failure().stderr(predicate::str::contains("no anchor named"));
+}

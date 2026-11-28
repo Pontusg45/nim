@@ -2,7 +2,7 @@
 
 use nimt_core::anchor::AnchorTree;
 use nimt_diff::anchor::{edits, pair_edits, Edit, NodeId};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// One side of a file: its anchor tree and NodeIds.
 pub type Side<'a> = Option<(&'a AnchorTree, &'a [NodeId])>;
@@ -10,9 +10,10 @@ pub type Side<'a> = Option<(&'a AnchorTree, &'a [NodeId])>;
 /// Edits of every changed file of one change, in input order.
 ///
 /// Per-file edits from `nimt_diff::anchor::edits`, then:
-/// - an anchor deleted from one file and inserted into another becomes a
-///   `Move` with `new_path` in the destination file, and gets the
-///   Rename/Update edits against its old version (so do its descendants);
+/// - the top of each subtree that arrived from another file is a `Move` with
+///   `new_path` (even when the destination file is new), its source `Delete`
+///   is dropped, and every arriving anchor gets its Rename/Update edits
+///   against its old version;
 /// - with `all_inserts`, every new anchor (absent from every old side) gets
 ///   its own `Insert`, not only the top of an inserted subtree.
 pub fn change_edits(files: &[(&str, Side, Side)], all_inserts: bool) -> Vec<Vec<Edit>> {
@@ -36,56 +37,48 @@ pub fn change_edits(files: &[(&str, Side, Side)], all_inserts: bool) -> Vec<Vec<
         }
     }
 
-    fold_cross_file_moves(files, &old_at, &mut out);
-
-    for (f, (_, o, n)) in files.iter().enumerate() {
+    let mut moved_away: HashSet<NodeId> = HashSet::new();
+    for (f, (path, o, n)) in files.iter().enumerate() {
         let Some((nt, ni)) = n else { continue };
         let own_old: HashSet<NodeId> = o.map(|(_, ids)| ids.iter().copied().collect()).unwrap_or_default();
+        let arrived = |id: &NodeId| !own_old.contains(id) && old_at.contains_key(id);
         let inserted: HashSet<NodeId> =
             out[f].iter().filter(|e| matches!(e, Edit::Insert { .. })).map(Edit::id).collect();
-        let moved: HashSet<NodeId> =
-            out[f].iter().filter(|e| matches!(e, Edit::Move { .. })).map(Edit::id).collect();
         let mut extra = Vec::new();
         for (idx, &id) in ni.iter().enumerate() {
             if own_old.contains(&id) {
                 continue;
             }
+            let parent = nt.anchors[idx].parent.map(|p| ni[p]);
+            let after = {
+                let siblings = nt.children_of(nt.anchors[idx].parent);
+                let pos = siblings.iter().position(|&s| s == idx).unwrap_or(0);
+                pos.checked_sub(1).map(|i| ni[siblings[i]])
+            };
             match old_at.get(&id) {
-                // Arrived from another file: content edits against the old version.
+                // Arrived from another file. The top of an arriving subtree
+                // is a Move; every arriving anchor gets its content edits.
                 Some(&(of, oa)) => {
+                    let top = !parent.is_some_and(|p| arrived(&p));
+                    if top {
+                        let mv = Edit::Move { id, new_parent: parent, after, new_path: Some(path.to_string()) };
+                        match out[f].iter_mut().find(|e| matches!(e, Edit::Insert { id: x, .. } if *x == id)) {
+                            Some(e) => *e = mv,
+                            None => extra.push(mv),
+                        }
+                        moved_away.insert(id);
+                    }
                     let (ot, _) = files[of].1.expect("old side present");
-                    extra.extend(pair_edits(id, &ot.anchors[oa], nt, idx, moved.contains(&id)));
+                    extra.extend(pair_edits(id, &ot.anchors[oa], nt, idx, top));
                 }
-                None if all_inserts && !inserted.contains(&id) => {
-                    let parent = nt.anchors[idx].parent.map(|p| ni[p]);
-                    let siblings = nt.children_of(nt.anchors[idx].parent);
-                    let pos = siblings.iter().position(|&s| s == idx).unwrap_or(0);
-                    let after = pos.checked_sub(1).map(|i| ni[siblings[i]]);
-                    extra.push(Edit::Insert { id, parent, after });
-                }
+                None if all_inserts && !inserted.contains(&id) => extra.push(Edit::Insert { id, parent, after }),
                 None => {}
             }
         }
         out[f].extend(extra);
     }
-    out
-}
-
-/// An `Insert` of an id that lived in another file becomes a `Move` (with
-/// `new_path`); the matching `Delete` is dropped.
-fn fold_cross_file_moves(files: &[(&str, Side, Side)], old_at: &HashMap<NodeId, (usize, usize)>, out: &mut [Vec<Edit>]) {
-    let mut moved: BTreeSet<NodeId> = BTreeSet::new();
-    for (i, edits) in out.iter_mut().enumerate() {
-        for e in edits.iter_mut() {
-            if let Edit::Insert { id, parent, after } = *e {
-                if old_at.get(&id).is_some_and(|&(src, _)| src != i) {
-                    moved.insert(id);
-                    *e = Edit::Move { id, new_parent: parent, after, new_path: Some(files[i].0.to_string()) };
-                }
-            }
-        }
-    }
     for edits in out.iter_mut() {
-        edits.retain(|e| !matches!(e, Edit::Delete { id } if moved.contains(id)));
+        edits.retain(|e| !matches!(e, Edit::Delete { id } if moved_away.contains(id)));
     }
+    out
 }

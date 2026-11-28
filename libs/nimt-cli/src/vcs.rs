@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 pub fn command() -> Command {
     Command::new("vcs")
-        .about("Version control: init, commit, log, cat, diff, blame")
+        .about("Version control: init, commit, log, cat, diff, blame, history")
         .subcommand_required(true)
         .subcommand(Command::new("init").about("Create an empty nimt repository in the current directory"))
         .subcommand(
@@ -29,6 +29,19 @@ pub fn command() -> Command {
             Command::new("blame")
                 .about("Show the change that last touched each line, per statement/declaration")
                 .arg(Arg::new("path").required(true).help("File path relative to the current directory"))
+                .arg(Arg::new("rev").long("rev").help("Revision (default: HEAD)"))
+                .arg(
+                    Arg::new("ignore-format")
+                        .long("ignore-format")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Skip whitespace/comment-only changes"),
+                ),
+        )
+        .subcommand(
+            Command::new("history")
+                .about("Show the changes to one declaration or statement, including everything inside it")
+                .arg(Arg::new("path").required(true).help("File path relative to the current directory"))
+                .arg(Arg::new("symbol").required(true).help("Dotted name (Foo.bar) or :LINE"))
                 .arg(Arg::new("rev").long("rev").help("Revision (default: HEAD)"))
                 .arg(
                     Arg::new("ignore-format")
@@ -107,6 +120,49 @@ pub fn run(m: &ArgMatches) -> Result<()> {
             }
             out.flush()?;
         }
+        Some(("history", sub)) => {
+            let repo = Repo::open(&cwd)?;
+            let path = sub.get_one::<String>("path").unwrap();
+            let symbol = sub.get_one::<String>("symbol").unwrap();
+            let rev = repo.resolve(sub.get_one::<String>("rev").map(String::as_str).unwrap_or("HEAD"))?;
+            let rel = repo.rel_path(Path::new(path))?;
+            let opts = HistoryOptions { ignore_format: sub.get_flag("ignore-format") };
+            let fa = repo.anchors(&rev, &rel)?;
+            let target = fa.resolve(symbol)?;
+            let entries = repo.history(&rev, fa.anchors[target].id, opts)?;
+            let mut labels: HashMap<NodeId, (String, Option<String>)> =
+                fa.anchors.iter().map(|a| (a.id, (a.kind.clone(), a.name.clone()))).collect();
+            // Deleted or renamed-away anchors: label them from the version before.
+            for en in &entries {
+                for (p, e) in &en.edits {
+                    if labels.contains_key(&e.id()) {
+                        continue;
+                    }
+                    let Some(parent) = repo.change(&en.change)?.parents.first().copied() else { continue };
+                    for at in [Some(parent), Some(en.change)].into_iter().flatten() {
+                        if let Ok(old) = repo.anchors(&at, p) {
+                            for a in old.anchors {
+                                labels.entry(a.id).or_insert((a.kind, a.name));
+                            }
+                        }
+                    }
+                }
+            }
+            let label = |id: NodeId| label_of(labels.get(&id).map(|(k, n)| (k.as_str(), n.as_deref())));
+            let kind = |id: NodeId| labels.get(&id).map(|(k, _)| k.clone());
+            let mut out = std::io::stdout().lock();
+            for en in &entries {
+                let c = repo.change(&en.change)?;
+                writeln!(out, "{} {} {}", en.change.short(), c.author, first_line(&c.message))?;
+                if en.edits.is_empty() {
+                    writeln!(out, "  + {} (initial)", label(fa.anchors[target].id))?;
+                }
+                for (_, e) in &en.edits {
+                    write_edit(&mut out, e, &label, &kind)?;
+                }
+            }
+            out.flush()?;
+        }
         Some(("cat", sub)) => {
             let repo = Repo::open(&cwd)?;
             let path = sub.get_one::<String>("path").unwrap();
@@ -134,11 +190,13 @@ fn short(id: NodeId) -> String {
 }
 
 fn label(fd: &FileDiff, id: NodeId) -> String {
-    match fd.labels.get(&id) {
-        Some(l) => match &l.name {
-            Some(n) => format!("{} {n}", l.kind),
-            None => l.kind.clone(),
-        },
+    label_of(fd.labels.get(&id).map(|l| (l.kind.as_str(), l.name.as_deref())))
+}
+
+fn label_of(l: Option<(&str, Option<&str>)>) -> String {
+    match l {
+        Some((kind, Some(n))) => format!("{kind} {n}"),
+        Some((kind, None)) => kind.to_string(),
         None => "anchor".to_string(),
     }
 }
@@ -163,35 +221,45 @@ fn write_file_diff(out: &mut impl Write, fd: &FileDiff) -> std::io::Result<()> {
         return writeln!(out, "  (text change)");
     }
     for e in &fd.edits {
-        let id = e.id();
-        let tag = format!("#{}", short(id));
-        match e {
-            Edit::Insert { .. } => writeln!(out, "  + {} {tag}", label(fd, id))?,
-            Edit::Delete { .. } => writeln!(out, "  - {} {tag}", label(fd, id))?,
-            Edit::Rename { old, new, .. } => {
-                let kind = fd.labels.get(&id).map(|l| l.kind.as_str()).unwrap_or("anchor");
-                writeln!(out, "  R {kind} {old} → {new} {tag}")?
-            }
-            Edit::Update { tokens, trivia_only: true, .. } => {
-                debug_assert!(tokens.is_empty());
-                writeln!(out, "  ~ {} {tag} (format)", label(fd, id))?
-            }
-            Edit::Update { tokens, .. } => {
-                let changes: Vec<String> =
-                    tokens.iter().map(|t| format!("{} → {}", clip(&t.old_text), clip(&t.new_text))).collect();
-                writeln!(out, "  ~ {} {tag} {}", label(fd, id), changes.join(", "))?
-            }
-            Edit::Move { new_parent, new_path, .. } => {
-                let to = match new_parent {
-                    Some(p) => format!("into {} #{}", label(fd, *p), short(*p)),
-                    None => "to top level".to_string(),
-                };
-                let path = new_path.as_ref().map(|p| format!(" in {p}")).unwrap_or_default();
-                writeln!(out, "  > {} {tag} {to}{path}", label(fd, id))?
-            }
-            Edit::Opaque { text_hunks, .. } => {
-                writeln!(out, "  ? {} {tag} ({} text hunks)", label(fd, id), text_hunks.len())?
-            }
+        write_edit(out, e, &|id| label(fd, id), &|id| fd.labels.get(&id).map(|l| l.kind.clone()))?;
+    }
+    Ok(())
+}
+
+fn write_edit(
+    out: &mut impl Write,
+    e: &Edit,
+    label: &dyn Fn(NodeId) -> String,
+    kind: &dyn Fn(NodeId) -> Option<String>,
+) -> std::io::Result<()> {
+    let id = e.id();
+    let tag = format!("#{}", short(id));
+    match e {
+        Edit::Insert { .. } => writeln!(out, "  + {} {tag}", label(id))?,
+        Edit::Delete { .. } => writeln!(out, "  - {} {tag}", label(id))?,
+        Edit::Rename { old, new, .. } => {
+            let kind = kind(id).unwrap_or_else(|| "anchor".to_string());
+            writeln!(out, "  R {kind} {old} → {new} {tag}")?
+        }
+        Edit::Update { tokens, trivia_only: true, .. } => {
+            debug_assert!(tokens.is_empty());
+            writeln!(out, "  ~ {} {tag} (format)", label(id))?
+        }
+        Edit::Update { tokens, .. } => {
+            let changes: Vec<String> =
+                tokens.iter().map(|t| format!("{} → {}", clip(&t.old_text), clip(&t.new_text))).collect();
+            writeln!(out, "  ~ {} {tag} {}", label(id), changes.join(", "))?
+        }
+        Edit::Move { new_parent, new_path, .. } => {
+            let to = match new_parent {
+                Some(p) => format!("into {} #{}", label(*p), short(*p)),
+                None => "to top level".to_string(),
+            };
+            let path = new_path.as_ref().map(|p| format!(" in {p}")).unwrap_or_default();
+            writeln!(out, "  > {} {tag} {to}{path}", label(id))?
+        }
+        Edit::Opaque { text_hunks, .. } => {
+            writeln!(out, "  ? {} {tag} ({} text hunks)", label(id), text_hunks.len())?
         }
     }
     Ok(())

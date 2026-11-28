@@ -142,3 +142,215 @@ impl Repo {
             .collect())
     }
 }
+
+/// One change in an anchor's history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryEntry {
+    pub change: Hash,
+    /// Edits on the anchor or its descendants, with the file they apply to.
+    /// The change that created the anchor lists only its `Insert` (or, for a
+    /// root change, nothing).
+    pub edits: Vec<(String, Edit)>,
+}
+
+impl FileAnchors {
+    /// Dotted name of anchor `i`: the names of its named ancestors and itself,
+    /// with a wrapper's borrowed name (`export function f`) counted once.
+    pub fn qualified_name(&self, i: usize) -> Option<String> {
+        self.anchors[i].name.as_ref()?;
+        let mut parts: Vec<&str> = Vec::new();
+        let mut cur = Some(i);
+        while let Some(a) = cur {
+            if let Some(n) = &self.anchors[a].name {
+                if parts.last() != Some(&n.as_str()) {
+                    parts.push(n);
+                }
+            }
+            cur = self.anchors[a].parent;
+        }
+        parts.reverse();
+        Some(parts.join("."))
+    }
+
+    /// Index of the anchor `symbol` names: a dotted name (`Foo.bar`) or
+    /// `:N`, the innermost anchor owning 1-based line N.
+    pub fn resolve(&self, symbol: &str) -> Result<usize> {
+        let unknown = || Error::UnknownSymbol(symbol.to_string());
+        if let Some(n) = symbol.strip_prefix(':') {
+            let n: usize = n.parse().map_err(|_| unknown())?;
+            let owners = n.checked_sub(1).and_then(|l| self.lines.get(l)).ok_or_else(unknown)?;
+            // Preorder: the deepest owner is the innermost.
+            return owners.iter().copied().max_by_key(|&a| (self.depth(a), a)).ok_or_else(unknown);
+        }
+        let hits: Vec<usize> =
+            (0..self.anchors.len()).filter(|&i| self.qualified_name(i).as_deref() == Some(symbol)).collect();
+        // A wrapper and the declaration it wraps share a name: keep the outermost.
+        let outer: Vec<usize> =
+            hits.iter().copied().filter(|&i| !self.ancestors(i).any(|a| hits.contains(&a))).collect();
+        match outer.as_slice() {
+            [] => Err(unknown()),
+            [one] => Ok(*one),
+            many => Err(Error::AmbiguousSymbol {
+                symbol: symbol.to_string(),
+                candidates: many
+                    .iter()
+                    .map(|&i| format!("{} at byte {}", self.anchors[i].kind, self.anchors[i].span.0))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }),
+        }
+    }
+
+    fn ancestors(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.anchors[i].parent, |&a| self.anchors[a].parent)
+    }
+
+    fn depth(&self, i: usize) -> usize {
+        self.ancestors(i).count()
+    }
+}
+
+impl Repo {
+    /// Changes (first parents, newest first) that touched anchor `id` or
+    /// anything inside it, from its creation up to `rev`.
+    pub fn history(&self, rev: &Hash, id: NodeId, opts: HistoryOptions) -> Result<Vec<HistoryEntry>> {
+        // Walk back to the creating change (or the root).
+        let mut chain: Vec<(Hash, EditsObject)> = Vec::new();
+        let mut cur = *rev;
+        let mut created_at_root = false;
+        loop {
+            let c = self.change(&cur)?;
+            let edits = self.edits(&cur)?;
+            let created = edits.files.iter().any(|f| f.edits.iter().any(|e| matches!(e, Edit::Insert { id: x, .. } if *x == id)));
+            chain.push((cur, edits));
+            if created {
+                break;
+            }
+            match c.parents.first() {
+                Some(p) => cur = *p,
+                None => {
+                    created_at_root = true;
+                    break;
+                }
+            }
+        }
+        chain.reverse();
+
+        // Members: the anchor and its descendants, each with its parent.
+        let mut members: HashMap<NodeId, Option<NodeId>> = HashMap::from([(id, None)]);
+        if created_at_root {
+            let root = chain[0].0;
+            let map = self.identities(&root)?;
+            let mut parent_of: HashMap<NodeId, NodeId> = HashMap::new();
+            for entries in map.values() {
+                for e in entries {
+                    if let Some(p) = e.parent {
+                        parent_of.insert(e.id, p);
+                    }
+                }
+            }
+            for &x in parent_of.keys() {
+                let mut a = x;
+                while let Some(&p) = parent_of.get(&a) {
+                    if p == id {
+                        members.insert(x, parent_of.get(&x).copied());
+                        break;
+                    }
+                    a = p;
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (n, (hash, edits)) in chain.iter().enumerate() {
+            let creating = n == 0;
+            if creating && created_at_root {
+                out.push(HistoryEntry { change: *hash, edits: Vec::new() });
+                continue;
+            }
+            let all: Vec<(&str, &Edit)> =
+                edits.files.iter().flat_map(|f| f.edits.iter().map(move |e| (f.path.as_str(), e))).collect();
+            // Arrivals, to a fixpoint (a child's Insert may follow its parent's).
+            let mut inserted_here: std::collections::HashSet<NodeId> = Default::default();
+            loop {
+                let mut grew = false;
+                for (_, e) in &all {
+                    let (x, p) = match e {
+                        Edit::Insert { id: x, parent: Some(p), .. } => (*x, *p),
+                        Edit::Move { id: x, new_parent: Some(p), .. } => (*x, *p),
+                        _ => continue,
+                    };
+                    if x != id && members.contains_key(&p) && members.get(&x) != Some(&Some(p)) {
+                        members.insert(x, Some(p));
+                        if matches!(e, Edit::Insert { .. }) {
+                            inserted_here.insert(x);
+                        }
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            let mut picked = Vec::new();
+            for (path, e) in &all {
+                let x = e.id();
+                if !members.contains_key(&x) {
+                    continue;
+                }
+                let hidden = match e {
+                    Edit::Insert { parent, .. } => {
+                        creating && x != id
+                            || parent.is_some_and(|p| inserted_here.contains(&p) || (creating && p == id))
+                    }
+                    Edit::Update { trivia_only: true, .. } => opts.ignore_format,
+                    _ => false,
+                };
+                if !hidden {
+                    picked.push((path.to_string(), (*e).clone()));
+                }
+            }
+            // Departures: moved out of the set, or deleted.
+            let mut gone: Vec<NodeId> = Vec::new();
+            for (_, e) in &all {
+                match e {
+                    Edit::Move { id: x, new_parent, .. }
+                        if *x != id && members.contains_key(x) && !new_parent.is_some_and(|p| members.contains_key(&p)) =>
+                    {
+                        gone.push(*x)
+                    }
+                    Edit::Delete { id: x } if *x != id && members.contains_key(x) => gone.push(*x),
+                    _ => {}
+                }
+            }
+            for g in gone {
+                remove_subtree(&mut members, g);
+            }
+            if !picked.is_empty() {
+                out.push(HistoryEntry { change: *hash, edits: picked });
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+}
+
+/// Remove `x` and every member whose parent chain passes through it.
+fn remove_subtree(members: &mut HashMap<NodeId, Option<NodeId>>, x: NodeId) {
+    let under = |m: &HashMap<NodeId, Option<NodeId>>, start: NodeId| {
+        let mut a = start;
+        loop {
+            if a == x {
+                return true;
+            }
+            match m.get(&a).copied().flatten() {
+                Some(p) => a = p,
+                None => return false,
+            }
+        }
+    };
+    let doomed: Vec<NodeId> = members.keys().copied().filter(|&k| under(members, k)).collect();
+    for d in doomed {
+        members.remove(&d);
+    }
+}
