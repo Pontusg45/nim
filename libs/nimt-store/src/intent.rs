@@ -105,6 +105,33 @@ impl Repo {
             .filter(|v| !v.is_empty())
     }
 
+    /// Commit author: `$NIMT_AUTHOR`, else `.nimt/config` `user.name`, else
+    /// git's `user.name` (`~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`; a
+    /// tiny parser, no includes), else "unknown". The CLI's `--author`
+    /// overrides this.
+    /// `$NIMT_AUTHOR` or `.nimt/config` `user.name`, if set.
+    pub fn default_author_without_git(&self) -> Option<String> {
+        std::env::var("NIMT_AUTHOR").ok().filter(|s| !s.is_empty()).or_else(|| self.config_get("user.name"))
+    }
+
+    pub fn default_author(&self) -> String {
+        let git_name = || {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+            let xdg = std::env::var_os("XDG_CONFIG_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            [home.join(".gitconfig"), xdg.join("git").join("config")]
+                .iter()
+                .find_map(|p| fs::read_to_string(p).ok().and_then(|t| git_user_name(&t)))
+        };
+        std::env::var("NIMT_AUTHOR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.config_get("user.name"))
+            .or_else(git_name)
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
     /// Set (or, with `None`, remove) a `.nimt/config` value.
     pub fn config_set(&self, key: &str, value: Option<&str>) -> Result<()> {
         let old = fs::read_to_string(self.config_path()).unwrap_or_default();
@@ -117,5 +144,57 @@ impl Repo {
         body.push('\n');
         fs::write(self.config_path(), body)?;
         Ok(())
+    }
+}
+
+/// `name` under `[user]` in git-config text.
+pub fn git_user_name(text: &str) -> Option<String> {
+    let mut in_user = false;
+    for line in text.lines() {
+        // Strip `#` / `;` comments outside quotes.
+        let mut quoted = false;
+        let end = line
+            .char_indices()
+            .find(|&(_, c)| {
+                if c == '"' {
+                    quoted = !quoted;
+                }
+                !quoted && (c == '#' || c == ';')
+            })
+            .map_or(line.len(), |(i, _)| i);
+        let mut l = line[..end].trim();
+        if let Some(sec) = l.strip_prefix('[') {
+            let (name, rest) = sec.split_once(']').unwrap_or((sec, ""));
+            in_user = name.trim().eq_ignore_ascii_case("user");
+            // `[user] name = X` on one line.
+            l = rest.trim();
+            if !in_user || l.is_empty() {
+                continue;
+            }
+        }
+        if in_user {
+            if let Some((k, v)) = l.split_once('=') {
+                let v = v.trim().trim_matches('"').trim();
+                if k.trim().eq_ignore_ascii_case("name") && !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod git_name_tests {
+    use super::git_user_name;
+
+    #[test]
+    fn parses_user_name() {
+        assert_eq!(git_user_name("[user] name = One Line\n").as_deref(), Some("One Line"));
+        assert_eq!(git_user_name("[user]\n\tname = Bo # nick\n").as_deref(), Some("Bo"));
+        let t = "[core]\n\tname = no\n[user]\n\temail = a@b\n\tname = Ada Lovelace\n[other]\n\tname = x\n";
+        assert_eq!(git_user_name(t).as_deref(), Some("Ada Lovelace"));
+        assert_eq!(git_user_name("[user]\nname = \"Q R\"\n").as_deref(), Some("Q R"));
+        assert_eq!(git_user_name("[core]\nname = x\n"), None);
     }
 }

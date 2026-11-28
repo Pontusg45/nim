@@ -28,3 +28,10 @@ target
 node_modules
 ui/dist
 bun.lock
+
+# Demo recordings and scratch repos (scripts in demo/ are tracked)
+demo/out/
+demo/click
+*.mp4
+*.mov
+*.gif

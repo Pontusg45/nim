@@ -3,7 +3,11 @@
 use crate::buffer::Buffer;
 use crate::fuzzy::{list_files, rank};
 use crate::recent;
-use crate::view::EditorView;
+use crate::changes_panel::{ChangesPanel, Committed, OpenChanged};
+use crate::goto::{parse_line_col, qualified_names, rank_symbols};
+use crate::input::typed_text;
+use crate::status::{conflict_text, read_repo_info, RepoInfo};
+use crate::view::{EditorView, FileSynced};
 use gpui::{
     actions, div, prelude::*, px, rgb, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
     MouseButton, PathPromptOptions, Render, SharedString, Subscription, Window,
@@ -16,12 +20,14 @@ actions!(
     nimt_workspace,
     [
         OpenFile, CloseTab, NextTab, PrevTab, QuickOpen, SwitcherUp, SwitcherDown,
-        SwitcherConfirm, SwitcherCancel, SwitcherBackspace
+        SwitcherConfirm, SwitcherCancel, SwitcherBackspace, GotoLine, GotoSymbol
     ]
 );
 
 const MAX_RESULTS: usize = 12;
 const FILE_CAP: usize = 20_000;
+/// How often open files are compared with the disk.
+const EXTERNAL_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 // ---- pure helpers ----
 
@@ -107,13 +113,29 @@ pub fn load_file(file: &Path) -> std::io::Result<(Buffer, Option<Language>, Opti
 struct Tab {
     view: Entity<EditorView>,
     path: PathBuf,
-    _sub: Subscription,
+    _subs: Vec<Subscription>,
+}
+
+enum SwitchMode {
+    Files,
+    Line,
+    /// Outline item byte offsets, parallel to `Switcher::labels`.
+    Symbol(Vec<usize>),
 }
 
 struct Switcher {
+    mode: SwitchMode,
     query: String,
     selected: usize,
     results: Vec<usize>,
+    /// Candidate labels for `Symbol` mode (files use `Workspace::files`).
+    labels: Vec<String>,
+}
+
+enum Target {
+    File(String),
+    Offset(usize),
+    Line(usize, Option<usize>),
 }
 
 enum FocusTarget {
@@ -131,10 +153,27 @@ pub struct Workspace {
     files: Vec<String>,
     want_focus: FocusTarget,
     recent_file: Option<PathBuf>,
+    changes: Entity<ChangesPanel>,
+    repo_info: Option<RepoInfo>,
+    _subs: Vec<Subscription>,
+    _poll: Option<gpui::Task<()>>,
+    activation_sub: Option<Subscription>,
 }
 
 impl Workspace {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let changes = cx.new(ChangesPanel::new);
+        let subs = vec![
+            cx.subscribe(&changes, |ws: &mut Self, _, ev: &OpenChanged, cx| ws.open_path(&ev.0, cx)),
+            cx.subscribe(&changes, |ws: &mut Self, _, _: &Committed, cx| ws.after_commit(cx)),
+        ];
+        // Compare open files with the disk every couple of seconds.
+        let poll = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(EXTERNAL_POLL).await;
+            if this.update(cx, |ws, cx| ws.check_external(cx)).is_err() {
+                break;
+            }
+        });
         Workspace {
             root: None,
             tabs: Vec::new(),
@@ -145,12 +184,47 @@ impl Workspace {
             files: Vec::new(),
             want_focus: FocusTarget::Content,
             recent_file: recent::recent_file(),
+            changes,
+            repo_info: None,
+            _subs: subs,
+            _poll: Some(poll),
+            activation_sub: None,
         }
     }
 
     pub fn set_root(&mut self, root: PathBuf) {
         self.root = Some(root.canonicalize().unwrap_or(root));
         self.files.clear();
+    }
+
+    /// Compare every tab with its file on disk (timer and window activation).
+    fn check_external(&mut self, cx: &mut Context<Self>) {
+        for t in &self.tabs {
+            t.view.update(cx, |v, cx| v.check_external(cx));
+        }
+    }
+
+    /// Re-read the bookmark and HEAD hash (background) and the change list.
+    fn refresh_repo(&mut self, cx: &mut Context<Self>) {
+        self.changes.update(cx, |c, cx| c.refresh(cx));
+        let Some(root) = self.root.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let info = cx.background_executor().spawn(async move { read_repo_info(&root) }).await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.repo_info != info {
+                    ws.repo_info = info;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn after_commit(&mut self, cx: &mut Context<Self>) {
+        for t in &self.tabs {
+            t.view.update(cx, |v, cx| v.refresh_head(cx));
+        }
+        self.refresh_repo(cx);
     }
 
     pub fn tab_count(&self) -> usize {
@@ -177,13 +251,28 @@ impl Workspace {
                 return;
             }
         };
-        if self.root.is_none() {
+        let first_root = self.root.is_none();
+        if first_root {
             self.set_root(root_for_file(path));
         }
         let file = path.to_path_buf();
-        let view = cx.new(|cx| EditorView::new(buffer, file, lang, head, cx));
-        let sub = cx.observe(&view, |_, _, cx| cx.notify());
-        self.tabs.push(Tab { view, path: key.clone(), _sub: sub });
+        let panel = self.changes.clone();
+        let view = cx.new(|cx| {
+            let mut v = EditorView::new(buffer, file, lang, head, cx);
+            v.set_changes(panel);
+            v
+        });
+        let subs = vec![
+            cx.observe(&view, |_, _, cx| cx.notify()),
+            cx.subscribe(&view, |ws: &mut Self, _, _: &FileSynced, cx| ws.refresh_repo(cx)),
+        ];
+        self.tabs.push(Tab { view, path: key.clone(), _subs: subs });
+        // Also when the root came from a directory argument (set before any
+        // tab existed); `set_start` ignores an unchanged root.
+        if let Some(root) = self.root.clone() {
+            self.changes.update(cx, |c, cx| c.set_start(root, cx));
+        }
+        self.refresh_repo(cx);
         if let Some(f) = &self.recent_file {
             if let Err(e) = recent::record(f, &key) {
                 eprintln!("nimt-editor: cannot update recent files: {e}");
@@ -297,8 +386,30 @@ impl Workspace {
     fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone().or_else(|| std::env::current_dir().ok()) else { return };
         self.files = list_files(&root, FILE_CAP);
-        let mut sw = Switcher { query: String::new(), selected: 0, results: Vec::new() };
+        let mut sw = Switcher { mode: SwitchMode::Files, query: String::new(), selected: 0, results: Vec::new(), labels: Vec::new() };
         sw.results = rank("", &self.files, MAX_RESULTS);
+        self.switcher = Some(sw);
+        window.focus(&self.switcher_focus);
+        cx.notify();
+    }
+
+    fn goto_line(&mut self, _: &GotoLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let sw = Switcher { mode: SwitchMode::Line, query: String::new(), selected: 0, results: Vec::new(), labels: Vec::new() };
+        self.switcher = Some(sw);
+        window.focus(&self.switcher_focus);
+        cx.notify();
+    }
+
+    fn goto_symbol(&mut self, _: &GotoSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(self.active) else { return };
+        let items = t.view.read(cx).outline_items(cx);
+        let labels = qualified_names(&items);
+        let offsets = items.iter().map(|i| i.offset).collect();
+        let mut sw = Switcher { mode: SwitchMode::Symbol(offsets), query: String::new(), selected: 0, results: Vec::new(), labels };
+        sw.results = rank_symbols("", &sw.labels, MAX_RESULTS);
         self.switcher = Some(sw);
         window.focus(&self.switcher_focus);
         cx.notify();
@@ -312,20 +423,17 @@ impl Workspace {
 
     fn requery(&mut self) {
         if let Some(sw) = &mut self.switcher {
-            sw.results = rank(&sw.query, &self.files, MAX_RESULTS);
+            sw.results = match sw.mode {
+                SwitchMode::Files => rank(&sw.query, &self.files, MAX_RESULTS),
+                SwitchMode::Symbol(_) => rank_symbols(&sw.query, &sw.labels, MAX_RESULTS),
+                SwitchMode::Line => Vec::new(),
+            };
             sw.selected = 0;
         }
     }
 
     fn switcher_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let m = &e.keystroke.modifiers;
-        if m.platform || m.control || m.alt {
-            return;
-        }
-        let Some(ch) = e.keystroke.key_char.as_deref() else { return };
-        if ch.chars().any(char::is_control) {
-            return;
-        }
+        let Some(ch) = typed_text(e) else { return };
         if let Some(sw) = &mut self.switcher {
             sw.query.push_str(ch);
             self.requery();
@@ -355,27 +463,51 @@ impl Workspace {
         self.close_switcher(cx);
     }
     fn switcher_confirm(&mut self, _: &SwitcherConfirm, _: &mut Window, cx: &mut Context<Self>) {
-        let picked = self
-            .switcher
-            .as_ref()
-            .and_then(|sw| sw.results.get(sw.selected))
-            .map(|&i| self.files[i].clone());
+        let Some(sw) = self.switcher.as_ref() else { return };
+        let pick = sw.results.get(sw.selected).copied();
+        let target = match &sw.mode {
+            SwitchMode::Files => pick.map(|i| Target::File(self.files[i].clone())),
+            SwitchMode::Symbol(offsets) => pick.map(|i| Target::Offset(offsets[i])),
+            SwitchMode::Line => parse_line_col(&sw.query).map(|(l, c)| Target::Line(l, c)),
+        };
         self.close_switcher(cx);
-        if let (Some(rel), Some(root)) = (picked, self.root.clone()) {
-            self.open_path(&root.join(rel), cx);
+        match target {
+            Some(Target::File(rel)) => {
+                if let Some(root) = self.root.clone() {
+                    self.open_path(&root.join(rel), cx);
+                }
+            }
+            Some(Target::Offset(off)) => self.with_active(cx, |v, cx| v.goto_offset(off, cx)),
+            Some(Target::Line(l, c)) => self.with_active(cx, |v, cx| v.goto_line_col(l, c, cx)),
+            None => {}
         }
     }
 
-    fn render_switcher(&self, sw: &Switcher) -> impl IntoElement {
+    fn with_active(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut EditorView, &mut Context<EditorView>)) {
+        if let Some(t) = self.tabs.get(self.active) {
+            t.view.update(cx, f);
+        }
+    }
+
+    fn render_switcher(&self, sw: &Switcher, line_count: usize) -> impl IntoElement {
+        let names: &[String] = match sw.mode {
+            SwitchMode::Files => &self.files,
+            _ => &sw.labels,
+        };
         let rows = sw.results.iter().enumerate().map(|(row, &i)| {
             div()
                 .px_3()
                 .py_1()
                 .when(row == sw.selected, |d| d.bg(rgb(0x2c313a)))
-                .child(SharedString::from(self.files[i].clone()))
+                .child(SharedString::from(names[i].clone()))
         });
+        let hint = match sw.mode {
+            SwitchMode::Files => "Go to file...".to_string(),
+            SwitchMode::Symbol(_) => "Go to symbol...".to_string(),
+            SwitchMode::Line => format!("Go to line (1-{line_count}, LINE:COL)..."),
+        };
         let query = if sw.query.is_empty() {
-            SharedString::from("Go to file...")
+            SharedString::from(hint)
         } else {
             SharedString::from(sw.query.clone())
         };
@@ -420,6 +552,8 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let unsaved = self.tabs.iter().filter(|t| t.view.read(cx).is_dirty()).count();
+        self.changes.update(cx, |c, cx| c.set_unsaved(unsaved, cx));
         if matches!(self.want_focus, FocusTarget::Content) && self.switcher.is_none() {
             self.want_focus = FocusTarget::None;
             match self.tabs.get(self.active) {
@@ -427,6 +561,15 @@ impl Render for Workspace {
                 None => window.focus(&self.focus),
             }
         }
+        if self.activation_sub.is_none() {
+            self.activation_sub = Some(cx.observe_window_activation(window, |ws, window, cx| {
+                if window.is_window_active() {
+                    ws.check_external(cx);
+                    ws.refresh_repo(cx);
+                }
+            }));
+        }
+        let line_count = self.tabs.get(self.active).map_or(0, |t| t.view.read(cx).line_count());
         let title = match self.tabs.get(self.active) {
             Some(t) => {
                 let v = t.view.read(cx);
@@ -479,6 +622,46 @@ impl Render for Workspace {
                 .child("cmd-o to open a file \u{b7} cmd-p to switch files"),
         };
 
+        let status_bar = self.tabs.get(self.active).map(|t| {
+            let st = t.view.read(cx).status(cx);
+            let item = |text: String| div().flex_none().child(SharedString::from(text));
+            let conflicts = conflict_text(st.conflicts).map(|text| {
+                let first = st.first_conflict;
+                div()
+                    .flex_none()
+                    .text_color(rgb(0xe06c75))
+                    .hover(|s| s.text_color(rgb(0xdcdfe4)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |ws, _, _, cx| {
+                            if let Some(off) = first {
+                                ws.with_active(cx, |v, cx| v.goto_offset(off, cx));
+                            }
+                        }),
+                    )
+                    .child(SharedString::from(text))
+            });
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap_4()
+                .px_3()
+                .h(px(22.))
+                .w_full()
+                .bg(rgb(0x21252b))
+                .border_t_1()
+                .border_color(rgb(0x2c313a))
+                .text_size(px(12.))
+                .text_color(rgb(0x7f848e))
+                .child(item(st.cursor))
+                .child(item(st.language.to_string()))
+                .child(item(st.indent))
+                .children(self.repo_info.as_ref().map(|r| item(r.text())))
+                .children(conflicts)
+        });
+
         div()
             .key_context("Workspace")
             .track_focus(&self.focus)
@@ -487,6 +670,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::quick_open))
+            .on_action(cx.listener(Self::goto_line))
+            .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(Self::switcher_up))
             .on_action(cx.listener(Self::switcher_down))
             .on_action(cx.listener(Self::switcher_confirm))
@@ -501,7 +686,8 @@ impl Render for Workspace {
             .text_color(rgb(0xdcdfe4))
             .children(tab_bar)
             .child(content)
-            .children(self.switcher.as_ref().map(|sw| self.render_switcher(sw)))
+            .children(status_bar)
+            .children(self.switcher.as_ref().map(|sw| self.render_switcher(sw, line_count)))
     }
 }
 

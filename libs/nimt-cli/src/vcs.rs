@@ -520,17 +520,23 @@ pub fn run(m: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-/// `--author`, else `$NIMT_AUTHOR`, else `.nimt/config` `user.name`, else
-/// git's `user.name`, else "unknown".
+/// `--author`, else `Repo::default_author` (`$NIMT_AUTHOR`, `.nimt/config`,
+/// git `user.name`, "unknown").
 fn author(sub: &ArgMatches, repo: &Repo) -> String {
-    sub.get_one::<String>("author")
-        .cloned()
-        .or_else(|| std::env::var("NIMT_AUTHOR").ok().filter(|s| !s.is_empty()))
-        .or_else(|| repo.config_get("user.name"))
-        .or_else(|| {
-            git2::Config::open_default().ok().and_then(|c| c.get_string("user.name").ok()).filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
+    // git2 knows includes and system config; the store's own lookup covers
+    // $NIMT_AUTHOR and .nimt/config first, and parses ~/.gitconfig as a fallback.
+    if let Some(a) = sub.get_one::<String>("author") {
+        return a.clone();
+    }
+    let a = repo.default_author_without_git();
+    if let Some(a) = a {
+        return a;
+    }
+    git2::Config::open_default()
+        .ok()
+        .and_then(|c| c.get_string("user.name").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| repo.default_author())
 }
 
 /// Trailing `-- <paths>…` filter.
