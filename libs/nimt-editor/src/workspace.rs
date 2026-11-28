@@ -488,25 +488,54 @@ impl Workspace {
             }),
             cx.subscribe(view, |ws: &mut Self, v, ev: &RestoreRequest, cx| ws.restore_statement(&v, ev, cx)),
             cx.subscribe(view, |ws: &mut Self, _, ev: &DiffRequest, cx| ws.open_diff(ev, cx)),
-            cx.subscribe(view, |ws: &mut Self, _, ev: &OpenLiveAt, cx| {
-                ws.open_path(&ev.live, cx);
-                ws.with_active(cx, |v, cx| v.goto_line_col(ev.line, None, cx));
-            }),
+            cx.subscribe(view, |ws: &mut Self, _, ev: &OpenLiveAt, cx| ws.open_live_at(ev, cx)),
         ]
     }
 
-    /// Open `ev.change` of `live` as a read-only tab in the focused pane.
+    /// (pane, index) of the tab with `key`, in any pane.
+    fn find_tab(&self, key: &Path) -> Option<(usize, usize)> {
+        self.panes.iter().enumerate().find_map(|(pi, p)| p.tabs.iter().position(|t| t.path == key).map(|ix| (pi, ix)))
+    }
+
+    fn show_tab(&mut self, pi: usize, ix: usize, cx: &mut Context<Self>) {
+        self.focus_pane(pi, cx);
+        self.activate(ix, cx);
+    }
+
+    /// A diff tab's line was clicked: commit diffs open that revision at the
+    /// line; working-copy diffs jump in the live buffer (mapped through the
+    /// statement when it has unsaved edits).
+    fn open_live_at(&mut self, ev: &OpenLiveAt, cx: &mut Context<Self>) {
+        match ev.at {
+            Some(change) => {
+                self.open_revision(&ev.live, &OpenRevision { change, anchor: None }, cx);
+                self.with_active(cx, |v, cx| v.goto_line_col(ev.line, None, cx));
+            }
+            None => {
+                let key = ev.live.canonicalize().unwrap_or_else(|_| ev.live.clone());
+                match self.find_tab(&key) {
+                    Some((pi, ix)) => self.show_tab(pi, ix, cx),
+                    None => self.open_path(&ev.live, cx),
+                }
+                self.with_active(cx, |v, cx| v.goto_diff_line(ev.line, ev.node, cx));
+            }
+        }
+    }
+
+    /// Open `ev.change` of `live` as a read-only tab (an existing one in any
+    /// pane is shown instead).
     fn open_revision(&mut self, live: &Path, ev: &OpenRevision, cx: &mut Context<Self>) {
         let live_key = live.canonicalize().unwrap_or_else(|_| live.to_path_buf());
         let key = PathBuf::from(format!("{}@{}", live_key.display(), ev.change));
-        if let Some(ix) = self.pane().tabs.iter().position(|t| t.path == key) {
-            self.activate(ix, cx);
+        if let Some((pi, ix)) = self.find_tab(&key) {
+            self.show_tab(pi, ix, cx);
             return;
         }
         let travel = match timetravel::open(live, ev.change, ev.anchor) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("nimt-editor: cannot open {} at {}: {e}", live.display(), ev.change.short());
+                self.set_note(format!("Cannot open {} at {}: {e}", live.display(), &ev.change.short()[..8]), cx);
                 return;
             }
         };
@@ -518,12 +547,14 @@ impl Workspace {
         self.activate(ix, cx);
     }
 
-    /// Open the structural diff of `req` in a read-only tab of the focused pane.
+    /// Open the structural diff of `req` in a read-only tab (an existing one
+    /// in any pane is recomputed and shown).
     fn open_diff(&mut self, req: &DiffRequest, cx: &mut Context<Self>) {
         let data = match diffview::load(req) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("nimt-editor: cannot diff {}: {e}", req.live.display());
+                self.set_note(format!("Cannot diff {}: {e}", req.live.display()), cx);
                 return;
             }
         };
@@ -531,20 +562,45 @@ impl Workspace {
         let key = PathBuf::from(format!("{}@diff:{}", live_key.display(), data.key));
         let mut data = data;
         data.live = live_key;
-        let pi = self.focused;
-        if let Some(ix) = self.panes[pi].tabs.iter().position(|t| t.path == key) {
+        if let Some((pi, ix)) = self.find_tab(&key) {
             // Re-open fresh: the working copy may have changed since.
-            let view = cx.new(|cx| EditorView::new_diff(data, key.clone(), cx));
-            let subs = self.view_subs(&view, cx);
-            self.panes[pi].tabs[ix] = Tab { view, path: key, _subs: subs };
-            self.activate(ix, cx);
+            self.replace_diff_tab(pi, ix, data, key, cx);
+            self.show_tab(pi, ix, cx);
             return;
         }
         let view = cx.new(|cx| EditorView::new_diff(data, key.clone(), cx));
         let subs = self.view_subs(&view, cx);
+        let pi = self.focused;
         self.panes[pi].tabs.push(Tab { view, path: key, _subs: subs });
         let ix = self.panes[pi].tabs.len() - 1;
         self.activate(ix, cx);
+    }
+
+    fn replace_diff_tab(&mut self, pi: usize, ix: usize, data: diffview::DiffData, key: PathBuf, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| EditorView::new_diff(data, key.clone(), cx));
+        let subs = self.view_subs(&view, cx);
+        self.panes[pi].tabs[ix] = Tab { view, path: key, _subs: subs };
+    }
+
+    /// Recompute every open diff tab (the working copy or HEAD changed).
+    fn refresh_diff_tabs(&mut self, cx: &mut Context<Self>) {
+        let mut todo = Vec::new();
+        for (pi, p) in self.panes.iter().enumerate() {
+            for (ix, t) in p.tabs.iter().enumerate() {
+                let s = t.path.to_string_lossy();
+                if let Some((live, k)) = s.rsplit_once("@diff:") {
+                    if let Some((from, to)) = diffview::parse_key(k) {
+                        todo.push((pi, ix, DiffRequest { live: PathBuf::from(live), from: Some(from), to }));
+                    }
+                }
+            }
+        }
+        for (pi, ix, req) in todo {
+            let Ok(mut data) = diffview::load(&req) else { continue };
+            data.live = req.live.clone();
+            let key = self.panes[pi].tabs[ix].path.clone();
+            self.replace_diff_tab(pi, ix, data, key, cx);
+        }
     }
 
     /// Apply a revision tab's "restore this statement" to the live file's
@@ -1072,50 +1128,22 @@ impl Workspace {
         })
     }
 
-    /// Check out or merge bookmark `name`: save-all prompt when tabs have
-    /// unsaved edits, the repo operation on the background executor, then
-    /// `finish_op`.
+    /// Check out or merge bookmark `name`. Never saves anything: tabs with
+    /// unsaved edits block the operation (a save would make the working copy
+    /// differ from HEAD, which the repo refuses anyway); then the repo
+    /// operation runs on the background executor and `finish_op` follows.
     fn run_op(&mut self, op: BmOp, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         if self.busy {
             return;
         }
-        self.busy = true;
         self.note = None;
-        let dirty = self.first_dirty(cx).is_some();
-        let verb = if op == BmOp::Merge { "merging" } else { "checking out" };
-        let prompt = dirty.then(|| {
-            window.prompt(
-                gpui::PromptLevel::Warning,
-                &format!("Save all unsaved files before {verb} {name}?"),
-                Some("Unsaved edits would be lost or block the operation."),
-                &["Save all and continue", "Cancel"],
-                cx,
-            )
-        });
+        if self.first_dirty(cx).is_some() {
+            self.show_dirty_prompt(window, cx);
+            return;
+        }
+        self.busy = true;
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(rx) = prompt {
-                if rx.await.ok() != Some(0) {
-                    let _ = this.update(cx, |ws, cx| ws.busy = false);
-                    return;
-                }
-                loop {
-                    let Ok(Some(view)) = this.update(cx, |ws, cx| ws.first_dirty(cx)) else { break };
-                    let (tx, rx) = futures::channel::oneshot::channel();
-                    let sent = view.update_in(cx, |v, window, cx| {
-                        v.save_formatted(window, cx, move |_, ok, _, _| {
-                            let _ = tx.send(ok);
-                        })
-                    });
-                    if sent.is_err() || rx.await != Ok(true) {
-                        let _ = this.update(cx, |ws, cx| {
-                            ws.busy = false;
-                            ws.set_note(format!("Save failed \u{2014} {verb} cancelled"), cx);
-                        });
-                        return;
-                    }
-                }
-            }
             let n = name.clone();
             let res = cx
                 .background_executor()
@@ -1134,6 +1162,26 @@ impl Workspace {
         .detach();
     }
 
+    /// "Save and commit (or discard) your changes ..." with a shortcut to the Changes panel.
+    fn show_dirty_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_note(bookmarks::DIRTY_MESSAGE.to_string(), cx);
+        let rx = window.prompt(
+            gpui::PromptLevel::Warning,
+            bookmarks::DIRTY_MESSAGE,
+            Some("Commit or discard the changes in the Changes panel (right), then try again."),
+            &["Open Changes panel", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if rx.await.ok() == Some(0) {
+                let _ = this.update_in(cx, |ws, window, cx| {
+                    ws.changes.read(cx).focus_commit(window);
+                });
+            }
+        })
+        .detach();
+    }
+
     fn finish_op(&mut self, res: Result<OpReport, OpError>, window: &mut Window, cx: &mut Context<Self>) {
         match res {
             Ok(report) => {
@@ -1145,24 +1193,7 @@ impl Workspace {
                 self.set_note(report.note, cx);
                 self.refresh_repo(cx);
             }
-            Err(OpError::Dirty(msg)) => {
-                self.set_note(msg.clone(), cx);
-                let rx = window.prompt(
-                    gpui::PromptLevel::Warning,
-                    &msg,
-                    Some("Commit or discard the saved changes (Changes panel, right), then try again."),
-                    &["Open Changes panel", "Close"],
-                    cx,
-                );
-                cx.spawn_in(window, async move |this, cx| {
-                    if rx.await.ok() == Some(0) {
-                        let _ = this.update_in(cx, |ws, window, cx| {
-                            ws.changes.read(cx).focus_commit(window);
-                        });
-                    }
-                })
-                .detach();
-            }
+            Err(OpError::Dirty(_)) => self.show_dirty_prompt(window, cx),
             Err(OpError::Other(msg)) => self.set_note(msg, cx),
         }
     }
@@ -1171,10 +1202,17 @@ impl Workspace {
     /// refresh blame / HEAD caches, the Changes panel and the file tree.
     fn reload_everything(&mut self, cx: &mut Context<Self>) {
         for v in self.all_views() {
-            if !v.read(cx).is_read_only() {
-                v.update(cx, |v, cx| v.reload_from_disk(cx));
+            let (read_only, dirty) = {
+                let v = v.read(cx);
+                (v.is_read_only(), v.is_dirty())
+            };
+            if read_only {
+                continue; // revision and diff tabs: handled below / left as they are
             }
+            // Unsaved edits are kept; the "changed on disk" bar offers reload / keep mine.
+            v.update(cx, |v, cx| if dirty { v.check_external(cx) } else { v.reload_from_disk(cx) });
         }
+        self.refresh_diff_tabs(cx);
         self.after_commit(cx);
         self.tree.update(cx, |t, cx| t.refresh(cx));
     }

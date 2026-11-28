@@ -46,6 +46,8 @@ pub struct Travel {
     pub entries: Vec<Hash>,
     pub idx: usize,
     pub rev: Revision,
+    /// Shown in the tab when opening was degraded (e.g. history unavailable).
+    pub note: Option<String>,
 }
 
 fn open_repo(file: &Path) -> Result<(Repo, String), String> {
@@ -74,22 +76,43 @@ pub fn load_revision(repo: &Repo, rel: &str, change: Hash, anchor: Option<NodeId
     Ok(Revision { change, author: c.author, timestamp: c.timestamp, message: c.message, text, span })
 }
 
-/// Open `change` of the live file `live`.
+/// Put `change` into `entries` (newest first) at its place by commit order
+/// (`is_ancestor(a, b)`: `a` is an ancestor of `b`), unless present. Returns
+/// its index.
+pub fn insert_by_order(entries: &mut Vec<Hash>, change: Hash, is_ancestor: impl Fn(&Hash, &Hash) -> bool) -> usize {
+    if let Some(i) = entries.iter().position(|h| *h == change) {
+        return i;
+    }
+    let at = entries.iter().position(|e| is_ancestor(e, &change)).unwrap_or(entries.len());
+    entries.insert(at, change);
+    at
+}
+
+/// Open `change` of the live file `live`. The clicked change is always
+/// reachable in the stepping list; when history cannot be read the tab
+/// opens on that single revision with a note.
 pub fn open(live: &Path, change: Hash, anchor: Option<NodeId>) -> Result<Travel, String> {
     let (repo, rel) = open_repo(live)?;
-    let entries = match (anchor, repo.head().map_err(|e| e.to_string())?) {
-        (Some(id), Some(head)) => repo
-            .history(&head, id, HistoryOptions::default())
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|e| e.change)
-            .collect(),
-        _ => Vec::new(),
+    let mut note = None;
+    let mut entries: Vec<Hash> = Vec::new();
+    if let Some(id) = anchor {
+        let hist = repo.head().and_then(|h| match h {
+            Some(head) => repo.history(&head, id, HistoryOptions::default()).map(|v| v.into_iter().map(|e| e.change).collect()),
+            None => Ok(Vec::new()),
+        });
+        match hist {
+            Ok(v) => entries = v,
+            Err(e) => note = Some(format!("history unavailable: {e}")),
+        }
+    }
+    let idx = if entries.is_empty() {
+        entries.push(change);
+        0
+    } else {
+        insert_by_order(&mut entries, change, |a, b| repo.is_ancestor(a, b).unwrap_or(false))
     };
-    let idx = entries.iter().position(|h| *h == change).unwrap_or(0);
-    let entries = if entries.is_empty() { vec![change] } else { entries };
     let rev = load_revision(&repo, &rel, change, anchor)?;
-    Ok(Travel { live: live.to_path_buf(), rel, anchor, entries, idx, rev })
+    Ok(Travel { live: live.to_path_buf(), rel, anchor, entries, idx, rev, note })
 }
 
 impl Travel {
@@ -207,6 +230,35 @@ mod tests {
         assert!(t.step(1).unwrap());
         assert!(!t.step(1).unwrap(), "already oldest");
         assert!(t.rev.text.contains("return 1;"));
+    }
+
+    #[test]
+    fn open_inserts_change_missing_from_history() {
+        let (_d, file, hs) = repo3();
+        let (repo, rel) = open_repo(&file).unwrap();
+        let head_fa = repo.head_anchors(&rel).unwrap().unwrap();
+        // `function g` was never touched after c0: its history is just c0.
+        let g = head_fa.0.anchors.iter().find(|a| a.name.as_deref() == Some("g")).unwrap().id;
+        let t = open(&file, hs[2], Some(g)).unwrap();
+        assert_eq!(t.entries.first(), Some(&hs[2]), "{:?}", t.entries);
+        assert_eq!(t.entries[t.idx], hs[2]);
+        assert!(t.entries.contains(&hs[0]));
+        assert_eq!(t.rev.change, hs[2]);
+    }
+
+    #[test]
+    fn insert_by_order_places_by_ancestry() {
+        let h = |n: u8| Hash([n; 32]);
+        // Chain 1 <- 2 <- 3 <- 4 (larger = newer).
+        let anc = |a: &Hash, b: &Hash| a.0[0] < b.0[0];
+        let mut e = vec![h(4), h(1)];
+        assert_eq!(insert_by_order(&mut e, h(3), anc), 1);
+        assert_eq!(e, vec![h(4), h(3), h(1)]);
+        assert_eq!(insert_by_order(&mut e, h(3), anc), 1, "already there");
+        let mut e = vec![h(3)];
+        assert_eq!(insert_by_order(&mut e, h(5), anc), 0);
+        assert_eq!(insert_by_order(&mut e, h(1), anc), 2);
+        assert_eq!(e, vec![h(5), h(3), h(1)]);
     }
 
     #[test]

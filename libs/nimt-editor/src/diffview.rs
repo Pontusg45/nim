@@ -24,8 +24,47 @@ pub struct DiffRequest {
 #[derive(Debug, Clone)]
 pub struct OpenLiveAt {
     pub live: PathBuf,
-    /// 1-based.
+    /// 1-based line in the diff's right-hand text.
     pub line: usize,
+    /// Statement the line belongs to (id, line offset within it), for
+    /// mapping into a live buffer with unsaved edits.
+    pub node: Option<(NodeId, usize)>,
+    /// Commit diffs (`to: Some(c)`): open the file as of `c`, not the live buffer.
+    pub at: Option<Hash>,
+}
+
+/// Right-hand line to jump to for row `ix`: its own right line, else the
+/// nearest right-side line (deleted-only rows).
+pub fn jump_target(rows: &[Row], ix: usize) -> Option<usize> {
+    let right = |i: usize| rows.get(i).and_then(|r| r.right.as_ref()).map(|s| s.line);
+    if let Some(l) = right(ix) {
+        return Some(l);
+    }
+    (1..rows.len()).find_map(|d| ix.checked_sub(d).and_then(right).or_else(|| right(ix + d)))
+}
+
+/// Line (0-based) of the live text for a clicked right-hand `line`: the
+/// statement `node` found in the live anchors (`live` = their anchors and the
+/// text they were computed for), else the nearest existing line.
+pub fn map_line_to_live(node: Option<(NodeId, usize)>, line: usize, live: Option<(&FileAnchors, &str)>, line_count: usize) -> usize {
+    if let (Some((id, delta)), Some((fa, text))) = (node, live) {
+        if let Some(a) = fa.anchors.iter().find(|a| a.id == id) {
+            let nl = |upto: usize| text.get(..upto.min(text.len())).map_or(0, |t| t.matches('\n').count());
+            let (s, e) = (a.span.0 as usize, a.span.1 as usize);
+            let first = nl(s);
+            let last = nl(e.saturating_sub(1).max(s)).max(first);
+            return (first + delta).min(last).min(line_count.saturating_sub(1));
+        }
+    }
+    line.min(line_count.saturating_sub(1))
+}
+
+/// `<from>:<to|work>` (a diff tab key) back into its revisions.
+pub fn parse_key(key: &str) -> Option<(Hash, Option<Hash>)> {
+    let (from, to) = key.split_once(':')?;
+    let from = from.parse().ok()?;
+    let to = if to == "work" { None } else { Some(to.parse().ok()?) };
+    Some((from, to))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +149,9 @@ pub fn fold(rows: &[Row], context: usize, expanded: &HashSet<usize>) -> Vec<Item
 
 // ---- text helpers ----
 
-/// Lines without their terminators, and each line's start offset.
+/// Lines without their terminators, and each line's start offset. Lines end
+/// at `\n` only (a trailing `\r` of CRLF is dropped; a lone `\r` stays part
+/// of the line). Both the line diff and `Ctx.starts` use exactly this split.
 pub fn split_lines(text: &str) -> (Vec<&str>, Vec<usize>) {
     let mut lines = Vec::new();
     let mut starts = Vec::new();
@@ -298,9 +339,8 @@ fn mark_kind(m: Option<Mark>) -> Option<RowKind> {
 }
 
 /// Clip absolute ranges to line `line` as ranges relative to its start.
-fn line_hl(hl: &[Range<usize>], starts: &[usize], line: usize, text_len: usize, line_len: usize) -> Vec<Range<usize>> {
-    let s = starts[line];
-    let _ = text_len;
+fn line_hl(hl: &[Range<usize>], starts: &[usize], line: usize, line_len: usize) -> Vec<Range<usize>> {
+    let Some(&s) = starts.get(line) else { return Vec::new() };
     let mut out: Vec<Range<usize>> = hl
         .iter()
         .filter_map(|r| {
@@ -323,16 +363,16 @@ pub fn align(old: &str, new: &str, old_fa: &FileAnchors, new_fa: &FileAnchors, f
     let oi = build_side(&oc, &edits, true, fd, &nc);
     let ni = build_side(&nc, &edits, false, fd, &oc);
     let mut rows = Vec::new();
-    let diff = TextDiff::from_lines(old, new);
+    let diff = TextDiff::configure().diff_slices(&ol, &nl);
     let left_only = |l: usize| {
-        let k = match mark_kind(oi.marks[l]) {
+        let k = match mark_kind(oi.marks.get(l).copied().flatten()) {
             Some(RowKind::Moved) => RowKind::Moved,
             _ => RowKind::Deleted,
         };
         Row::new(Some(l), None, k)
     };
     let right_only = |r: usize| {
-        let k = match mark_kind(ni.marks[r]) {
+        let k = match mark_kind(ni.marks.get(r).copied().flatten()) {
             Some(RowKind::Moved) => RowKind::Moved,
             _ => RowKind::Inserted,
         };
@@ -351,7 +391,7 @@ pub fn align(old: &str, new: &str, old_fa: &FileAnchors, new_fa: &FileAnchors, f
                 let (mut i, mut j) = (old_index, new_index);
                 let (ie, je) = (old_index + old_len, new_index + new_len);
                 while i < ie && j < je {
-                    let (lm, rm) = (oi.marks[i], ni.marks[j]);
+                    let (lm, rm) = (oi.marks.get(i).copied().flatten(), ni.marks.get(j).copied().flatten());
                     if matches!(lm, Some(Mark::Deleted | Mark::Moved)) {
                         rows.push(left_only(i));
                         i += 1;
@@ -375,11 +415,11 @@ pub fn align(old: &str, new: &str, old_fa: &FileAnchors, new_fa: &FileAnchors, f
     }
     for r in &mut rows {
         if let Some(s) = &mut r.left {
-            s.hl = line_hl(&oi.hl, &oc.starts, s.line, old.len(), ol[s.line].len());
+            s.hl = line_hl(&oi.hl, &oc.starts, s.line, ol.get(s.line).map_or(0, |l| l.len()));
             r.left_note = oi.notes.get(&s.line).cloned();
         }
         if let Some(s) = &mut r.right {
-            s.hl = line_hl(&ni.hl, &nc.starts, s.line, new.len(), nl[s.line].len());
+            s.hl = line_hl(&ni.hl, &nc.starts, s.line, nl.get(s.line).map_or(0, |l| l.len()));
             r.right_note = ni.notes.get(&s.line).cloned();
         }
         // A paired row whose text differs but carries no structural mark
@@ -393,7 +433,7 @@ pub fn line_rows(old: &str, new: &str) -> Vec<Row> {
     let (ol, _) = split_lines(old);
     let (nl, _) = split_lines(new);
     let mut rows = Vec::new();
-    for op in TextDiff::from_lines(old, new).ops() {
+    for op in TextDiff::configure().diff_slices(&ol, &nl).ops() {
         match *op {
             DiffOp::Equal { old_index, new_index, len } => {
                 for k in 0..len {
@@ -409,7 +449,7 @@ pub fn line_rows(old: &str, new: &str) -> Vec<Row> {
             DiffOp::Replace { old_index, old_len, new_index, new_len } => {
                 let n = old_len.min(new_len);
                 for k in 0..n {
-                    let (a, b) = (ol[old_index + k], nl[new_index + k]);
+                    let (a, b) = (ol.get(old_index + k).copied().unwrap_or(""), nl.get(new_index + k).copied().unwrap_or(""));
                     let mut row = Row::new(Some(old_index + k), Some(new_index + k), RowKind::Updated);
                     let (ha, hb) = changed_middle(a, b);
                     row.left.as_mut().unwrap().hl = ha;
@@ -451,6 +491,11 @@ pub struct DiffData {
     /// Key for the tab (`<from>:<to|work>`).
     pub key: String,
     pub structural: bool,
+    /// Commit diffs: the change shown (jumps open that revision).
+    pub to: Option<Hash>,
+    /// Per right-hand line: the committed statement it sits in and its line
+    /// offset inside it (working-copy structural diffs only).
+    pub new_nodes: Vec<Option<(NodeId, usize)>>,
 }
 
 fn open_repo(file: &Path) -> Result<(Repo, String), String> {
@@ -469,11 +514,26 @@ pub fn resolve(repo: &Repo, req: &DiffRequest) -> Result<(Hash, Option<Hash>), S
         (Some(f), t) => Ok((f, t)),
         (None, Some(t)) => {
             let c = repo.change(&t).map_err(|e| e.to_string())?;
-            let p = c.parents.first().copied().ok_or_else(|| "no previous change".to_string())?;
+            let p = c.parents.first().copied().ok_or_else(|| "no previous change (first commit)".to_string())?;
             Ok((p, Some(t)))
         }
         (None, None) => Ok((repo.head().map_err(|e| e.to_string())?.ok_or("no commits yet")?, None)),
     }
+}
+
+/// For each line of `text`: the innermost committed statement at its first
+/// non-blank character, with the line's offset inside that statement.
+fn line_nodes(text: &str, fa: &FileAnchors, committed: &HashSet<NodeId>) -> Vec<Option<(NodeId, usize)>> {
+    let (lines, starts) = split_lines(text);
+    lines
+        .iter()
+        .enumerate()
+        .map(|(l, content)| {
+            let off = starts[l] + (content.len() - content.trim_start().len());
+            let a = &fa.anchors[fa.at_offset(off)?];
+            committed.contains(&a.id).then(|| (a.id, l.saturating_sub(line_of(&starts, a.span.0 as usize))))
+        })
+        .collect()
 }
 
 pub fn load(req: &DiffRequest) -> Result<DiffData, String> {
@@ -482,10 +542,15 @@ pub fn load(req: &DiffRequest) -> Result<DiffData, String> {
     let name = req.live.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| rel.clone());
     let head = repo.head().map_err(|e| e.to_string())?;
     let side = |h: &Hash| if Some(*h) == head { "HEAD".to_string() } else { h.short()[..8].to_string() };
-    let title = match to {
+    let mut title = match to {
         None => format!("{name} \u{2194} {}", side(&from)),
         Some(t) => format!("{name} @ {} \u{2194} {}", side(&from), side(&t)),
     };
+    if let Some(t) = to {
+        if repo.change(&t).map_err(|e| e.to_string())?.parents.len() > 1 {
+            title.push_str(" (against first parent)");
+        }
+    }
     let key = format!("{}:{}", from, to.map_or("work".to_string(), |t| t.to_string()));
     let text = |b: Option<Vec<u8>>| b.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let old_bytes = repo.read_file(Some(from), &rel).map_err(|e| e.to_string())?;
@@ -500,6 +565,7 @@ pub fn load(req: &DiffRequest) -> Result<DiffData, String> {
         .into_iter()
         .find(|f| f.path == rel);
     let mut structural = false;
+    let mut new_nodes = Vec::new();
     let rows = match fd {
         Some(fd) if fd.structural && fd.status == FileStatus::Modified => {
             let old_fa = repo.anchors(&from, &rel).ok();
@@ -507,7 +573,10 @@ pub fn load(req: &DiffRequest) -> Result<DiffData, String> {
                 (Some(t), _) => repo.anchors(&t, &rel).ok(),
                 (None, Some(ofa)) => {
                     let ob = old_bytes.clone().unwrap_or_default();
-                    working_anchors_from(&rel, new.as_bytes(), Some(&(ofa.clone(), ob))).ok().map(|(fa, _)| fa)
+                    working_anchors_from(&rel, new.as_bytes(), Some(&(ofa.clone(), ob))).ok().map(|(fa, committed)| {
+                        new_nodes = line_nodes(&new, &fa, &committed);
+                        fa
+                    })
                 }
                 _ => None,
             };
@@ -522,7 +591,7 @@ pub fn load(req: &DiffRequest) -> Result<DiffData, String> {
         _ => line_rows(&old, &new),
     };
     let own = |t: &str| split_lines(t).0.into_iter().map(str::to_string).collect::<Vec<_>>();
-    Ok(DiffData { live: req.live.clone(), title, old: own(&old), new: own(&new), rows, key, structural })
+    Ok(DiffData { live: req.live.clone(), title, old: own(&old), new: own(&new), rows, key, structural, to, new_nodes })
 }
 
 #[cfg(test)]
@@ -627,6 +696,77 @@ mod tests {
         assert!(items.contains(&Item::Fold { start: 14, len: 6 }));
         let open = fold(&rows, 3, &HashSet::from([0]));
         assert!(!open.contains(&Item::Fold { start: 0, len: 7 }));
+    }
+
+    #[test]
+    fn lone_cr_and_crlf_lines_are_consistent() {
+        // Lone \r is not a line break; CRLF is.
+        let (l, st) = split_lines("a\rb\nc\r\nd");
+        assert_eq!(l, vec!["a\rb", "c", "d"]);
+        assert_eq!(st, vec![0, 4, 7]);
+        for (a, b) in [("x\ry\nz\n", "x\ry\nw\n"), ("a\r\nb\r\n", "a\r\nc\r\nd\r\n"), ("p\rq", "p\rq\rr"), ("", "\r"), ("\r", "")] {
+            let (ol, nl) = (split_lines(a).0.len(), split_lines(b).0.len());
+            let rows = line_rows(a, b);
+            for r in &rows {
+                assert!(r.left.as_ref().is_none_or(|s| s.line < ol), "{a:?} {b:?} {rows:?}");
+                assert!(r.right.as_ref().is_none_or(|s| s.line < nl), "{a:?} {b:?} {rows:?}");
+            }
+        }
+        let rows = line_rows("x\ry\nz\n", "x\ry\nw\n");
+        assert_eq!(rows.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![RowKind::Unchanged, RowKind::Updated]);
+        // A structural diff over CRLF input does not panic and indexes within bounds.
+        let d = diff("fn a() {\r\n    let x = 1;\r\n}\r\n", "fn a() {\r\n    let x = 2;\r\n}\r\n");
+        assert!(d.rows.iter().all(|r| r.right.as_ref().is_none_or(|s| s.line < d.new.len())));
+        let d = diff("fn a() {\r    let x = 1;\r}\r", "fn a() {\r    let x = 2;\r}\r");
+        assert!(d.rows.iter().all(|r| r.right.as_ref().is_none_or(|s| s.line < d.new.len())));
+    }
+
+    #[test]
+    fn jump_targets_nearest_right_line() {
+        let rows = vec![
+            Row::new(Some(0), Some(0), RowKind::Unchanged),
+            Row::new(Some(1), None, RowKind::Deleted),
+            Row::new(Some(2), None, RowKind::Deleted),
+            Row::new(Some(3), Some(1), RowKind::Unchanged),
+        ];
+        assert_eq!(jump_target(&rows, 0), Some(0));
+        assert_eq!(jump_target(&rows, 1), Some(0));
+        assert_eq!(jump_target(&rows, 2), Some(1));
+        let only_left = vec![Row::new(Some(0), None, RowKind::Deleted)];
+        assert_eq!(jump_target(&only_left, 0), None);
+    }
+
+    #[test]
+    fn working_diff_line_maps_through_anchor() {
+        let a = "fn a() {\n    let x = 1;\n}\nfn b() {\n    let y = 1;\n}\n";
+        let b = "fn a() {\n    let x = 1;\n}\nfn b() {\n    let y = 2;\n}\n";
+        let d2 = tempfile::tempdir().unwrap();
+        Repo::init(d2.path()).unwrap();
+        let f = d2.path().join("a.rs");
+        std::fs::write(&f, a).unwrap();
+        let repo = Repo::open(d2.path()).unwrap();
+        repo.commit("c", &repo.default_author()).unwrap();
+        std::fs::write(&f, b).unwrap();
+        let d = load(&DiffRequest { live: f.canonicalize().unwrap(), from: None, to: None }).unwrap();
+        let (line, node) = (4, d.new_nodes[4]);
+        assert!(node.is_some(), "{:?}", d.new_nodes);
+        // The live buffer got three unsaved lines at the top.
+        let live = format!("// 1\n// 2\n// 3\n{b}");
+        let head = repo.head_anchors("a.rs").unwrap().unwrap();
+        let (fa, _) = working_anchors_from("a.rs", live.as_bytes(), Some(&head)).unwrap();
+        let n = live.matches('\n').count();
+        assert_eq!(map_line_to_live(node, line, Some((&fa, &live)), n), 7);
+        // No anchor: nearest line, clamped.
+        assert_eq!(map_line_to_live(None, 4, None, 3), 2);
+        assert_eq!(map_line_to_live(None, 1, None, 0), 0);
+    }
+
+    #[test]
+    fn diff_key_roundtrips() {
+        let h = Hash::of(b"x");
+        assert_eq!(parse_key(&format!("{h}:work")), Some((h, None)));
+        assert_eq!(parse_key(&format!("{h}:{h}")), Some((h, Some(h))));
+        assert_eq!(parse_key("nonsense"), None);
     }
 
     #[test]

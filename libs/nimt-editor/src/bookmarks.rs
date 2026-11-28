@@ -21,6 +21,9 @@ impl BookmarkEntry {
     }
 }
 
+/// Shown when unsaved or uncommitted changes block a checkout or merge.
+pub const DIRTY_MESSAGE: &str = "Save and commit (or discard) your changes before switching bookmarks";
+
 /// Why a repo operation did not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpError {
@@ -40,7 +43,7 @@ impl OpError {
 impl From<Error> for OpError {
     fn from(e: Error) -> Self {
         match e {
-            Error::DirtyWorkingCopy => OpError::Dirty(e.to_string()),
+            Error::DirtyWorkingCopy => OpError::Dirty(DIRTY_MESSAGE.to_string()),
             e => OpError::Other(e.to_string()),
         }
     }
@@ -264,7 +267,7 @@ mod tests {
 
         // Uncommitted saved change: checkout and merge refuse.
         w(root, "function f() {\n  return 99;\n}\n");
-        assert!(matches!(checkout(root, "topic"), Err(OpError::Dirty(_))));
+        assert_eq!(checkout(root, "topic"), Err(OpError::Dirty(DIRTY_MESSAGE.to_string())));
         assert!(matches!(merge_into_head(root, "topic"), Err(OpError::Dirty(_))));
         w(root, &BASE.replace("1;", "10;"));
 

@@ -112,9 +112,9 @@ impl HistoryPanel {
     }
 
     /// Install the result of `AnchorJob::run`.
-    pub fn set_result(&mut self, res: AnchorResult, cx: &mut Context<Self>) {
+    pub fn set_result(&mut self, res: AnchorResult, text: std::sync::Arc<str>, cx: &mut Context<Self>) {
         if let Some(s) = &mut self.source {
-            s.set_result(res);
+            s.set_result(res, text);
             self.refresh(cx);
         }
     }
@@ -135,6 +135,11 @@ impl HistoryPanel {
     /// Working anchors (see `HistorySource::working`).
     pub fn working(&self) -> Option<&(nimt_store::FileAnchors, std::collections::HashSet<nimt_diff::anchor::NodeId>)> {
         self.source.as_ref().and_then(|s| s.working())
+    }
+
+    /// The text `working` was computed for.
+    pub fn working_text(&self) -> Option<std::sync::Arc<str>> {
+        self.source.as_ref().and_then(|s| s.working_text())
     }
 
     /// Turn the panel into a static note (read-only snapshot tabs).

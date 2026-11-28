@@ -194,6 +194,8 @@ pub struct EditorView {
     blame: Option<Arc<BlameData>>,
     blame_cells: Vec<Option<BlameCell>>,
     blame_task: Option<gpui::Task<()>>,
+    blame_debounce: Option<gpui::Task<()>>,
+    blame_sched: blame::BlameSched,
     /// `Some`: a read-only snapshot of the file at an earlier change.
     travel: Option<TravelState>,
     /// `Some`: a read-only structural diff tab (this view only hosts it).
@@ -331,6 +333,8 @@ impl EditorView {
             blame: None,
             blame_cells: Vec::new(),
             blame_task: None,
+            blame_debounce: None,
+            blame_sched: blame::BlameSched::default(),
             travel: None,
             diff: None,
             _subscriptions: subs,
@@ -355,8 +359,10 @@ impl EditorView {
         v.name = data.title.clone();
         let live = data.live.clone();
         let dv = cx.new(|_| DiffView::new(data));
-        let sub = cx.subscribe(&dv, move |_, _, ev: &JumpToLine, cx| {
-            cx.emit(OpenLiveAt { live: live.clone(), line: ev.0 + 1 })
+        let sub = cx.subscribe(&dv, move |_, dv, ev: &JumpToLine, cx| {
+            let d = dv.read(cx).data();
+            let node = d.new_nodes.get(ev.0).copied().flatten();
+            cx.emit(OpenLiveAt { live: live.clone(), line: ev.0 + 1, node, at: d.to })
         });
         v._subscriptions.push(sub);
         v.diff = Some(dv);
@@ -394,7 +400,8 @@ impl EditorView {
         let file = PathBuf::from(format!("{}@{}", t.live.display(), &short[..8]));
         let mut v = EditorView::new(Buffer::from_text("").read_only(), file, lang, None, cx);
         v.history.update(cx, |p, _| p.disable("read-only snapshot"));
-        v.travel = Some(TravelState { travel: t, hl: None, note: None });
+        let note = t.note.clone();
+        v.travel = Some(TravelState { travel: t, hl: None, note });
         v.show_revision(cx);
         v
     }
@@ -523,48 +530,89 @@ impl EditorView {
         } else {
             self.blame_cells.clear();
             self.blame_task = None;
+            self.blame_debounce = None;
+            self.blame_sched = blame::BlameSched::default();
         }
         cx.notify();
     }
 
-    /// Compute blame at HEAD on a background thread (skipped when the data
-    /// is already for the current HEAD).
+    /// Ask for fresh blame: debounced (300 ms after the last request), and
+    /// the compute itself is a no-op when HEAD and file are unchanged.
     fn request_blame(&mut self, cx: &mut Context<Self>) {
+        const DEBOUNCE: Duration = Duration::from_millis(300);
         if !self.blame_on || self.travel.is_some() {
             return;
         }
-        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else { return };
+        self.blame_debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DEBOUNCE).await;
+            let _ = this.update(cx, |v, cx| v.start_blame(cx));
+        }));
+        if self.blame.is_none() {
+            // First data: don't make the user wait for the debounce.
+            self.start_blame(cx);
+        }
+    }
+
+    /// Start a blame compute unless one is already running (then it is
+    /// marked stale and reruns when it finishes).
+    fn start_blame(&mut self, cx: &mut Context<Self>) {
+        if !self.blame_on || self.travel.is_some() || !self.blame_sched.request() {
+            return;
+        }
+        self.run_blame(cx);
+    }
+
+    /// The compute proper; the caller has already marked it in flight.
+    fn run_blame(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else {
+            self.blame_sched.finish(false);
+            return;
+        };
         let have = self.blame.as_ref().map(|b| b.head);
         self.blame_task = Some(cx.spawn(async move |this, cx| {
-            let (res, now_head) = cx
+            let (res, before, after) = cx
                 .background_executor()
-                .spawn(async move { (blame::compute(&path, have), blame::head_of(&path)) })
+                .spawn(async move {
+                    let before = blame::head_of(&path);
+                    let res = blame::compute(&path, have);
+                    (res, before, blame::head_of(&path))
+                })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 match res {
-                    Ok(Some(d)) => v.blame = Some(Arc::new(d)),
-                    Ok(None) if now_head != have => v.blame = None,
+                    Ok(Some(d)) => {
+                        v.blame = Some(Arc::new(d));
+                        v.blame_sched.reset_log();
+                    }
+                    Ok(None) if before != have => v.blame = None,
                     Ok(None) => {}
                     Err(e) => {
-                        eprintln!("nimt-editor: blame failed: {e}");
+                        if v.blame_sched.should_log(before) {
+                            eprintln!("nimt-editor: blame failed: {e}");
+                        }
                         v.blame = None;
                     }
                 }
                 v.rebuild_blame(cx);
+                // HEAD moved while computing (or more requests came in): go again.
+                if v.blame_sched.finish(before != after) {
+                    v.run_blame(cx);
+                }
             });
         }));
     }
 
     /// Recompute the per-line cells from the blame data and the working
-    /// anchors.
+    /// anchors, using the text those anchors were computed for.
     fn rebuild_blame(&mut self, cx: &mut Context<Self>) {
         self.blame_cells = match (self.blame_on, &self.blame) {
-            (true, Some(data)) => match self.history.read(cx).working() {
-                Some((fa, committed)) => {
-                    blame::line_cells(data, fa, committed, &self.buffer.text(), blame::now_secs())
+            (true, Some(data)) => {
+                let h = self.history.read(cx);
+                match (h.working(), h.working_text()) {
+                    (Some((fa, committed)), Some(text)) => blame::line_cells(data, fa, committed, &text, blame::now_secs()),
+                    _ => Vec::new(),
                 }
-                None => Vec::new(),
-            },
+            }
             _ => Vec::new(),
         };
         cx.notify();
@@ -713,7 +761,7 @@ impl EditorView {
                 v.conflicts.update(cx, |p, cx| p.set_text(&text, cx));
                 v.history.update(cx, |p, cx| {
                     if let Some(a) = anchors {
-                        p.set_result(a, cx);
+                        p.set_result(a, std::sync::Arc::from(text.as_str()), cx);
                     }
                     p.set_cursor(cursor, cx);
                 });
@@ -1833,6 +1881,26 @@ impl EditorView {
         let l = line.saturating_sub(1).min(self.buffer.line_count().saturating_sub(1));
         let off = self.buffer.offset_at(l, col.map_or(0, |c| c.saturating_sub(1)));
         self.move_to(off, false, cx);
+    }
+
+    /// Jump to the live line for a diff row's right-hand line (1-based
+    /// `line`): through the statement `node` when it is still in the buffer,
+    /// else the nearest line.
+    pub fn goto_diff_line(&mut self, line: usize, node: Option<(nimt_diff::anchor::NodeId, usize)>, cx: &mut Context<Self>) {
+        let l = {
+            let h = self.history.read(cx);
+            let live = match (h.working(), h.working_text()) {
+                (Some((fa, _)), Some(t)) => Some((fa, t)),
+                _ => None,
+            };
+            crate::diffview::map_line_to_live(
+                node,
+                line.saturating_sub(1),
+                live.as_ref().map(|(fa, t)| (*fa, &**t)),
+                self.buffer.line_count(),
+            )
+        };
+        self.goto_line_col(l + 1, None, cx);
     }
 
     pub fn goto_offset(&mut self, off: usize, cx: &mut Context<Self>) {

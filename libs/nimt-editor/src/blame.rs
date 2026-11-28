@@ -27,6 +27,47 @@ pub struct BlameData {
     pub head_own: HashMap<NodeId, u64>,
 }
 
+/// At most one blame compute in flight; requests that arrive meanwhile mark
+/// it stale and rerun once when it finishes. Errors are logged once per HEAD.
+#[derive(Debug, Default)]
+pub struct BlameSched {
+    inflight: bool,
+    stale: bool,
+    logged: Option<Option<Hash>>,
+}
+
+impl BlameSched {
+    /// A compute is wanted: true when the caller should start one now.
+    pub fn request(&mut self) -> bool {
+        if self.inflight {
+            self.stale = true;
+            false
+        } else {
+            self.inflight = true;
+            true
+        }
+    }
+
+    /// The compute finished; `head_moved` when HEAD changed meanwhile.
+    /// True when another one must start right away (it is already marked in flight).
+    pub fn finish(&mut self, head_moved: bool) -> bool {
+        let again = std::mem::take(&mut self.stale) || head_moved;
+        self.inflight = again;
+        again
+    }
+
+    /// True the first time an error is reported for `head`.
+    pub fn should_log(&mut self, head: Option<Hash>) -> bool {
+        let first = self.logged != Some(head);
+        self.logged = Some(head);
+        first
+    }
+
+    pub fn reset_log(&mut self) {
+        self.logged = None;
+    }
+}
+
 /// What the blame column shows for one line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlameCell {
@@ -213,5 +254,26 @@ mod tests {
         assert_eq!(short_author("averyveryverylongname"), "averyveryv");
         assert_eq!(format_date(0), "1970-01-01");
         assert_eq!(format_date(1_700_000_000), "2023-11-14");
+    }
+
+    #[test]
+    fn sched_single_flight_and_stale_rerun() {
+        let mut s = BlameSched::default();
+        assert!(s.request());
+        assert!(!s.request(), "second request while running only marks stale");
+        assert!(!s.request());
+        assert!(s.finish(false), "stale -> rerun once");
+        assert!(!s.finish(false), "no new requests -> idle");
+        assert!(s.request(), "idle again");
+        assert!(s.finish(true), "HEAD moved during compute -> refresh");
+    }
+
+    #[test]
+    fn sched_logs_once_per_head() {
+        let mut s = BlameSched::default();
+        let h = Some(Hash([1; 32]));
+        assert!(s.should_log(h));
+        assert!(!s.should_log(h));
+        assert!(s.should_log(None));
     }
 }

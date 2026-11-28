@@ -106,6 +106,8 @@ pub struct HistorySource {
     repo: Repo,
     rel: String,
     anchors: Option<(FileAnchors, HashSet<NodeId>)>,
+    /// The text `anchors` was computed for.
+    anchored_text: Option<Arc<str>>,
     /// HEAD's anchors and bytes of the file (outer `None`: not loaded yet).
     head: Option<Option<HeadAnchors>>,
     error: Option<String>,
@@ -121,12 +123,18 @@ impl HistorySource {
         };
         let repo = Repo::open(&dir).ok()?;
         let rel = repo.rel_path(file).ok()?;
-        Some(HistorySource { repo, rel, anchors: None, head: None, error: None, cache: HashMap::new() })
+        Some(HistorySource { repo, rel, anchors: None, anchored_text: None, head: None, error: None, cache: HashMap::new() })
     }
 
     /// The working copy's anchors as of the last `set_text`/`set_result`.
     pub fn working(&self) -> Option<&(FileAnchors, HashSet<NodeId>)> {
         self.anchors.as_ref()
+    }
+
+    /// The text the working anchors belong to (use it, not the live buffer,
+    /// when mapping anchors to lines).
+    pub fn working_text(&self) -> Option<Arc<str>> {
+        self.anchors.as_ref().and(self.anchored_text.clone())
     }
 
     /// Re-anchor after the buffer changed.
@@ -145,6 +153,7 @@ impl HistorySource {
         match working_anchors_from(&self.rel, text.as_bytes(), head) {
             Ok(a) => {
                 self.anchors = Some(a);
+                self.anchored_text = Some(Arc::from(text));
                 self.error = None;
             }
             Err(e) => {
@@ -173,10 +182,11 @@ impl HistorySource {
     }
 
     /// Install the anchors computed by an `AnchorJob`.
-    pub fn set_result(&mut self, res: AnchorResult) {
+    pub fn set_result(&mut self, res: AnchorResult, text: Arc<str>) {
         match res {
             Ok(a) => {
                 self.anchors = Some(a);
+                self.anchored_text = Some(text);
                 self.error = None;
             }
             Err(e) => {

@@ -1,7 +1,7 @@
 //! The diff tab's view: two columns (old | new) in one list so they scroll
 //! together; clicking a right-hand line jumps to it in the live buffer.
 
-use crate::diffview::{fold, DiffData, Item, Row, RowKind, Side};
+use crate::diffview::{fold, jump_target, DiffData, Item, Row, RowKind, Side};
 use crate::theme;
 use gpui::{
     div, prelude::*, px, rgb, rgba, uniform_list, Context, EventEmitter, IntoElement, MouseButton, Render,
@@ -111,14 +111,16 @@ impl DiffView {
             (hl, hl)
         };
         let dim = row.kind == RowKind::Format;
-        let target = row.right.as_ref().map(|s| s.line);
+        let target = jump_target(&self.data.rows, ix);
         div()
             .id(("diffrow", ix))
             .flex()
             .flex_row()
             .w_full()
             .h(px(20.))
-            .child(Self::cell(&self.data.old, &row.left, &row.left_note, lbg, lhl, dim))
+            .child(Self::cell(&self.data.old, &row.left, &row.left_note, lbg, lhl, dim).when_some(target, |d, l| {
+                d.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(JumpToLine(l))))
+            }))
             .child(div().flex_none().w(px(1.)).h_full().bg(rgb(p.line)))
             .child(
                 Self::cell(&self.data.new, &row.right, &row.right_note, rbg, rhl, dim)
