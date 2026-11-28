@@ -25,6 +25,12 @@ pub enum CstItem {
     Token { kind: String, named: bool, leading: String, text: String },
     /// Child `NodeObject`.
     Anchor(Hash),
+    /// `Open` with the grammar's kind id instead of its name (written since
+    /// the store learned grammar ids; older objects keep `Open`).
+    OpenId(u16),
+    /// `Token` with the grammar's kind id (which also tells named from
+    /// anonymous).
+    TokenId { kind: u16, leading: String, text: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

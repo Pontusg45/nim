@@ -49,7 +49,8 @@ pub fn store_cst_anchors(store: &Store, ast: &AstFile) -> Result<(FileObject, Ha
         }
     }
 
-    let ctx = Ctx { store, ast, own: &own, first_tok: &first_tok, anchors: RefCell::default() };
+    let grammar = nimt_core::spec::by_id(ast.language).map(|s| (s.ts_language)());
+    let ctx = Ctx { store, ast, own: &own, first_tok: &first_tok, anchors: RefCell::default(), grammar };
     let root = if n == 0 {
         store.put(&Object::Node(NodeObject { items: Vec::new() }))?
     } else {
@@ -70,6 +71,8 @@ struct Ctx<'a> {
     own: &'a [Vec<usize>],
     first_tok: &'a [usize],
     anchors: RefCell<HashMap<u32, Hash>>,
+    /// The file's grammar, for kind ids.
+    grammar: Option<tree_sitter::Language>,
 }
 
 impl Ctx<'_> {
@@ -81,8 +84,11 @@ impl Ctx<'_> {
     /// Anchor children become their own objects.
     fn emit(&self, idx: u32, out: &mut Vec<CstItem>) -> Result<()> {
         let node = &self.ast.nodes[idx as usize];
-        let kind = self.ast.kind_table.get(node.kind).ok_or_else(bad)?.to_string();
-        out.push(CstItem::Open { kind });
+        let kind = self.ast.kind_table.get(node.kind).ok_or_else(bad)?;
+        out.push(match self.grammar.as_ref().and_then(|g| nimt_core::spec::kind_id(g, kind, true)) {
+            Some(id) => CstItem::OpenId(id),
+            None => CstItem::Open { kind: kind.to_string() },
+        });
 
         // Child ordering key: first token index in subtree; tokenless
         // children inherit the previous child's key (they render nothing).
@@ -122,11 +128,11 @@ impl Ctx<'_> {
 
     fn token(&self, ti: usize) -> Result<CstItem> {
         let t = &self.ast.tokens[ti];
-        Ok(CstItem::Token {
-            kind: self.ast.kind_table.get(t.kind).ok_or_else(bad)?.to_string(),
-            named: t.named,
-            leading: self.s(t.leading)?,
-            text: self.s(t.text)?,
+        let kind = self.ast.kind_table.get(t.kind).ok_or_else(bad)?;
+        let (leading, text) = (self.s(t.leading)?, self.s(t.text)?);
+        Ok(match self.grammar.as_ref().and_then(|g| nimt_core::spec::kind_id(g, kind, t.named)) {
+            Some(kind) => CstItem::TokenId { kind, leading, text },
+            None => CstItem::Token { kind: kind.to_string(), named: t.named, leading, text },
         })
     }
 }
@@ -226,12 +232,12 @@ fn render_node(store: &Store, h: &Hash, out: &mut String) -> Result<()> {
         Object::Node(n) => {
             for item in &n.items {
                 match item {
-                    CstItem::Token { leading, text, .. } => {
+                    CstItem::Token { leading, text, .. } | CstItem::TokenId { leading, text, .. } => {
                         out.push_str(leading);
                         out.push_str(text);
                     }
                     CstItem::Anchor(a) => render_node(store, a, out)?,
-                    CstItem::Open { .. } | CstItem::Close => {}
+                    CstItem::Open { .. } | CstItem::OpenId(_) | CstItem::Close => {}
                 }
             }
             Ok(())

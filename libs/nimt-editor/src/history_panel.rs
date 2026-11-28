@@ -1,9 +1,13 @@
 //! History of the anchor under the cursor, from the repo's stored edits.
 
 use nimt_diff::anchor::{Edit, NodeId};
-use nimt_store::{working_anchors_from, FileAnchors, HistoryOptions, Intent, Locate, Repo};
+use nimt_core::anchor::{line_owners, AnchorTree};
+use nimt_core::format::AstFile;
+use nimt_store::identity::{carry_change, IdAlloc};
+use nimt_store::{working_anchors_from, AnchorInfo, FileAnchors, HistoryOptions, Intent, Locate, Repo};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryRow {
@@ -25,14 +29,84 @@ pub enum HistoryState {
     Anchor { label: String, rows: Vec<HistoryRow> },
 }
 
+pub type AnchorResult = Result<(FileAnchors, HashSet<NodeId>), String>;
+
+/// Everything needed to anchor a text without touching the source: plain
+/// data, safe to move to a background thread.
+pub struct AnchorJob {
+    rel: String,
+    head: Option<Arc<(FileAnchors, Vec<u8>)>>,
+}
+
+impl AnchorJob {
+    pub fn run(&self, text: &str) -> AnchorResult {
+        working_anchors_from(&self.rel, text.as_bytes(), self.head.as_deref()).map_err(|e| e.to_string())
+    }
+
+    /// `run` for text already parsed (`ast`, `tree = anchor_tree(ast)`):
+    /// the same result without parsing again.
+    pub fn run_parsed(&self, text: &str, ast: &AstFile, tree: AnchorTree) -> AnchorResult {
+        working_anchors_parsed(&self.rel, text.as_bytes(), ast, tree, self.head.as_deref()).map_err(|e| e.to_string())
+    }
+}
+
+/// `nimt_store::working_anchors_from` over a parse the caller already has
+/// (same ids, same `committed` set).
+pub fn working_anchors_parsed(
+    rel: &str,
+    bytes: &[u8],
+    ast: &AstFile,
+    tree: AnchorTree,
+    head: Option<&(FileAnchors, Vec<u8>)>,
+) -> nimt_store::Result<(FileAnchors, HashSet<NodeId>)> {
+    if !ast.lossless {
+        return Err(nimt_store::Error::NotStructural(rel.to_string()));
+    }
+    let mut alloc = IdAlloc::new([0xee; 16]);
+    let (ids, committed) = match head {
+        Some((fa, head_bytes)) => {
+            let old_ids: Vec<NodeId> = fa.anchors.iter().map(|a| a.id).collect();
+            let committed: HashSet<NodeId> = old_ids.iter().copied().collect();
+            let ids = if head_bytes.as_slice() == bytes {
+                old_ids
+            } else {
+                carry_change(&[(Some((&fa.tree, old_ids.as_slice())), Some(&tree))], &mut alloc)
+                    .pop()
+                    .unwrap_or_default()
+            };
+            (ids, committed)
+        }
+        None => ((0..tree.len()).map(|_| alloc.alloc()).collect(), HashSet::new()),
+    };
+    let spec = nimt_core::spec::by_id(ast.language);
+    let anchors = tree
+        .anchors
+        .iter()
+        .zip(ids)
+        .map(|(a, id)| AnchorInfo {
+            id,
+            kind: a.kind.clone(),
+            name: a.name.clone(),
+            parent: a.parent,
+            span: a.span,
+            borrowed_name: a.name.is_some() && spec.is_some_and(|sp| sp.names_via_child(&a.kind)),
+        })
+        .collect();
+    let lines = line_owners(ast, &tree);
+    Ok((FileAnchors { anchors, lines, tree }, committed))
+}
+
 /// Per-file source for the History panel. Holds the working copy's anchors
 /// (HEAD ids carried over) for the last text passed to `set_text`.
+/// HEAD's anchors and bytes of the file, shared with background jobs.
+type HeadAnchors = Arc<(FileAnchors, Vec<u8>)>;
+
 pub struct HistorySource {
     repo: Repo,
     rel: String,
     anchors: Option<(FileAnchors, HashSet<NodeId>)>,
     /// HEAD's anchors and bytes of the file (outer `None`: not loaded yet).
-    head: Option<Option<(FileAnchors, Vec<u8>)>>,
+    head: Option<Option<HeadAnchors>>,
     error: Option<String>,
     cache: HashMap<(NodeId, bool), Vec<HistoryRow>>,
 }
@@ -53,7 +127,7 @@ impl HistorySource {
     pub fn set_text(&mut self, text: &str) {
         if self.head.is_none() {
             match self.repo.head_anchors(&self.rel) {
-                Ok(h) => self.head = Some(h),
+                Ok(h) => self.head = Some(h.map(Arc::new)),
                 Err(e) => {
                     self.anchors = None;
                     self.error = Some(e.to_string());
@@ -61,7 +135,7 @@ impl HistorySource {
                 }
             }
         }
-        let head = self.head.as_ref().and_then(|h| h.as_ref());
+        let head = self.head.as_ref().and_then(|h| h.as_deref());
         match working_anchors_from(&self.rel, text.as_bytes(), head) {
             Ok(a) => {
                 self.anchors = Some(a);
@@ -70,6 +144,38 @@ impl HistorySource {
             Err(e) => {
                 self.anchors = None;
                 self.error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Work to re-anchor `text` off the main thread: loads HEAD's anchors
+    /// first if needed (once; reused until `invalidate`). Apply the result of
+    /// `AnchorJob::run` with `set_result`. `Err`: HEAD could not be read (the
+    /// source is left in its error state).
+    pub fn job(&mut self) -> Result<AnchorJob, String> {
+        if self.head.is_none() {
+            match self.repo.head_anchors(&self.rel) {
+                Ok(h) => self.head = Some(h.map(Arc::new)),
+                Err(e) => {
+                    self.anchors = None;
+                    self.error = Some(e.to_string());
+                    return Err(e.to_string());
+                }
+            }
+        }
+        Ok(AnchorJob { rel: self.rel.clone(), head: self.head.clone().flatten() })
+    }
+
+    /// Install the anchors computed by an `AnchorJob`.
+    pub fn set_result(&mut self, res: AnchorResult) {
+        match res {
+            Ok(a) => {
+                self.anchors = Some(a);
+                self.error = None;
+            }
+            Err(e) => {
+                self.anchors = None;
+                self.error = Some(e);
             }
         }
     }

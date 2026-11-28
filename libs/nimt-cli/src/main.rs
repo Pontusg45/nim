@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
 
 fn main() -> Result<()> {
+    nimt_store::init_jobs_from_env();
     let matches = cli().get_matches();
 
     match matches.subcommand() {
@@ -18,6 +19,15 @@ fn main() -> Result<()> {
         Some(("print", sub)) => cmd_print(sub),
         Some(("search", sub)) => cmd_search(sub),
         Some(("vcs", sub)) => vcs::run(sub),
+        Some(("completions", sub)) => {
+            let shell = *sub.get_one::<clap_complete::Shell>("shell").expect("required");
+            clap_complete::generate(shell, &mut cli(), "nimt", &mut std::io::stdout());
+            Ok(())
+        }
+        Some(("man", _)) => {
+            clap_mangen::Man::new(cli()).render(&mut std::io::stdout())?;
+            Ok(())
+        }
         _ => {
             cli().print_help()?;
             Ok(())
@@ -27,13 +37,25 @@ fn main() -> Result<()> {
 
 fn cli() -> Command {
     Command::new("nimt")
-        .about("AST-based version control system")
+        .about("Version control and tools on syntax trees (TypeScript, TSX, Rust)")
+        .version(concat!(env!("CARGO_PKG_VERSION"), " (", env!("NIMT_GIT_SHA"), ")"))
         .subcommand_required(true)
         .subcommand(vcs::command())
         .subcommand(
+            Command::new("completions")
+                .about("Print shell completions (e.g. `nimt completions zsh > ~/.zfunc/_nimt`)")
+                .arg(
+                    Arg::new("shell")
+                        .required(true)
+                        .value_parser(clap::value_parser!(clap_complete::Shell))
+                        .help("bash, zsh, fish, elvish or powershell"),
+                ),
+        )
+        .subcommand(Command::new("man").about("Print the man page (roff); e.g. `nimt man > nimt.1`"))
+        .subcommand(
             Command::new("parse")
-                .about("Parse a TypeScript file into .ast format")
-                .arg(Arg::new("input").required(true).help("TypeScript source file"))
+                .about("Parse a source file (TypeScript, TSX or Rust) into .ast format")
+                .arg(Arg::new("input").required(true).help("Source file"))
                 .arg(
                     Arg::new("output")
                         .short('o')

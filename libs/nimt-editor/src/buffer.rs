@@ -60,6 +60,40 @@ impl Buffer {
         self.rope.to_string()
     }
 
+    /// The bytes from `byte` to the end of its rope chunk (empty at or past
+    /// the end). Chunks end on character boundaries.
+    pub fn chunk_from(&self, byte: usize) -> &[u8] {
+        if byte >= self.len() {
+            return &[];
+        }
+        let (chunk, start, _, _) = self.rope.chunk_at_byte(byte);
+        &chunk.as_bytes()[byte - start..]
+    }
+
+    /// Chunks of the byte `range` (clamped), for tree-sitter text access.
+    pub fn chunks(&self, range: Range<usize>) -> impl Iterator<Item = &[u8]> {
+        let end = range.end.min(self.len());
+        let start = range.start.min(end);
+        self.rope.byte_slice(start..end).chunks().map(str::as_bytes)
+    }
+
+    /// Text of the byte `range` (clamped to the buffer), without building the
+    /// whole buffer string.
+    pub fn slice(&self, range: Range<usize>) -> String {
+        let end = range.end.min(self.len());
+        let start = range.start.min(end);
+        self.rope.byte_slice(start..end).to_string()
+    }
+
+    /// (row, byte column) of `offset`, for incremental parsing. Rows follow
+    /// ropey's line breaks (CRLF is one break), columns are bytes from the
+    /// line start.
+    pub fn point(&self, offset: usize) -> (usize, usize) {
+        let offset = offset.min(self.len());
+        let row = self.rope.byte_to_line(offset);
+        (row, offset - self.rope.line_to_byte(row))
+    }
+
     pub fn len(&self) -> usize {
         self.rope.len_bytes()
     }

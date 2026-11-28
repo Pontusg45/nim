@@ -153,7 +153,7 @@ impl Repo {
 
     /// Anchor id → object hash for every anchor at `rev`.
     pub(crate) fn anchor_objects(&self, rev: &Hash) -> Result<HashMap<NodeId, Hash>> {
-        Ok(self.identities(rev)?.values().flatten().map(|e| (e.id, e.object)).collect())
+        Ok(self.identities(rev)?.values().flat_map(|v| v.iter()).map(|e| (e.id, e.object)).collect())
     }
 
     /// Per-line blame of `path` at `rev`.
@@ -331,10 +331,71 @@ impl Repo {
             if self.anchor_objects(&entry.change)?.get(&id) != Some(obj2) {
                 out.push(entry);
             }
-            let mine: HashSet<Hash> = self.ancestors_bfs(&[p1])?.into_iter().collect();
-            out.extend(self.history(&p2, id, opts)?.into_iter().filter(|e| !mine.contains(&e.change)));
+            let theirs_only = self.only_in(&p2, &p1)?;
+            out.extend(self.history(&p2, id, opts)?.into_iter().filter(|e| theirs_only.contains(&e.change)));
         }
         Ok(out)
+    }
+
+    /// Generation number: 1 + the largest parent generation (roots are 1).
+    /// A change's ancestors all have smaller generations. Memoised per repo.
+    pub fn generation(&self, h: &Hash) -> Result<u32> {
+        if let Some(g) = self.generations.lock().unwrap_or_else(|e| e.into_inner()).get(h) {
+            return Ok(*g);
+        }
+        // Iterative post-order over the unknown part of the DAG.
+        let mut stack: Vec<(Hash, bool)> = vec![(*h, false)];
+        while let Some((x, expanded)) = stack.pop() {
+            let known = |y: &Hash| self.generations.lock().unwrap_or_else(|e| e.into_inner()).get(y).copied();
+            if known(&x).is_some() {
+                continue;
+            }
+            let parents = self.change(&x)?.parents;
+            if expanded {
+                let g = parents.iter().map(|p| known(p).unwrap_or(0)).max().unwrap_or(0) + 1;
+                self.generations.lock().unwrap_or_else(|e| e.into_inner()).insert(x, g);
+            } else {
+                stack.push((x, true));
+                stack.extend(parents.into_iter().filter(|p| known(p).is_none()).map(|p| (p, false)));
+            }
+        }
+        Ok(self.generations.lock().unwrap_or_else(|e| e.into_inner())[h])
+    }
+
+    /// Changes reachable from `a` but not from `b` (`git rev-list a ^b`):
+    /// a highest-generation-first walk from both that stops once only `b`'s side is left,
+    /// so the cost is the diverged region, not the whole history.
+    pub fn only_in(&self, a: &Hash, b: &Hash) -> Result<HashSet<Hash>> {
+        use std::collections::{BinaryHeap, HashMap};
+        const A: u8 = 1;
+        const B: u8 = 2;
+        let mut flags: HashMap<Hash, u8> = HashMap::new();
+        let mut heap: BinaryHeap<(i64, Hash)> = BinaryHeap::new();
+        for (h, f) in [(*a, A), (*b, B)] {
+            *flags.entry(h).or_default() |= f;
+            heap.push((self.generation(&h)? as i64, h));
+        }
+        // Flags each change had when its parents were last updated.
+        let mut done: HashMap<Hash, u8> = HashMap::new();
+        while let Some((_, h)) = heap.pop() {
+            // Done when nothing still queued can reach a change only `a` has.
+            if heap.iter().chain(std::iter::once(&(0, h))).all(|(_, q)| flags[q] & B != 0) {
+                break;
+            }
+            let f = flags[&h];
+            if done.get(&h) == Some(&f) {
+                continue;
+            }
+            done.insert(h, f);
+            for p in self.change(&h)?.parents {
+                let pf = flags.entry(p).or_default();
+                if *pf | f != *pf {
+                    *pf |= f;
+                    heap.push((self.generation(&p)? as i64, p));
+                }
+            }
+        }
+        Ok(flags.into_iter().filter(|(_, f)| *f == A).map(|(h, _)| h).collect())
     }
 
     fn history_first_parent(&self, rev: &Hash, id: NodeId, opts: HistoryOptions) -> Result<Vec<HistoryEntry>> {
@@ -451,7 +512,7 @@ impl Repo {
     fn descendants(&self, rev: &Hash, x: NodeId) -> Result<Vec<(NodeId, Option<NodeId>)>> {
         let map = self.identities(rev)?;
         let parent_of: HashMap<NodeId, NodeId> =
-            map.values().flatten().filter_map(|e| e.parent.map(|p| (e.id, p))).collect();
+            map.values().flat_map(|v| v.iter()).filter_map(|e| e.parent.map(|p| (e.id, p))).collect();
         let mut out = Vec::new();
         for (&d, &p) in &parent_of {
             let mut a = d;

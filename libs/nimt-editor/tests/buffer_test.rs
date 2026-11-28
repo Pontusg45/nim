@@ -118,3 +118,27 @@ fn with_path_save_writes_file() {
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "let a;\n");
     assert!(!b.is_dirty());
 }
+
+#[test]
+fn slice_multibyte_and_clamped() {
+    let b = Buffer::from_text("aå€b\nxy");
+    assert_eq!(b.slice(1..3), "å");
+    assert_eq!(b.slice(0..b.len()), b.text());
+    assert_eq!(b.slice(3..100), "€b\nxy");
+    assert_eq!(b.slice(6..6), "");
+}
+
+#[test]
+fn point_multibyte_and_crlf() {
+    let b = Buffer::from_text("aå\nb€c");
+    assert_eq!(b.point(0), (0, 0));
+    assert_eq!(b.point(3), (0, 3)); // before '\n'
+    assert_eq!(b.point(4), (1, 0));
+    assert_eq!(b.point(8), (1, 4)); // after '€'
+    assert_eq!(b.point(999), (1, 5));
+    let c = Buffer::from_text("ab\r\ncd\r\n");
+    assert_eq!(c.point(2), (0, 2));
+    assert_eq!(c.point(4), (1, 0));
+    assert_eq!(c.point(6), (1, 2));
+    assert_eq!(c.point(8), (2, 0));
+}

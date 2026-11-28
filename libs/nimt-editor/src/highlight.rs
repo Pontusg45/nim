@@ -1,7 +1,8 @@
 use nimt_core::Language;
 use std::ops::Range;
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{Parser, Query, QueryCursor};
+use crate::buffer::Buffer;
+use tree_sitter::{Node, Parser, Query, QueryCursor, TextProvider};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HighlightClass {
@@ -22,6 +23,17 @@ pub enum HighlightClass {
 pub struct HighlightSpan {
     pub range: Range<usize>,
     pub class: HighlightClass,
+}
+
+/// Node text straight from a buffer's rope chunks (no whole-buffer `String`).
+pub struct BufferText<'a>(pub &'a Buffer);
+
+impl<'a> TextProvider<&'a [u8]> for BufferText<'a> {
+    type I = Box<dyn Iterator<Item = &'a [u8]> + 'a>;
+
+    fn text(&mut self, node: Node) -> Self::I {
+        Box::new(self.0.chunks(node.byte_range()))
+    }
 }
 
 pub struct Highlighter {
@@ -87,32 +99,56 @@ impl Highlighter {
 
     /// Highlight `source` from an existing (e.g. incrementally edited) tree.
     pub fn highlight_tree(&self, tree: &tree_sitter::Tree, source: &str) -> Vec<HighlightSpan> {
+        self.highlight_range(tree, source, 0..source.len())
+    }
+
+    /// Highlight only `byte_range` of `source`. Spans use absolute offsets and
+    /// are clipped to the range; the paint buffer is sized to the range.
+    pub fn highlight_range(
+        &self,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        byte_range: Range<usize>,
+    ) -> Vec<HighlightSpan> {
+        self.highlight_range_with(tree, source.len(), source.as_bytes(), byte_range)
+    }
+
+    /// `highlight_range` over any text provider (e.g. a rope's chunks) of
+    /// `len` bytes.
+    pub fn highlight_range_with<I: AsRef<[u8]>>(
+        &self,
+        tree: &tree_sitter::Tree,
+        len: usize,
+        text: impl TextProvider<I>,
+        byte_range: Range<usize>,
+    ) -> Vec<HighlightSpan> {
+        let end = byte_range.end.min(len);
+        let base = byte_range.start.min(end);
 
         // (start, end, pattern_index, class)
-        let mut raw: Vec<(usize, usize, usize, HighlightClass)> = Vec::new();
+        let mut raw: Vec<(usize, usize, usize, HighlightClass, usize)> = Vec::new();
         let mut cursor = QueryCursor::new();
-        let mut caps = cursor.captures(&self.query, tree.root_node(), source.as_bytes());
+        cursor.set_byte_range(base..end);
+        let mut caps = cursor.captures(&self.query, tree.root_node(), text);
         while let Some((m, idx)) = caps.next() {
             let cap = m.captures[*idx];
             let Some(class) = self.classes[cap.index as usize] else {
                 continue;
             };
             let r = cap.node.byte_range();
-            if r.start < r.end {
-                raw.push((r.start, r.end, m.pattern_index, class));
+            let (s, e) = (r.start.max(base), r.end.min(end));
+            if s < e {
+                raw.push((s, e, m.pattern_index, class, r.end - r.start));
             }
         }
 
         // Paint outer spans first, then inner ones over them; for identical
-        // ranges the earliest pattern is painted last and so wins.
-        raw.sort_by(|a, b| {
-            (b.1 - b.0)
-                .cmp(&(a.1 - a.0))
-                .then(b.2.cmp(&a.2))
-        });
-        let mut paint: Vec<Option<(usize, HighlightClass)>> = vec![None; source.len()];
-        for (id, (s, e, _, class)) in raw.iter().enumerate() {
-            for p in &mut paint[*s..*e] {
+        // ranges the earliest pattern is painted last and so wins. Sort by the
+        // unclipped length so nodes cut by the range keep their nesting order.
+        raw.sort_by(|a, b| b.4.cmp(&a.4).then(b.2.cmp(&a.2)));
+        let mut paint: Vec<Option<(usize, HighlightClass)>> = vec![None; end - base];
+        for (id, (s, e, _, class, _)) in raw.iter().enumerate() {
+            for p in &mut paint[*s - base..*e - base] {
                 *p = Some((id, *class));
             }
         }
@@ -128,10 +164,7 @@ impl Highlighter {
             while i < paint.len() && paint[i].map(|p| p.0) == Some(id) {
                 i += 1;
             }
-            out.push(HighlightSpan {
-                range: start..i,
-                class,
-            });
+            out.push(HighlightSpan { range: base + start..base + i, class });
         }
         out
     }

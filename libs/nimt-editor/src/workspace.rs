@@ -1,0 +1,549 @@
+//! The window root: tabs of `EditorView`s plus the cmd-p file switcher.
+
+use crate::buffer::Buffer;
+use crate::fuzzy::{list_files, rank};
+use crate::recent;
+use crate::view::EditorView;
+use gpui::{
+    actions, div, prelude::*, px, rgb, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, PathPromptOptions, Render, SharedString, Subscription, Window,
+};
+use nimt_core::Language;
+use nimt_store::Repo;
+use std::path::{Path, PathBuf};
+
+actions!(
+    nimt_workspace,
+    [
+        OpenFile, CloseTab, NextTab, PrevTab, QuickOpen, SwitcherUp, SwitcherDown,
+        SwitcherConfirm, SwitcherCancel, SwitcherBackspace
+    ]
+);
+
+const MAX_RESULTS: usize = 12;
+const FILE_CAP: usize = 20_000;
+
+// ---- pure helpers ----
+
+/// Tab index `delta` steps from `active`, wrapping. `len == 0` gives 0.
+pub fn cycle_tab(active: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (active as isize + delta).rem_euclid(len as isize) as usize
+}
+
+/// Active index after removing tab `closed` (`len` is the length before removal).
+pub fn active_after_close(active: usize, closed: usize, len: usize) -> usize {
+    let new_len = len.saturating_sub(1);
+    if new_len == 0 {
+        return 0;
+    }
+    let a = if closed < active { active - 1 } else { active };
+    a.min(new_len - 1)
+}
+
+/// The directory a workspace opened on `file` is rooted at: the nearest
+/// ancestor holding `.git`, else the file's directory.
+pub fn root_for_file(file: &Path) -> PathBuf {
+    let dir = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let dir = dir.canonicalize().unwrap_or(dir);
+    dir.ancestors()
+        .find(|a| a.join(".git").exists())
+        .map(Path::to_path_buf)
+        .unwrap_or(dir)
+}
+
+/// `None`: no gutter (no repo, or HEAD lookup failed with a warning).
+/// `Some(None)`: in a repo but the file is not in HEAD (every line is Added).
+pub fn load_head(file: &Path) -> Option<Option<String>> {
+    let parent = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let repo = Repo::open(&parent).ok()?;
+    let warn = |what: &str| eprintln!("nimt-editor: no gutter: {what}");
+    let rel = match repo.rel_path(file) {
+        Ok(r) => r,
+        Err(nimt_store::Error::OutsideRepo(_)) => {
+            warn("file is outside the repository root");
+            return None;
+        }
+        Err(e) => {
+            warn(&format!("cannot resolve {}: {e}", file.display()));
+            return None;
+        }
+    };
+    match repo.read_file(None, &rel) {
+        Ok(None) => Some(None),
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(s) => Some(Some(s)),
+            Err(_) => {
+                warn("HEAD version is not valid UTF-8");
+                None
+            }
+        },
+        Err(e) => {
+            warn(&format!("reading HEAD failed: {e}"));
+            None
+        }
+    }
+}
+
+/// Buffer, language and HEAD text for a file; a missing file is an empty
+/// buffer that saves to that path.
+pub fn load_file(file: &Path) -> std::io::Result<(Buffer, Option<Language>, Option<Option<String>>)> {
+    let buffer = if file.exists() {
+        Buffer::open(file)?
+    } else {
+        Buffer::from_text("").with_path(file)
+    };
+    Ok((buffer, Language::detect(file), load_head(file)))
+}
+
+struct Tab {
+    view: Entity<EditorView>,
+    path: PathBuf,
+    _sub: Subscription,
+}
+
+struct Switcher {
+    query: String,
+    selected: usize,
+    results: Vec<usize>,
+}
+
+enum FocusTarget {
+    None,
+    Content,
+}
+
+pub struct Workspace {
+    root: Option<PathBuf>,
+    tabs: Vec<Tab>,
+    active: usize,
+    focus: FocusHandle,
+    switcher_focus: FocusHandle,
+    switcher: Option<Switcher>,
+    files: Vec<String>,
+    want_focus: FocusTarget,
+    recent_file: Option<PathBuf>,
+}
+
+impl Workspace {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Workspace {
+            root: None,
+            tabs: Vec::new(),
+            active: 0,
+            focus: cx.focus_handle(),
+            switcher_focus: cx.focus_handle(),
+            switcher: None,
+            files: Vec::new(),
+            want_focus: FocusTarget::Content,
+            recent_file: recent::recent_file(),
+        }
+    }
+
+    pub fn set_root(&mut self, root: PathBuf) {
+        self.root = Some(root.canonicalize().unwrap_or(root));
+        self.files.clear();
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// Open a file as a tab (switching to it when already open); a
+    /// directory becomes the workspace root.
+    pub fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if path.is_dir() {
+            self.set_root(path.to_path_buf());
+            cx.notify();
+            return;
+        }
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(ix) = self.tabs.iter().position(|t| t.path == key) {
+            self.activate(ix, cx);
+            return;
+        }
+        let (buffer, lang, head) = match load_file(path) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("nimt-editor: cannot read {}: {e}", path.display());
+                return;
+            }
+        };
+        if self.root.is_none() {
+            self.set_root(root_for_file(path));
+        }
+        let file = path.to_path_buf();
+        let view = cx.new(|cx| EditorView::new(buffer, file, lang, head, cx));
+        let sub = cx.observe(&view, |_, _, cx| cx.notify());
+        self.tabs.push(Tab { view, path: key.clone(), _sub: sub });
+        if let Some(f) = &self.recent_file {
+            if let Err(e) = recent::record(f, &key) {
+                eprintln!("nimt-editor: cannot update recent files: {e}");
+            }
+        }
+        self.activate(self.tabs.len() - 1, cx);
+    }
+
+    fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.active = ix;
+            self.want_focus = FocusTarget::Content;
+            cx.notify();
+        }
+    }
+
+    fn remove_tab(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| &t.view == view) {
+            let len = self.tabs.len();
+            self.tabs.remove(ix);
+            self.active = active_after_close(self.active, ix, len);
+            self.want_focus = FocusTarget::Content;
+            cx.notify();
+        }
+    }
+
+    /// Close the active tab, asking about unsaved changes first.
+    fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let view = tab.view.clone();
+        if !view.read(cx).is_dirty() {
+            self.remove_tab(&view, cx);
+            return;
+        }
+        let ws = cx.entity();
+        let v2 = view.clone();
+        // Dirty: the callback only ever runs asynchronously, after the prompt.
+        view.update(cx, |v, cx| {
+            v.request_close_then(move |_, cx| ws.update(cx, |ws, cx| ws.remove_tab(&v2, cx)), window, cx)
+        });
+    }
+
+    /// Quit, asking for each dirty tab in turn (answering closes that tab).
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.tabs.iter().position(|t| t.view.read(cx).is_dirty()) else {
+            cx.quit();
+            return;
+        };
+        self.active = ix;
+        cx.notify();
+        let view = self.tabs[ix].view.clone();
+        let ws = cx.entity();
+        let v2 = view.clone();
+        view.update(cx, |v, cx| {
+            v.request_close_then(
+                move |window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.remove_tab(&v2, cx);
+                        ws.request_quit(window, cx);
+                    })
+                },
+                window,
+                cx,
+            )
+        });
+    }
+
+    /// Window-close hook: true to close now.
+    pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.tabs.iter().any(|t| t.view.read(cx).is_dirty()) {
+            self.request_quit(window, cx);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn open_dialog(&mut self, _: &OpenFile, _: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    for p in paths {
+                        ws.open_path(&p, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_active(window, cx);
+    }
+    fn next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+        let ix = cycle_tab(self.active, self.tabs.len(), 1);
+        self.activate(ix, cx);
+    }
+    fn prev_tab(&mut self, _: &PrevTab, _: &mut Window, cx: &mut Context<Self>) {
+        let ix = cycle_tab(self.active, self.tabs.len(), -1);
+        self.activate(ix, cx);
+    }
+
+    // ---- switcher ----
+
+    fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone().or_else(|| std::env::current_dir().ok()) else { return };
+        self.files = list_files(&root, FILE_CAP);
+        let mut sw = Switcher { query: String::new(), selected: 0, results: Vec::new() };
+        sw.results = rank("", &self.files, MAX_RESULTS);
+        self.switcher = Some(sw);
+        window.focus(&self.switcher_focus);
+        cx.notify();
+    }
+
+    fn close_switcher(&mut self, cx: &mut Context<Self>) {
+        self.switcher = None;
+        self.want_focus = FocusTarget::Content;
+        cx.notify();
+    }
+
+    fn requery(&mut self) {
+        if let Some(sw) = &mut self.switcher {
+            sw.results = rank(&sw.query, &self.files, MAX_RESULTS);
+            sw.selected = 0;
+        }
+    }
+
+    fn switcher_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let m = &e.keystroke.modifiers;
+        if m.platform || m.control || m.alt {
+            return;
+        }
+        let Some(ch) = e.keystroke.key_char.as_deref() else { return };
+        if ch.chars().any(char::is_control) {
+            return;
+        }
+        if let Some(sw) = &mut self.switcher {
+            sw.query.push_str(ch);
+            self.requery();
+            cx.notify();
+        }
+    }
+    fn switcher_backspace(&mut self, _: &SwitcherBackspace, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sw) = &mut self.switcher {
+            sw.query.pop();
+            self.requery();
+            cx.notify();
+        }
+    }
+    fn switcher_up(&mut self, _: &SwitcherUp, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sw) = &mut self.switcher {
+            sw.selected = sw.selected.saturating_sub(1);
+            cx.notify();
+        }
+    }
+    fn switcher_down(&mut self, _: &SwitcherDown, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sw) = &mut self.switcher {
+            sw.selected = (sw.selected + 1).min(sw.results.len().saturating_sub(1));
+            cx.notify();
+        }
+    }
+    fn switcher_cancel(&mut self, _: &SwitcherCancel, _: &mut Window, cx: &mut Context<Self>) {
+        self.close_switcher(cx);
+    }
+    fn switcher_confirm(&mut self, _: &SwitcherConfirm, _: &mut Window, cx: &mut Context<Self>) {
+        let picked = self
+            .switcher
+            .as_ref()
+            .and_then(|sw| sw.results.get(sw.selected))
+            .map(|&i| self.files[i].clone());
+        self.close_switcher(cx);
+        if let (Some(rel), Some(root)) = (picked, self.root.clone()) {
+            self.open_path(&root.join(rel), cx);
+        }
+    }
+
+    fn render_switcher(&self, sw: &Switcher) -> impl IntoElement {
+        let rows = sw.results.iter().enumerate().map(|(row, &i)| {
+            div()
+                .px_3()
+                .py_1()
+                .when(row == sw.selected, |d| d.bg(rgb(0x2c313a)))
+                .child(SharedString::from(self.files[i].clone()))
+        });
+        let query = if sw.query.is_empty() {
+            SharedString::from("Go to file...")
+        } else {
+            SharedString::from(sw.query.clone())
+        };
+        div()
+            .absolute()
+            .top(px(40.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .key_context("Switcher")
+                    .track_focus(&self.switcher_focus)
+                    .w(px(560.))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(0x21252b))
+                    .border_1()
+                    .border_color(rgb(0x3e4451))
+                    .rounded_md()
+                    .text_size(px(13.))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgb(0x3e4451))
+                            .text_color(if sw.query.is_empty() { rgb(0x7f848e) } else { rgb(0xdcdfe4) })
+                            .child(query),
+                    )
+                    .children(rows),
+            )
+    }
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.want_focus, FocusTarget::Content) && self.switcher.is_none() {
+            self.want_focus = FocusTarget::None;
+            match self.tabs.get(self.active) {
+                Some(t) => window.focus(&t.view.focus_handle(cx)),
+                None => window.focus(&self.focus),
+            }
+        }
+        let title = match self.tabs.get(self.active) {
+            Some(t) => {
+                let v = t.view.read(cx);
+                format!("{}{} \u{2014} nimt", if v.is_dirty() { "\u{2022} " } else { "" }, v.name())
+            }
+            None => "nimt".to_string(),
+        };
+        window.set_window_title(&title);
+
+        let tab_bar = (!self.tabs.is_empty()).then(|| {
+            let tabs = self.tabs.iter().enumerate().map(|(ix, t)| {
+                let v = t.view.read(cx);
+                let label = format!("{}{}", if v.is_dirty() { "\u{2022} " } else { "" }, v.name());
+                div()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .border_r_1()
+                    .border_color(rgb(0x2c313a))
+                    .text_color(if ix == self.active { rgb(0xdcdfe4) } else { rgb(0x7f848e) })
+                    .when(ix == self.active, |d| d.bg(rgb(0x1e2227)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |ws, _, _, cx| ws.activate(ix, cx)),
+                    )
+                    .child(SharedString::from(label))
+            });
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .h(px(28.))
+                .w_full()
+                .bg(rgb(0x21252b))
+                .border_b_1()
+                .border_color(rgb(0x2c313a))
+                .text_size(px(12.))
+                .children(tabs)
+        });
+
+        let content = match self.tabs.get(self.active) {
+            Some(t) => div().flex_1().min_h_0().w_full().child(t.view.clone()),
+            None => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(0x7f848e))
+                .child("cmd-o to open a file \u{b7} cmd-p to switch files"),
+        };
+
+        div()
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::open_dialog))
+            .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::prev_tab))
+            .on_action(cx.listener(Self::quick_open))
+            .on_action(cx.listener(Self::switcher_up))
+            .on_action(cx.listener(Self::switcher_down))
+            .on_action(cx.listener(Self::switcher_confirm))
+            .on_action(cx.listener(Self::switcher_cancel))
+            .on_action(cx.listener(Self::switcher_backspace))
+            .on_key_down(cx.listener(Self::switcher_key))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x1e2227))
+            .text_color(rgb(0xdcdfe4))
+            .children(tab_bar)
+            .child(content)
+            .children(self.switcher.as_ref().map(|sw| self.render_switcher(sw)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycling_wraps() {
+        assert_eq!(cycle_tab(0, 3, 1), 1);
+        assert_eq!(cycle_tab(2, 3, 1), 0);
+        assert_eq!(cycle_tab(0, 3, -1), 2);
+        assert_eq!(cycle_tab(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn active_after_close_cases() {
+        assert_eq!(active_after_close(2, 2, 3), 1); // closed last active
+        assert_eq!(active_after_close(1, 0, 3), 0); // closed before active
+        assert_eq!(active_after_close(0, 1, 3), 0); // closed after active
+        assert_eq!(active_after_close(1, 1, 3), 1); // next tab slides in
+        assert_eq!(active_after_close(0, 0, 1), 0); // last tab
+    }
+
+    #[test]
+    fn root_is_git_ancestor_or_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(p.join("a/b")).unwrap();
+        std::fs::write(p.join("a/b/f.rs"), "").unwrap();
+        assert_eq!(root_for_file(&p.join("a/b/f.rs")), p.join("a/b"));
+        std::fs::create_dir(p.join(".git")).unwrap();
+        assert_eq!(root_for_file(&p.join("a/b/f.rs")), p);
+    }
+
+    #[test]
+    fn load_missing_file_is_empty_buffer() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("new.rs");
+        let (b, lang, _) = load_file(&f).unwrap();
+        assert!(b.is_empty());
+        assert_eq!(b.path(), Some(f.as_path()));
+        assert!(lang.is_some());
+    }
+}

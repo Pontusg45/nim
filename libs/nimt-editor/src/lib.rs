@@ -1,10 +1,14 @@
 pub mod buffer;
 pub mod commands;
 pub mod conflicts;
+pub mod fuzzy;
+pub mod recent;
+pub mod workspace;
 pub mod gutter;
 pub mod highlight;
 pub mod history_panel;
 pub mod outline;
 pub mod panels;
+pub mod scope;
 pub mod select;
 pub mod view;

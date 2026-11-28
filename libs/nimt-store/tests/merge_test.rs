@@ -263,3 +263,40 @@ fn text_hunk_keeps_blank_lines() {
     r.merge(&t, "m", "t").unwrap();
     assert_eq!(read(d.path(), "notes.txt"), "<<<<<<< ours\nA\n||||||| base\none\n=======\n\nB\n>>>>>>> theirs\n");
 }
+
+#[test]
+fn checkout_replaces_a_directory_with_a_file_and_cleans_staging() {
+    let d = TempDir::new().unwrap();
+    let r = Repo::init(d.path()).unwrap();
+    w(d.path(), "a/b.txt", "b\n");
+    let one = r.commit("dir", "t").unwrap();
+    std::fs::remove_dir_all(d.path().join("a")).unwrap();
+    w(d.path(), "a", "now a file\n");
+    let two = r.commit("file", "t").unwrap();
+    r.checkout(&one.to_string()).unwrap();
+    assert_eq!(read(d.path(), "a/b.txt"), "b\n");
+    r.checkout(&two.to_string()).unwrap();
+    assert_eq!(read(d.path(), "a"), "now a file\n");
+    assert!(!d.path().join(".nimt/staging").exists());
+}
+
+#[test]
+fn checkout_writes_a_stat_cache_that_status_and_commit_trust() {
+    let d = TempDir::new().unwrap();
+    let r = Repo::init(d.path()).unwrap();
+    w(d.path(), "a.ts", BASE);
+    w(d.path(), "b.txt", "b\n");
+    let one = r.commit("one", "t").unwrap();
+    w(d.path(), "a.ts", &BASE.replace("1;", "10;"));
+    let two = r.commit("two", "t").unwrap();
+    r.checkout(&one.to_string()).unwrap();
+    assert!(r.diff(&one, None).unwrap().is_empty(), "clean right after checkout");
+    // Edited right away (racy window): the content hash catches it.
+    w(d.path(), "a.ts", &BASE.replace("1;", "7;"));
+    let ds = r.diff(&one, None).unwrap();
+    assert_eq!(ds.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(), ["a.ts"]);
+    let three = r.commit("three", "t").unwrap();
+    assert_eq!(r.read_file(Some(three), "a.ts").unwrap().unwrap(), BASE.replace("1;", "7;").as_bytes());
+    assert_eq!(r.read_file(Some(three), "b.txt").unwrap().unwrap(), b"b\n");
+    let _ = two;
+}

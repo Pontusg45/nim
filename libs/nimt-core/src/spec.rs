@@ -165,6 +165,13 @@ pub static RUST: LanguageSpec = LanguageSpec {
 /// All registered languages.
 pub static REGISTRY: &[&LanguageSpec] = &[&TYPESCRIPT, &TSX, &RUST];
 
+/// The grammar's numeric id for a node kind (stable for a grammar version),
+/// or `None` when the grammar does not know it.
+pub fn kind_id(lang: &tree_sitter::Language, kind: &str, named: bool) -> Option<u16> {
+    let id = lang.id_for_node_kind(kind, named);
+    (id != 0 || kind == "end").then_some(id)
+}
+
 pub fn by_id(id: u16) -> Option<&'static LanguageSpec> {
     REGISTRY.iter().copied().find(|s| s.id == id)
 }
