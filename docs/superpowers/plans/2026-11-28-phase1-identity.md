@@ -55,20 +55,26 @@
 
 ### Task 1 (thin slice, inline): NodeIds survive a rename, shown by `nimt vcs diff`
 
-- [ ] `shape_hash` rename + token-aware hash; flags `FLAG_NAMED/ERROR/ANCHOR/EXTRA`; format v3. Tests: `+`→`-` changes root `shape_hash`; whitespace/comment change does not; v1/v2 files still load.
-- [ ] `spec.rs` with the TS table (decl kinds, statement containers, `name_via_child` for `export_statement`/`lexical_declaration`), `Language::spec()`. Parser marks `FLAG_ANCHOR`.
-- [ ] `anchor.rs` in core: preorder anchors with parent/children, `name`, `content_hash`, `shape_hash`, `own_content`/`own_shape` (own tokens + child placeholders), `own_tokens`, `descendants` (sorted descendant shapes for dice), `error`, `span`.
-- [ ] `nimt_diff::anchor`: `NodeId`; `match_trees` with steps 1 (content), 3 (kind+name, nameless by position among same-kind unmatched siblings), 4 (dice ≥ 0.8) per container, top-down; `assign_ids`; `Edit` v2 enum (all variants defined) and `edits()` emitting Insert/Delete/Update/Rename (Update only when `own_content` differs).
-- [ ] Store: anchors from `FLAG_ANCHOR`; `IdentityObject::Full`; commit attaches parent ids, matches, allocates; `Repo::identities(rev)`; `Repo::diff(from, to: Option)` returning per-file edits with display info.
-- [ ] CLI `nimt vcs diff [from] [to]` (default HEAD vs working copy).
-- [ ] Acceptance: `vcs_test::diff_shows_rename_with_same_node_id` — commit, rename `greet`→`hello` + edit body, commit; `nimt vcs diff HEAD~1 HEAD` prints `R function_declaration greet → hello #<id>`, and the id equals the one in the first commit's map. Needs `HEAD~N` in `Repo::resolve` if missing.
-- [ ] Full suite green; editor gutter test for `+`→`-`.
+- [x] `shape_hash` rename + token-aware hash; flags `FLAG_NAMED/ERROR/ANCHOR/EXTRA`; format v3. Tests: `+`→`-` changes root `shape_hash`; whitespace/comment change does not; v1/v2 files still load.
+- [x] `spec.rs` with the TS table (decl kinds, statement containers, `name_via_child` for `export_statement`/`lexical_declaration`), `Language::spec()`. Parser marks `FLAG_ANCHOR`.
+- [x] `anchor.rs` in core: preorder anchors with parent/children, `name`, `content_hash`, `shape_hash`, `own_content`/`own_shape` (own tokens + child placeholders), `own_tokens`, `descendants` (sorted descendant shapes for dice), `error`, `span`.
+- [x] `nimt_diff::anchor`: `NodeId`; `match_trees` with steps 1 (content), 3 (kind+name, nameless by position among same-kind unmatched siblings), 4 (dice ≥ 0.8) per container, top-down; `assign_ids`; `Edit` v2 enum (all variants defined) and `edits()` emitting Insert/Delete/Update/Rename (Update only when `own_content` differs).
+- [x] Store: anchors from `FLAG_ANCHOR`; `IdentityObject::Full`; commit attaches parent ids, matches, allocates; `Repo::identities(rev)`; `Repo::diff(from, to: Option)` returning per-file edits with display info.
+- [x] CLI `nimt vcs diff [from] [to]` (default HEAD vs working copy).
+- [x] Acceptance: `vcs_test::diff_shows_rename_with_same_node_id` — commit, rename `greet`→`hello` + edit body, commit; `nimt vcs diff HEAD~1 HEAD` prints `R function_declaration greet → hello #<id>`, and the id equals the one in the first commit's map. Needs `HEAD~N` in `Repo::resolve` if missing.
+- [x] Full suite green; editor gutter test for `+`→`-`.
 
-### Task 2: Matcher step 2 (shape) + trivia-only updates
-- [ ] Step 2 in `match_trees`; `edits()` sets `trivia_only` when `own_shape` equal; CLI tags `(format)`. Tests: reindent a function → one trivia-only Update; comment-only edit likewise.
+Slice notes (2026-11-28):
+- `shape_hash` hashes the kind **name**: the old `subtree_hash` hashed the file-local kind id, so an extra kind earlier in a file (e.g. a comment) changed every hash. This also removed a false `Update` from the legacy fixture diff.
+- Similarity uses a multiset of code-token hashes (`Anchor.token_bag`), not descendant shapes: one edited statement changes every ancestor's shape and pushed rename+edit below 0.8.
+- Step order per container: exact, shape, kind+name, similarity, then position for nameless anchors (similarity before position, so a deleted sibling does not shift pairing).
+- Steps 2 and token changes landed with the slice (Tasks 2–3 below only need extra tests).
 
-### Task 3: TokenChange
-- [ ] `Update.tokens` via `similar::capture_diff_slices` over own token texts (child placeholders excluded). CLI prints `"+" → "-"` (truncated to 40 chars). Tests: operator change, argument added.
+### Task 2: Matcher step 2 (shape) + trivia-only updates — done in Task 1
+- [x] Step 2 in `match_trees`; `edits()` sets `trivia_only` when `own_shape` equal; CLI tags `(format)`. Tests: reindent a function → one trivia-only Update; comment-only edit likewise.
+
+### Task 3: TokenChange — done in Task 1
+- [x] `Update.tokens` via `similar::capture_diff_slices` over own token texts (child placeholders excluded). CLI prints `"+" → "-"` (truncated to 40 chars). Tests: operator change, argument added.
 
 ### Task 4: Opaque edits for error regions
 - [ ] Anchors with `error` → `Edit::Opaque { text_hunks }` (line diff via `similar`) instead of `Update`. Tests: half-typed function.
@@ -85,4 +91,4 @@
 ### Task 8: Consumers + docs
 - [ ] NAPI `subtreeHash` from `shape_hash`; README format table; spec §10 open question marked resolved; bench still builds. Editor gutter test for `+`→`-` (if not done in Task 1).
 
-Review batches: Tasks 2–4, Tasks 5–7, then one final branch review.
+Review batches: Tasks 4–6, Tasks 7–8, then one final branch review.
