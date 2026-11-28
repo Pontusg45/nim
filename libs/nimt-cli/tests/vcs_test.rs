@@ -470,3 +470,97 @@ fn rust_files_are_structural() {
     let hist = run(&["vcs", "history", "lib.rs", "add"]);
     assert_eq!(hist.lines().filter(|l| !l.starts_with(' ')).count(), 2, "{hist}");
 }
+
+fn git_commit(git: &git2::Repository, files: &[(&str, &str)], parents: &[git2::Oid], msg: &str, refname: Option<&str>) -> git2::Oid {
+    let mut tb = git.treebuilder(None).unwrap();
+    let mut sub: std::collections::BTreeMap<&str, Vec<(&str, &str)>> = Default::default();
+    for (p, c) in files {
+        match p.split_once('/') {
+            Some((d, rest)) => sub.entry(d).or_default().push((rest, c)),
+            None => {
+                tb.insert(p, git.blob(c.as_bytes()).unwrap(), 0o100644).unwrap();
+            }
+        }
+    }
+    for (d, fs_) in sub {
+        let mut b = git.treebuilder(None).unwrap();
+        for (p, c) in fs_ {
+            b.insert(p, git.blob(c.as_bytes()).unwrap(), if p.ends_with(".sh") { 0o100755 } else { 0o100644 }).unwrap();
+        }
+        tb.insert(d, b.write().unwrap(), 0o040000).unwrap();
+    }
+    let tree = git.find_tree(tb.write().unwrap()).unwrap();
+    let sig = git2::Signature::new("ann", "ann@example.com", &git2::Time::new(1_700_000_000 + parents.len() as i64, 0)).unwrap();
+    let ps: Vec<git2::Commit> = parents.iter().map(|p| git.find_commit(*p).unwrap()).collect();
+    let pr: Vec<&git2::Commit> = ps.iter().collect();
+    git.commit(refname, &sig, &sig, msg, &tree, &pr).unwrap()
+}
+
+#[test]
+fn import_from_git_and_round_trip() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("src");
+    let git = git2::Repository::init(&src).unwrap();
+    let base = "function f() {\n  return 1;\n}\n\nfunction g() {\n  return 2;\n}\n";
+    let c1 = git_commit(&git, &[("a.ts", base), ("bin/run.sh", "echo hi\n"), ("README.md", "hi\n")], &[], "base", None);
+    let c2 = git_commit(&git, &[("a.ts", &base.replace("1;", "10;")), ("bin/run.sh", "echo hi\n"), ("README.md", "hi\n")], &[c1], "ours", None);
+    let c3 = git_commit(&git, &[("a.ts", &base.replace("2;", "20;")), ("bin/run.sh", "echo hi\n"), ("README.md", "hi\nthere\n")], &[c1], "theirs", None);
+    let merged = base.replace("1;", "10;").replace("2;", "20;");
+    let c4 = git_commit(&git, &[("a.ts", &merged), ("bin/run.sh", "echo hi\n"), ("README.md", "hi\nthere\n")], &[c2, c3], "merge", None);
+    git.reference("refs/heads/main", c4, true, "t").unwrap();
+    git.set_head("refs/heads/main").unwrap();
+
+    let work = d.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let run = |args: &[&str]| stdout_of(nimt(&work).args(args));
+    run(&["vcs", "init"]);
+    let out = run(&["vcs", "import", "../src"]);
+    assert!(out.starts_with("Imported 4 commit(s) (0 already imported)"), "{out}");
+    assert!(out.contains("main -> "), "{out}");
+    // Re-import: nothing new.
+    let out = run(&["vcs", "import", "../src"]);
+    assert!(out.starts_with("Imported 0 commit(s) (4 already imported)"), "{out}");
+
+    // Blame through the imported merge: g's statement comes from "theirs".
+    run(&["vcs", "checkout", "main"]);
+    assert_eq!(fs::read_to_string(work.join("a.ts")).unwrap(), merged);
+    let blame = run(&["vcs", "blame", "a.ts"]);
+    let lines: Vec<&str> = blame.lines().collect();
+    let theirs_short = {
+        let log = fs::read_to_string(work.join(".nimt/git-import")).unwrap();
+        let line = log.lines().find(|l| l.starts_with(&c3.to_string())).unwrap().to_string();
+        line.split_whitespace().nth(1).unwrap()[..12].to_string()
+    };
+    assert!(lines[5].starts_with(&theirs_short), "{blame}");
+
+    // Export and compare trees commit by commit.
+    run(&["vcs", "export", "../out.git"]);
+    let out = git2::Repository::open(d.path().join("out.git")).unwrap();
+    let main = out.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap();
+    assert_eq!(main.tree_id(), git.find_commit(c4).unwrap().tree_id());
+    assert_eq!(main.parent(1).unwrap().tree_id(), git.find_commit(c3).unwrap().tree_id());
+    assert_eq!(main.parent(0).unwrap().parent(0).unwrap().tree_id(), git.find_commit(c1).unwrap().tree_id());
+    // Export → import again strips the trailer: same messages.
+    assert_eq!(main.message().unwrap().lines().next(), Some("merge"));
+}
+
+#[test]
+fn import_max_count() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("src");
+    let git = git2::Repository::init(&src).unwrap();
+    let mut prev = vec![];
+    for i in 0..5 {
+        let c = git_commit(&git, &[("a.ts", &format!("let x = {i};\n"))], &prev, &format!("c{i}"), None);
+        prev = vec![c];
+    }
+    git.reference("refs/heads/main", prev[0], true, "t").unwrap();
+    git.set_head("refs/heads/main").unwrap();
+    let work = d.path().join("work");
+    fs::create_dir(&work).unwrap();
+    stdout_of(nimt(&work).args(["vcs", "init"]));
+    let out = stdout_of(nimt(&work).args(["vcs", "import", "../src", "-n", "3"]));
+    assert!(out.starts_with("Imported 3 commit(s)"), "{out}");
+    let out = stdout_of(nimt(&work).args(["vcs", "import", "../src"]));
+    assert!(out.starts_with("Imported 2 commit(s) (3 already imported)"), "{out}");
+}

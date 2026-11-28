@@ -59,3 +59,17 @@ Branch: `t3/scale-phase-5`. Data model approved 2026-11-28. Benchmark repo:
   match are matched (same path) against parent 2 and keep its ids. Working
   copy: `.nimt/stat-cache` (mtime ns + size → file object), written after
   each commit; entries modified within 2 s of the write are not trusted.
+- Slice 3 done: `nimt vcs import <git-dir> [-b B]… [-n N]` (nimt-cli
+  `import.rs`): topological oldest-first replay, tree diff against the first
+  parent's file list (falls back to a full walk), blob → file-object cache per
+  run, change_id = blake3(git oid), `Nimt-Change-Id` trailers stripped,
+  `.nimt/git-import` appended every 100 commits (resumable), bookmarks per
+  branch, `.nimt/import-timings`. Symlinks and submodules are skipped. Packs
+  consolidated past 32 during import. Test: import → export gives identical
+  git trees, exec bits kept, re-import adds nothing, blame follows the merge.
+- Pack format reworked after the first vpg-platform run (store 482 MiB for 300
+  commits, 439 MiB of it whole-file copies of a committed 60 MB binary):
+  entries are grouped into ~256 KiB zstd blocks (small CST nodes compress
+  together: 24.5 → 12.0 MiB), and opaque files are stored as zstd
+  "patch-from" deltas against the previous version of the same path (depth
+  ≤ 50, used when < 80 % of compressing alone). Index `NIMTIDX2`.

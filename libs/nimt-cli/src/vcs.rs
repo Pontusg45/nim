@@ -20,6 +20,7 @@ pub fn command() -> Command {
         )
         .subcommand(Command::new("log").about("Show changes, newest first"))
         .subcommand(Command::new("gc").about("Repack all objects into one pack file"))
+        .subcommand(Command::new("stats").about("Show store size by object kind and the last import's commit times"))
         .subcommand(Command::new("status").about("Show changed files and unresolved conflicts in the working copy"))
         .subcommand(
             Command::new("diff")
@@ -79,6 +80,25 @@ pub fn command() -> Command {
                 .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR or \"unknown\")")),
         )
         .subcommand(
+            Command::new("import")
+                .about("Replay a git repository's history into changes; branches become bookmarks")
+                .arg(Arg::new("git-dir").required(true).help("Source git repository"))
+                .arg(
+                    Arg::new("branch")
+                        .long("branch")
+                        .short('b')
+                        .action(clap::ArgAction::Append)
+                        .help("Branch to import (repeatable; default: the source's current branch)"),
+                )
+                .arg(
+                    Arg::new("max-count")
+                        .long("max-count")
+                        .short('n')
+                        .value_parser(clap::value_parser!(usize))
+                        .help("Import only the oldest N commits"),
+                ),
+        )
+        .subcommand(
             Command::new("export")
                 .about("Write changes to a git repository as commits (conflicts as markers); bookmarks become branches")
                 .arg(Arg::new("git-dir").required(true).help("Target git repository (created bare if missing)"))
@@ -127,6 +147,32 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                     deco.push_str(&format!(" (merge {})", others.join(" ")));
                 }
                 println!("{}{deco} {} {}", h.short(), c.author, first_line(&c.message));
+            }
+        }
+        Some(("stats", _)) => {
+            let repo = Repo::open(&cwd)?;
+            let st = repo.stats()?;
+            let mb = |b: u64| b as f64 / 1_048_576.0;
+            println!("changes: {}", st.changes);
+            println!(
+                "store: {} loose ({:.1} MiB), {} packed in {} pack(s) ({:.1} MiB)",
+                st.store.loose_objects,
+                mb(st.store.loose_bytes),
+                st.store.packed_objects,
+                st.store.packs,
+                mb(st.store.pack_bytes)
+            );
+            println!("{:<20} {:>9} {:>12} {:>12}", "kind", "objects", "stored MiB", "raw MiB");
+            for (k, b) in &st.kinds {
+                println!("{k:<20} {:>9} {:>12.1} {:>12.1}", b.objects, mb(b.stored), mb(b.raw));
+            }
+            if let Ok(t) = std::fs::read_to_string(repo.root().join(".nimt/import-timings")) {
+                let mut v: Vec<u64> = t.lines().filter_map(|l| l.parse().ok()).collect();
+                v.sort_unstable();
+                if !v.is_empty() {
+                    let at = |p: f64| v[((v.len() - 1) as f64 * p) as usize] as f64 / 1000.0;
+                    println!("last import: {} commits, median {:.1} ms, p95 {:.1} ms, max {:.1} ms", v.len(), at(0.5), at(0.95), at(1.0));
+                }
             }
         }
         Some(("gc", _)) => {
@@ -290,6 +336,26 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                 }
             }
             out.flush()?;
+        }
+        Some(("import", sub)) => {
+            let repo = Repo::open(&cwd)?;
+            let src = cwd.join(sub.get_one::<String>("git-dir").unwrap());
+            let names: Vec<String> = sub.get_many::<String>("branch").map(|v| v.cloned().collect()).unwrap_or_default();
+            let max = sub.get_one::<usize>("max-count").copied();
+            let r = crate::import::import(&repo, &src, &names, max)?;
+            let mut t = r.timings_us.clone();
+            t.sort_unstable();
+            let pct = |p: f64| t.get(((t.len() as f64 - 1.0) * p) as usize).map_or(0.0, |x| *x as f64 / 1000.0);
+            println!(
+                "Imported {} commit(s) ({} already imported); per commit: median {:.1} ms, p95 {:.1} ms",
+                r.imported,
+                r.skipped,
+                pct(0.5),
+                pct(0.95)
+            );
+            for (name, h) in r.bookmarks {
+                println!("  {name} -> {}", h.short());
+            }
         }
         Some(("export", sub)) => {
             let repo = Repo::open(&cwd)?;

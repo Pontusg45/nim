@@ -299,12 +299,17 @@ impl Repo {
         change_id: [u8; 16],
     ) -> Result<(Hash, BTreeMap<String, Hash>)> {
         self.store.batch(|| {
+            let parent_files = match parents.first() {
+                Some(p) => self.file_hashes(p)?,
+                None => BTreeMap::new(),
+            };
             let mut top = Dir::default();
             let mut snap = BTreeMap::new();
             for (path, f) in files {
                 let (hash, cst, lazy) = match f.input {
                     FileInput::Bytes(b) => {
-                        let (h, c) = self.store_file(&path, &b)?;
+                        let base = parent_files.get(&path).copied();
+                        let (h, c) = self.store_file_based(&path, &b, base)?;
                         (h, c, false)
                     }
                     FileInput::Stored(h) => (h, None, true),
@@ -770,6 +775,10 @@ impl Repo {
         let mut top = Dir::default();
         let mut files = BTreeMap::new();
         let cache = self.stat_cache();
+        let parent_files = match self.head()? {
+            Some(h) => self.file_hashes(&h)?,
+            None => BTreeMap::new(),
+        };
         let mut seen = StatCache { entries: HashMap::new(), written_ns: 0 };
         for (comps, abs) in self.walk_files()? {
             let rel_str = comps.join("/");
@@ -798,7 +807,7 @@ impl Repo {
                     (*hash, cst)
                 }
                 Some(_) if has_conflict_markers(&bytes) => return Err(Error::UnresolvedConflicts(rel_str)),
-                _ => self.store_file(&rel_str, &bytes)?,
+                _ => self.store_file_based(&rel_str, &bytes, parent_files.get(&rel_str).copied())?,
             };
             let exec = is_executable(&abs);
             let (name, parents) = comps.split_last().expect("non-empty path");
@@ -859,6 +868,17 @@ impl Repo {
     }
 
     pub(crate) fn store_file(&self, rel: &str, bytes: &[u8]) -> Result<(Hash, Option<CstAnchors>)> {
+        self.store_file_based(rel, bytes, None)
+    }
+
+    /// `store_file`; a text or binary (opaque) file is delta-compressed
+    /// against `base` (the previous version of the same path) in packs.
+    pub(crate) fn store_file_based(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        base: Option<Hash>,
+    ) -> Result<(Hash, Option<CstAnchors>)> {
         let (file, cst) = match self.try_cst(rel, bytes) {
             Ok(Some((f, a))) => (f, Some(a)),
             Ok(None) => (FileObject::Opaque { bytes: bytes.to_vec() }, None),
@@ -867,7 +887,8 @@ impl Repo {
                 (FileObject::Opaque { bytes: bytes.to_vec() }, None)
             }
         };
-        Ok((self.store.put(&Object::File(file))?, cst))
+        let base = if matches!(file, FileObject::Opaque { .. }) { base } else { None };
+        Ok((self.store.put_with_base(&Object::File(file), base)?, cst))
     }
 
     /// `Ok(None)`: not eligible. `Err(reason)`: eligible but failed the round trip.
