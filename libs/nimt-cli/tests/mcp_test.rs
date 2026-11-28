@@ -1,0 +1,91 @@
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+
+const TS: &str = "export class Cart {\n  checkout(total: number): number {\n    return total + 1;\n  }\n}\n";
+
+fn project() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("cart.ts"), TS).unwrap();
+    d
+}
+
+#[test]
+fn mcp_session_initialize_list_call() {
+    let d = project();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nimt"))
+        .args(["mcp", "--root", d.path().to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |msg: Value| -> Option<Value> {
+        let is_request = msg.get("id").is_some();
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        is_request.then(|| {
+            let mut line = String::new();
+            out.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap_or_else(|e| panic!("non-JSON stdout {line:?}: {e}"))
+        })
+    };
+
+    let init = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})).unwrap();
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["serverInfo"]["name"], "nimt");
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert!(rpc(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
+
+    assert_eq!(rpc(json!({"jsonrpc":"2.0","id":2,"method":"ping"})).unwrap()["result"], json!({}));
+
+    let list = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).unwrap();
+    let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["outline", "symbol", "find_symbol", "context", "references"]);
+    for t in list["result"]["tools"].as_array().unwrap() {
+        assert_eq!(t["inputSchema"]["type"], "object");
+        assert!(t["description"].as_str().unwrap().len() > 40);
+    }
+
+    let call = rpc(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"symbol","arguments":{"path":"cart.ts","name":"Cart.checkout"}}})).unwrap();
+    assert_eq!(call["result"]["isError"], false);
+    let text = call["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains('\n'), "compact JSON");
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["name"], "Cart.checkout");
+    assert_eq!((v["start_line"].as_u64(), v["end_line"].as_u64()), (Some(2), Some(4)));
+    assert!(v["text"].as_str().unwrap().contains("return total + 1"));
+
+    let find = rpc(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"find_symbol","arguments":{"query":"checkout"}}})).unwrap();
+    let v: Value = serde_json::from_str(find["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["results"][0]["path"], "cart.ts");
+
+    let bad = rpc(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"symbol","arguments":{"path":"../x.ts","name":"a"}}})).unwrap();
+    assert_eq!(bad["result"]["isError"], true);
+    let unknown = rpc(json!({"jsonrpc":"2.0","id":7,"method":"nope"})).unwrap();
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn code_cli_mirrors_tools() {
+    let d = project();
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_nimt")).arg("code").args(["--root", d.path().to_str().unwrap()]).args(args).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    let o = run(&["outline", ".", "--skeleton"]);
+    assert_eq!(o["files"][0]["declarations"][0]["signature"], "export class Cart { … }");
+    assert_eq!(run(&["symbol", "cart.ts", "checkout"])["name"], "Cart.checkout");
+    assert_eq!(run(&["find", "cart"])["results"][0]["name"], "Cart");
+    assert_eq!(run(&["context", "cart.ts", "3"])["chain"][1]["name"], "Cart.checkout");
+    assert!(run(&["refs", "cart.ts", "total"])["references"].as_array().unwrap().len() >= 2);
+    let o = Command::new(env!("CARGO_BIN_EXE_nimt")).args(["code", "--root", d.path().to_str().unwrap(), "symbol", "nope.ts", "x"]).output().unwrap();
+    assert!(!o.status.success());
+}

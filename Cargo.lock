@@ -3725,10 +3725,13 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "git2",
+ "nimt-code",
  "nimt-core",
  "nimt-diff",
  "nimt-store",
  "predicates",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
@@ -3739,6 +3742,8 @@ dependencies = [
  "ignore",
  "nimt-core",
  "nimt-store",
+ "serde",
+ "serde_json",
  "streaming-iterator",
  "tempfile",
  "tree-sitter",

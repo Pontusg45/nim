@@ -1,6 +1,7 @@
 mod export;
 mod git;
 mod import;
+mod mcp;
 mod vcs;
 
 use std::fs;
@@ -19,6 +20,8 @@ fn main() -> Result<()> {
         Some(("print", sub)) => cmd_print(sub),
         Some(("search", sub)) => cmd_search(sub),
         Some(("vcs", sub)) => vcs::run(sub),
+        Some(("mcp", sub)) => mcp::run_mcp(sub),
+        Some(("code", sub)) => mcp::run_code(sub),
         Some(("completions", sub)) => {
             let shell = *sub.get_one::<clap_complete::Shell>("shell").expect("required");
             clap_complete::generate(shell, &mut cli(), "nimt", &mut std::io::stdout());
@@ -41,6 +44,8 @@ fn cli() -> Command {
         .version(concat!(env!("CARGO_PKG_VERSION"), " (", env!("NIMT_GIT_SHA"), ")"))
         .subcommand_required(true)
         .subcommand(vcs::command())
+        .subcommand(mcp::mcp_command())
+        .subcommand(mcp::code_command())
         .subcommand(
             Command::new("completions")
                 .about("Print shell completions (e.g. `nimt completions zsh > ~/.zfunc/_nimt`)")

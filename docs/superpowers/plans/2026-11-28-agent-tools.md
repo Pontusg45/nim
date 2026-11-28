@@ -31,3 +31,4 @@ Review after slice 4 (one fix round), then final verification.
 
 ## Status
 (updated per slice)
+- Slice 2 done: `nimt-code::tools` (outline, symbol, find_symbol, context, references), `nimt mcp`, `nimt code`.

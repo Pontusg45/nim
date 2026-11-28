@@ -9,6 +9,8 @@ nimt-store.workspace = true
 tree-sitter.workspace = true
 streaming-iterator.workspace = true
 ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
