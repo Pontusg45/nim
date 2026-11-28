@@ -14,6 +14,8 @@ actions!(nimt_changes, [CommitBackspace, CommitEnter, CommitPaste]);
 
 /// Clicked a changed file: open this absolute path.
 pub struct OpenChanged(pub PathBuf);
+/// Clicked a changed file's "diff" link: open its structural diff.
+pub struct OpenDiffFor(pub PathBuf);
 /// A commit succeeded (HEAD moved).
 pub struct Committed;
 
@@ -34,6 +36,7 @@ pub struct ChangesPanel {
 
 impl EventEmitter<OpenChanged> for ChangesPanel {}
 impl EventEmitter<Committed> for ChangesPanel {}
+impl EventEmitter<OpenDiffFor> for ChangesPanel {}
 
 impl ChangesPanel {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -157,6 +160,7 @@ impl Render for ChangesPanel {
         }
         for f in &self.files {
             let abs = self.root.as_ref().map(|r| r.join(&f.path));
+            let diff_abs = abs.clone().filter(|_| f.status == 'M');
             let color = match f.status {
                 'A' => theme::p().added,
                 'D' => theme::p().deleted,
@@ -178,7 +182,23 @@ impl Render for ChangesPanel {
                         )
                     })
                     .child(div().text_color(rgb(color)).child(SharedString::from(f.status.to_string())))
-                    .child(div().text_color(rgb(theme::p().fg)).child(SharedString::from(f.path.clone()))),
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(theme::p().fg)).child(SharedString::from(f.path.clone())))
+                    .when_some(diff_abs, |d, abs| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme::p().accent))
+                                .hover(|s| s.underline())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(OpenDiffFor(abs.clone()))
+                                    }),
+                                )
+                                .child("diff"),
+                        )
+                    }),
             );
             for l in &f.lines {
                 row = row.child(

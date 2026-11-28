@@ -6,6 +6,8 @@ use gpui::{
     UniformListScrollHandle, Window,
 };
 use crate::blame::{self, BlameCell, BlameData};
+use crate::diff_tab::{DiffView, JumpToLine};
+use crate::diffview::{DiffData, DiffRequest, OpenLiveAt};
 use crate::timetravel::{self, OpenRevision, RestoreRequest, Travel};
 use crate::conflicts::{conflict_blocks, resolution};
 use nimt_core::incremental::IncrementalParser;
@@ -43,7 +45,7 @@ actions!(
         ToggleComment, Find, FindNext, FindPrev, FindEnter, FindEnterPrev, FindTab, FindBackspace,
         FindClose, FindReplaceAll, FindToggleCase, FindPaste, AddNextOccurrence, SelectAllOccurrences,
         AddCursorAbove, AddCursorBelow, FontBigger, FontSmaller, FontReset,
-        ToggleBlame, OlderRevision, NewerRevision, RestoreStatement, InsertStatement,
+        ToggleBlame, OlderRevision, NewerRevision, RestoreStatement, InsertStatement, DiffWithHead,
     ]
 );
 
@@ -194,12 +196,16 @@ pub struct EditorView {
     blame_task: Option<gpui::Task<()>>,
     /// `Some`: a read-only snapshot of the file at an earlier change.
     travel: Option<TravelState>,
+    /// `Some`: a read-only structural diff tab (this view only hosts it).
+    diff: Option<Entity<DiffView>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl gpui::EventEmitter<FileSynced> for EditorView {}
 impl gpui::EventEmitter<OpenRevision> for EditorView {}
 impl gpui::EventEmitter<RestoreRequest> for EditorView {}
+impl gpui::EventEmitter<DiffRequest> for EditorView {}
+impl gpui::EventEmitter<OpenLiveAt> for EditorView {}
 
 /// A read-only revision tab: the file at `travel.rev`.
 pub struct TravelState {
@@ -326,6 +332,7 @@ impl EditorView {
             blame_cells: Vec::new(),
             blame_task: None,
             travel: None,
+            diff: None,
             _subscriptions: subs,
         };
         v.buffer.set_tab_size(settings::current().tab_size);
@@ -337,6 +344,44 @@ impl EditorView {
 
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    // ---- diff tab ----
+
+    /// A read-only structural diff tab; `path` is its (virtual) tab path.
+    pub fn new_diff(data: DiffData, path: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut v = EditorView::new(Buffer::from_text("").read_only(), path, None, None, cx);
+        v.history.update(cx, |p, _| p.disable("diff view"));
+        v.name = data.title.clone();
+        let live = data.live.clone();
+        let dv = cx.new(|_| DiffView::new(data));
+        let sub = cx.subscribe(&dv, move |_, _, ev: &JumpToLine, cx| {
+            cx.emit(OpenLiveAt { live: live.clone(), line: ev.0 + 1 })
+        });
+        v._subscriptions.push(sub);
+        v.diff = Some(dv);
+        v
+    }
+
+    pub fn is_diff(&self) -> bool {
+        self.diff.is_some()
+    }
+
+    /// cmd-alt-d: the working copy against HEAD.
+    fn diff_with_head(&mut self, _: &DiffWithHead, _: &mut Window, cx: &mut Context<Self>) {
+        if self.travel.is_some() || self.diff.is_some() {
+            return;
+        }
+        if let Some(live) = self.buffer.path().map(|p| p.to_path_buf()) {
+            cx.emit(DiffRequest { live, from: None, to: None });
+        }
+    }
+
+    /// Travel tab: this revision against the one before it.
+    fn diff_with_previous(&mut self, cx: &mut Context<Self>) {
+        if let Some(st) = &self.travel {
+            cx.emit(DiffRequest { live: st.travel.live.clone(), from: None, to: Some(st.travel.rev.change) });
+        }
     }
 
     // ---- time travel ----
@@ -2095,6 +2140,10 @@ impl EditorView {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.step_revision(-1, cx)),
                 ))
+                .child(Self::bar_button("Diff with previous", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.diff_with_previous(cx)),
+                ))
                 .child(Self::bar_button("Restore this statement", false).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.request_restore(false, cx)),
@@ -2458,7 +2507,16 @@ impl EntityInputHandler for EditorView {
 }
 
 impl Render for EditorView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        match self.diff.clone() {
+            Some(d) => div().size_full().child(d).into_any_element(),
+            None => self.render_editor(window, cx).into_any_element(),
+        }
+    }
+}
+
+impl EditorView {
+    fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_conflicts = !self.conflicts.read(cx).blocks().is_empty();
         let font = gpui::font(FONT);
         let font_id = window.text_system().resolve_font(&font);
@@ -2478,6 +2536,7 @@ impl Render for EditorView {
             .key_context("Editor")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::toggle_blame))
+            .on_action(cx.listener(Self::diff_with_head))
             .on_action(cx.listener(Self::older_revision))
             .on_action(cx.listener(Self::newer_revision))
             .on_action(cx.listener(Self::restore_action))

@@ -14,6 +14,8 @@ pub mod settings;
 pub mod theme;
 pub mod commands;
 pub mod conflicts;
+pub mod diffview;
+pub mod diff_tab;
 pub mod editing;
 pub mod fuzzy;
 pub mod recent;

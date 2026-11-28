@@ -7,7 +7,8 @@ use crate::project_search::{CloseSearch, OpenAt, ProjectSearch};
 use crate::fuzzy::{list_files, rank};
 use crate::recent;
 use crate::session::{self, PaneState, Session, TabState};
-use crate::changes_panel::{ChangesPanel, Committed, OpenChanged};
+use crate::changes_panel::{ChangesPanel, Committed, OpenChanged, OpenDiffFor};
+use crate::diffview::{self, DiffRequest, OpenLiveAt};
 use crate::goto::{parse_line_col, qualified_names, rank_symbols};
 use crate::input::typed_text;
 use crate::status::{conflict_text, read_repo_info, RepoInfo};
@@ -128,7 +129,8 @@ struct Tab {
 impl Tab {
     /// A read-only snapshot tab (its `path` is `<file>@<change>`).
     fn view_is_revision(&self) -> bool {
-        self.path.to_string_lossy().rsplit_once('@').is_some_and(|(_, h)| h.len() == 64)
+        let p = self.path.to_string_lossy();
+        p.contains("@diff:") || p.rsplit_once('@').is_some_and(|(_, h)| h.len() == 64)
     }
 }
 
@@ -206,6 +208,9 @@ impl Workspace {
             cx.subscribe(&search, |ws: &mut Self, _, _: &CloseSearch, cx| ws.close_search(cx)),
             cx.subscribe(&changes, |ws: &mut Self, _, ev: &OpenChanged, cx| ws.open_path(&ev.0, cx)),
             cx.subscribe(&changes, |ws: &mut Self, _, _: &Committed, cx| ws.after_commit(cx)),
+            cx.subscribe(&changes, |ws: &mut Self, _, ev: &OpenDiffFor, cx| {
+                ws.open_diff(&DiffRequest { live: ev.0.clone(), from: None, to: None }, cx)
+            }),
         ];
         // Compare open files with the disk every couple of seconds.
         let poll = cx.spawn(async move |this, cx| loop {
@@ -461,6 +466,11 @@ impl Workspace {
                 }
             }),
             cx.subscribe(view, |ws: &mut Self, v, ev: &RestoreRequest, cx| ws.restore_statement(&v, ev, cx)),
+            cx.subscribe(view, |ws: &mut Self, _, ev: &DiffRequest, cx| ws.open_diff(ev, cx)),
+            cx.subscribe(view, |ws: &mut Self, _, ev: &OpenLiveAt, cx| {
+                ws.open_path(&ev.live, cx);
+                ws.with_active(cx, |v, cx| v.goto_line_col(ev.line, None, cx));
+            }),
         ]
     }
 
@@ -482,6 +492,35 @@ impl Workspace {
         let view = cx.new(|cx| EditorView::new_revision(travel, cx));
         let subs = self.view_subs(&view, cx);
         let pi = self.focused;
+        self.panes[pi].tabs.push(Tab { view, path: key, _subs: subs });
+        let ix = self.panes[pi].tabs.len() - 1;
+        self.activate(ix, cx);
+    }
+
+    /// Open the structural diff of `req` in a read-only tab of the focused pane.
+    fn open_diff(&mut self, req: &DiffRequest, cx: &mut Context<Self>) {
+        let data = match diffview::load(req) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("nimt-editor: cannot diff {}: {e}", req.live.display());
+                return;
+            }
+        };
+        let live_key = req.live.canonicalize().unwrap_or_else(|_| req.live.clone());
+        let key = PathBuf::from(format!("{}@diff:{}", live_key.display(), data.key));
+        let mut data = data;
+        data.live = live_key;
+        let pi = self.focused;
+        if let Some(ix) = self.panes[pi].tabs.iter().position(|t| t.path == key) {
+            // Re-open fresh: the working copy may have changed since.
+            let view = cx.new(|cx| EditorView::new_diff(data, key.clone(), cx));
+            let subs = self.view_subs(&view, cx);
+            self.panes[pi].tabs[ix] = Tab { view, path: key, _subs: subs };
+            self.activate(ix, cx);
+            return;
+        }
+        let view = cx.new(|cx| EditorView::new_diff(data, key.clone(), cx));
+        let subs = self.view_subs(&view, cx);
         self.panes[pi].tabs.push(Tab { view, path: key, _subs: subs });
         let ix = self.panes[pi].tabs.len() - 1;
         self.activate(ix, cx);
