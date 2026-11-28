@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 nimt-core.workspace = true
 thiserror.workspace = true
+serde.workspace = true
+similar.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

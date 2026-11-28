@@ -31,8 +31,9 @@ pub struct Anchor {
     /// xxh3 over own non-trivia token texts and child placeholders.
     pub own_shape: u64,
     pub own: Vec<OwnItem>,
-    /// Sorted shape hashes of all non-extra named descendants (for similarity).
-    pub descendants: Vec<u64>,
+    /// Sorted xxh3 hashes of every code (non-trivia) token text in the
+    /// subtree: the multiset used for body similarity.
+    pub token_bag: Vec<u64>,
     /// An ERROR/MISSING node lies in this anchor's own region.
     pub error: bool,
     pub span: (u32, u32),
@@ -108,7 +109,7 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
                 own_content: [0; 32],
                 own_shape: 0,
                 own: Vec::new(),
-                descendants: Vec::new(),
+                token_bag: Vec::new(),
                 error: false,
                 span: (node.span_start, node.span_end),
             });
@@ -131,22 +132,12 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
         v
     };
 
-    // Descendant shapes and error regions.
+    // Error regions.
     for i in 0..n {
-        let node = &ast.nodes[i];
-        let Some(inner) = enc[i] else { continue };
-        if node.flags & FLAG_ERROR != 0 {
-            tree.anchors[inner].error = true;
-        }
-        if node.flags & FLAG_EXTRA != 0 {
-            continue;
-        }
-        let self_anchor = node.flags & FLAG_ANCHOR != 0;
-        for (k, a) in chain(Some(inner), &tree.anchors).into_iter().enumerate() {
-            if k == 0 && self_anchor {
-                continue;
+        if ast.nodes[i].flags & FLAG_ERROR != 0 {
+            if let Some(inner) = enc[i] {
+                tree.anchors[inner].error = true;
             }
-            tree.anchors[a].descendants.push(node.shape_hash);
         }
     }
 
@@ -158,7 +149,11 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
         let (leading, text) = (s(ast, t.leading), s(ast, t.text));
         let trivia = ast.nodes[t.owner as usize].flags & FLAG_EXTRA != 0;
         let ch = chain(Some(inner), &tree.anchors);
+        let text_hash = xxhash_rust::xxh3::xxh3_64(text.as_bytes());
         for (k, &a) in ch.iter().enumerate() {
+            if !trivia {
+                tree.anchors[a].token_bag.push(text_hash);
+            }
             for part in [kind, leading, text] {
                 content[a].update(&(part.len() as u32).to_le_bytes());
                 content[a].update(part.as_bytes());
@@ -183,7 +178,7 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
     for (a, hasher) in content.into_iter().enumerate() {
         let anchor = &mut tree.anchors[a];
         anchor.content_hash = *hasher.finalize().as_bytes();
-        anchor.descendants.sort_unstable();
+        anchor.token_bag.sort_unstable();
         let mut oc = blake3::Hasher::new();
         let mut os = Xxh3::new();
         for item in &anchor.own {
