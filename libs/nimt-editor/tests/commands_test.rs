@@ -106,3 +106,75 @@ fn review_fixes() {
     let e = rename_all(src, Language::Rust, "a", "z", 0).unwrap();
     assert_eq!(apply(src, &e), "fn z<'a>(x: &'a str) -> &'a str { x }\n");
 }
+
+fn renamed(src: &str, lang: Language, at: usize, new: &str) -> String {
+    let e = nimt_editor::commands::rename_at(src, lang, at, new).unwrap();
+    apply(src, &e)
+}
+
+#[test]
+fn scoped_rename_shadowed_local_untouched() {
+    let src = "function f(x) { return x; }\nfunction g() { const x = 1; return x; }\n";
+    let at = src.find("x)").unwrap();
+    assert_eq!(
+        renamed(src, Language::TypeScript, at, "y"),
+        "function f(y) { return y; }\nfunction g() { const x = 1; return x; }\n"
+    );
+    // From a use site too.
+    let at = src.find("return x").unwrap() + 7;
+    assert_eq!(renamed(src, Language::TypeScript, at, "y"), renamed(src, Language::TypeScript, src.find("x)").unwrap(), "y"));
+}
+
+#[test]
+fn scoped_rename_nested_block_shadowing() {
+    let src = "function f() {\n  let a = 1;\n  { let a = 2; log(a); }\n  return a;\n}\n";
+    let inner = src.find("a = 2").unwrap();
+    assert_eq!(
+        renamed(src, Language::TypeScript, inner, "b"),
+        "function f() {\n  let a = 1;\n  { let b = 2; log(b); }\n  return a;\n}\n"
+    );
+    let outer = src.find("a = 1").unwrap();
+    assert_eq!(
+        renamed(src, Language::TypeScript, outer, "b"),
+        "function f() {\n  let b = 1;\n  { let a = 2; log(a); }\n  return b;\n}\n"
+    );
+}
+
+#[test]
+fn scoped_rename_top_level_function_and_calls() {
+    let src = "function total(xs) { return xs.length; }\nconst t = total([1]);\nfunction h(total) { return total; }\nobj.total();\n";
+    let out = renamed(src, Language::TypeScript, src.find("total(xs)").unwrap(), "sum");
+    assert_eq!(
+        out,
+        "function sum(xs) { return xs.length; }\nconst t = sum([1]);\nfunction h(total) { return total; }\nobj.total();\n"
+    );
+}
+
+#[test]
+fn scoped_rename_rust_let_shadowing() {
+    let src = "fn f() {\n    let x = 1;\n    let x = x + 1;\n    x\n}\nfn g(x: u32) -> u32 { x }\n";
+    let second = src.find("x = x").unwrap();
+    assert_eq!(
+        renamed(src, Language::Rust, second, "y"),
+        "fn f() {\n    let x = 1;\n    let y = x + 1;\n    y\n}\nfn g(x: u32) -> u32 { x }\n"
+    );
+    let first = src.find("x = 1").unwrap();
+    assert_eq!(
+        renamed(src, Language::Rust, first, "y"),
+        "fn f() {\n    let y = 1;\n    let x = y + 1;\n    x\n}\nfn g(x: u32) -> u32 { x }\n"
+    );
+    let param = src.find("x: u32").unwrap();
+    assert_eq!(
+        renamed(src, Language::Rust, param, "n"),
+        "fn f() {\n    let x = 1;\n    let x = x + 1;\n    x\n}\nfn g(n: u32) -> u32 { n }\n"
+    );
+}
+
+#[test]
+fn close_prompt_answers() {
+    use nimt_editor::view::{close_action, CloseAction, CLOSE_ANSWERS};
+    assert_eq!(CLOSE_ANSWERS[0], "Save");
+    assert_eq!(close_action(0), CloseAction::SaveThenProceed);
+    assert_eq!(close_action(1), CloseAction::Proceed);
+    assert_eq!(close_action(2), CloseAction::Stay);
+}

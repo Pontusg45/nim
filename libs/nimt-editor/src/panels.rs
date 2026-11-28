@@ -3,7 +3,7 @@
 use gpui::{div, prelude::*, px, rgb, Context, EventEmitter, MouseButton, SharedString, Window};
 use nimt_core::Language;
 use crate::conflicts::{conflict_blocks, Choice, ConflictBlock};
-use crate::history_panel::{HistorySource, HistoryState};
+use crate::history_panel::{AnchorJob, AnchorResult, HistorySource, HistoryState};
 use crate::outline::{outline, OutlineItem};
 use nimt_store::HistoryOptions;
 use std::path::Path;
@@ -31,8 +31,17 @@ impl OutlinePanel {
         &self.items
     }
 
+    pub fn lang(&self) -> Option<Language> {
+        self.lang
+    }
+
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let items = self.lang.map(|l| outline(text, l)).unwrap_or_default();
+        self.set_items(items, cx);
+    }
+
+    /// Install items computed elsewhere (e.g. on a background thread).
+    pub fn set_items(&mut self, items: Vec<OutlineItem>, cx: &mut Context<Self>) {
         if items != self.items {
             self.items = items;
             cx.notify();
@@ -88,6 +97,25 @@ impl HistoryPanel {
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(s) = &mut self.source {
             s.set_text(text);
+            self.refresh(cx);
+        }
+    }
+
+    /// See `HistorySource::job`. `None`: no repo, or HEAD could not be read.
+    pub fn job(&mut self, cx: &mut Context<Self>) -> Option<AnchorJob> {
+        match self.source.as_mut()?.job() {
+            Ok(j) => Some(j),
+            Err(_) => {
+                self.refresh(cx);
+                None
+            }
+        }
+    }
+
+    /// Install the result of `AnchorJob::run`.
+    pub fn set_result(&mut self, res: AnchorResult, cx: &mut Context<Self>) {
+        if let Some(s) = &mut self.source {
+            s.set_result(res);
             self.refresh(cx);
         }
     }

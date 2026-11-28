@@ -49,3 +49,63 @@ impl Repo {
         Ok(out)
     }
 }
+
+impl Repo {
+    /// Every object reachable from HEAD, the bookmarks and the git
+    /// import/export maps, plus the delta bases they are stored against.
+    pub fn reachable_objects(&self) -> Result<std::collections::HashSet<crate::hash::Hash>> {
+        use crate::hash::Hash;
+        use crate::object::{CstItem, EntryKind, FileObject};
+        use std::collections::HashSet;
+        let mut roots: Vec<Hash> = self.head()?.into_iter().collect();
+        roots.extend(self.bookmarks()?.into_iter().map(|(_, h)| h));
+        for (file, col) in [("git-import", 1), ("git-export", 0)] {
+            if let Ok(s) = std::fs::read_to_string(self.root().join(".nimt").join(file)) {
+                for line in s.lines() {
+                    if let Some(Ok(h)) = line.split_whitespace().nth(col).map(str::parse::<Hash>) {
+                        if self.store().has(&h) {
+                            roots.push(h);
+                        }
+                    }
+                }
+            }
+        }
+        let mut keep: HashSet<Hash> = HashSet::new();
+        let mut stack = roots;
+        while let Some(h) = stack.pop() {
+            if !keep.insert(h) {
+                continue;
+            }
+            if let Some(b) = self.store().delta_base(&h)? {
+                stack.push(b);
+            }
+            match self.store().get(&h)? {
+                Object::Change(c) => {
+                    stack.extend(c.parents);
+                    stack.extend([c.root_tree, c.identities, c.edits]);
+                }
+                Object::Tree(t) => stack.extend(t.entries.iter().filter(|e| matches!(e.kind, EntryKind::File | EntryKind::Tree)).map(|e| e.hash)),
+                Object::File(FileObject::Cst { root, .. }) => stack.push(root),
+                Object::File(FileObject::Conflicted { view, .. }) => stack.push(view),
+                Object::File(FileObject::Opaque { .. }) => {}
+                Object::Node(n) => stack.extend(n.items.iter().filter_map(|i| match i {
+                    CstItem::Anchor(a) => Some(*a),
+                    _ => None,
+                })),
+                Object::Identities(IdentityObject::Delta { base, .. }) => stack.push(base),
+                Object::Identities(IdentityObject::Full { .. }) | Object::Edits(_) => {}
+            }
+        }
+        Ok(keep)
+    }
+
+    /// `gc` that drops everything not reachable (see `reachable_objects`).
+    /// Returns (kept, dropped).
+    pub fn gc_prune(&self) -> Result<(usize, usize)> {
+        let before = self.store().stats()?;
+        let keep = self.reachable_objects()?;
+        let kept = self.store().gc_retain(&keep)?;
+        let total = (before.loose_objects + before.packed_objects) as usize;
+        Ok((kept, total.saturating_sub(kept)))
+    }
+}

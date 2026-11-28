@@ -19,7 +19,14 @@ pub fn command() -> Command {
                 .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR or \"unknown\")")),
         )
         .subcommand(Command::new("log").about("Show changes, newest first"))
-        .subcommand(Command::new("gc").about("Repack all objects into one pack file"))
+        .subcommand(
+            Command::new("gc").about("Repack all objects into one pack file").arg(
+                Arg::new("prune")
+                    .long("prune")
+                    .action(clap::ArgAction::SetTrue)
+                    .help("Drop objects not reachable from HEAD, bookmarks or the git import/export maps"),
+            ),
+        )
         .subcommand(Command::new("stats").about("Show store size by object kind and the last import's commit times"))
         .subcommand(Command::new("status").about("Show changed files and unresolved conflicts in the working copy"))
         .subcommand(
@@ -175,9 +182,15 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                 }
             }
         }
-        Some(("gc", _)) => {
+        Some(("gc", sub)) => {
             let repo = Repo::open(&cwd)?;
-            let n = repo.store().gc()?;
+            let n = if sub.get_flag("prune") {
+                let (kept, dropped) = repo.gc_prune()?;
+                println!("Dropped {dropped} unreachable object(s)");
+                kept
+            } else {
+                repo.store().gc()?
+            };
             let st = repo.store().stats()?;
             println!("Packed {n} object(s) into {} pack(s), {} bytes", st.packs, st.pack_bytes);
         }

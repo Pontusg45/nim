@@ -222,19 +222,39 @@ impl Repo {
     }
 
     /// Replace the working copy (which matches `from`) with `to`'s files.
-    fn materialize(&self, from: &Entries, to: &Entries, rev: &Hash) -> Result<()> {
+    fn materialize(&self, from: &Entries, to: &Entries) -> Result<()> {
+        let mut w = StagedWrites::new(self)?;
         for path in from.keys() {
             if !to.contains_key(path) {
-                self.remove_file(path)?;
+                w.remove(path);
             }
         }
+        let mut written: HashMap<&str, [u8; 32]> = HashMap::new();
         for (path, (hash, exec)) in to {
             if from.get(path) == Some(&(*hash, *exec)) {
                 continue;
             }
-            let bytes = self.read_file(Some(*rev), path)?.ok_or_else(|| Error::PathNotFound(path.clone()))?;
-            self.write_file(path, &bytes, *exec)?;
+            let bytes = self.render_hash(hash, false)?;
+            written.insert(path, crate::repo::content_hash(&bytes));
+            w.write(path, &bytes, *exec)?;
         }
+        w.apply()?;
+        // The working copy now matches `to`: record it in the stat cache so the
+        // next status / commit does not re-read and re-parse every file.
+        let mut cache = crate::repo::StatCache::default();
+        for (path, (hash, _)) in to {
+            let abs = self.root().join(path);
+            let Some((m, n)) = crate::repo::file_stat(&abs) else { continue };
+            let content = match written.get(path.as_str()) {
+                Some(c) => *c,
+                None => match fs::read(&abs) {
+                    Ok(b) => crate::repo::content_hash(&b),
+                    Err(_) => continue,
+                },
+            };
+            cache.entries.insert(path.clone(), (m, n, *hash, content));
+        }
+        self.write_stat_cache(cache);
         Ok(())
     }
 
@@ -254,15 +274,6 @@ impl Repo {
         Ok(())
     }
 
-    fn write_file(&self, path: &str, bytes: &[u8], exec: bool) -> Result<()> {
-        let abs = self.root().join(path);
-        if let Some(p) = abs.parent() {
-            fs::create_dir_all(p)?;
-        }
-        fs::write(&abs, bytes)?;
-        set_executable(&abs, exec)?;
-        Ok(())
-    }
 
     /// Resolve a revision; when it names a bookmark, return that name too.
     pub fn resolve_named(&self, rev: &str) -> Result<(Hash, Option<String>)> {
@@ -284,10 +295,9 @@ impl Repo {
             Some(h) => self.file_entries(&h)?,
             None => Entries::new(),
         };
-        self.materialize(&from, &self.file_entries(&target)?, &target)?;
+        self.materialize(&from, &self.file_entries(&target)?)?;
         self.write_head(&target)?;
         self.set_active_bookmark(name.as_deref())?;
-        self.clear_intents()?;
         Ok(target)
     }
 
@@ -309,9 +319,8 @@ impl Repo {
         let ours_files = self.file_entries(&head)?;
         let theirs_files = self.file_entries(theirs)?;
         if self.is_ancestor(&head, theirs)? {
-            self.materialize(&ours_files, &theirs_files, theirs)?;
+            self.materialize(&ours_files, &theirs_files)?;
             self.advance_head(theirs)?;
-            self.clear_intents()?;
             return Ok(MergeOutcome::FastForward(*theirs));
         }
         let base = self.merge_base(&head, theirs)?;
@@ -469,19 +478,17 @@ impl Repo {
             carried.insert(path, (marked, h));
         }
 
-        // Removals first, so a directory that became a file can be replaced.
-        for (path, (bytes, _)) in &result {
-            if bytes.is_none() {
-                self.remove_file(path)?;
-            }
-        }
+        let mut w = StagedWrites::new(self)?;
         for (path, (bytes, exec)) in &result {
-            if let Some(b) = bytes {
-                self.write_file(path, b, *exec)?;
+            match bytes {
+                Some(b) => w.write(path, b, *exec)?,
+                None => w.remove(path),
             }
         }
+        w.apply()?;
         let (root_tree, files) = self.snapshot(&carried)?;
         let h = self.commit_snapshot(vec![head, *theirs], root_tree, &files, &preassigned, message, author)?;
+        self.save_conflict_list(&h, carried.into_keys());
         Ok(MergeOutcome::Merged { change: h, conflicts })
     }
 }
@@ -496,6 +503,61 @@ fn text_merge(b: &Option<Vec<u8>>, o: &Option<Vec<u8>>, t: &Option<Vec<u8>>) -> 
         x.as_deref().filter(|x| !x.contains(&0)).and_then(|x| std::str::from_utf8(x).ok())
     }
     Some(nimt_diff::merge::merge_lines(text(b)?, text(o)?, text(t)?))
+}
+
+/// Working-copy updates staged in `.nimt/staging` first: every new file is
+/// written (and its exec bit set) before anything in the working copy
+/// changes, so a failure while writing leaves the working copy untouched.
+/// `apply` then removes files and renames the staged ones into place.
+struct StagedWrites<'a> {
+    repo: &'a Repo,
+    dir: PathBuf,
+    writes: Vec<(String, PathBuf)>,
+    removes: Vec<String>,
+}
+
+impl<'a> StagedWrites<'a> {
+    fn new(repo: &'a Repo) -> Result<Self> {
+        let dir = repo.root().join(".nimt").join("staging");
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(StagedWrites { repo, dir, writes: Vec::new(), removes: Vec::new() })
+    }
+
+    fn write(&mut self, path: &str, bytes: &[u8], exec: bool) -> Result<()> {
+        let tmp = self.dir.join(self.writes.len().to_string());
+        fs::write(&tmp, bytes)?;
+        set_executable(&tmp, exec)?;
+        self.writes.push((path.to_string(), tmp));
+        Ok(())
+    }
+
+    fn remove(&mut self, path: &str) {
+        self.removes.push(path.to_string());
+    }
+
+    /// Removals first, so a directory that became a file can be replaced.
+    fn apply(self) -> Result<()> {
+        for p in &self.removes {
+            self.repo.remove_file(p)?;
+        }
+        for (path, tmp) in &self.writes {
+            let abs = self.repo.root().join(path);
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(tmp, &abs)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedWrites<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }
 
 fn check_bookmark_name(name: &str) -> Result<()> {

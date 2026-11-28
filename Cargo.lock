@@ -3775,10 +3775,12 @@ dependencies = [
  "ignore",
  "nimt-core",
  "nimt-diff",
+ "rayon",
  "serde",
  "similar",
  "tempfile",
  "thiserror 2.0.18",
+ "tree-sitter",
  "zstd",
 ]
 

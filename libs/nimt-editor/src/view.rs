@@ -9,7 +9,8 @@ use crate::conflicts::{conflict_blocks, resolution};
 use nimt_core::incremental::IncrementalParser;
 use std::time::Duration;
 use crate::select::SelectionStack;
-use crate::commands::{delete_anchor, identifier_at, move_anchor, rename_all, rename_target, CommandEdit, Direction};
+use crate::commands::{delete_anchor, identifier_at, move_anchor, rename_all, rename_target, replace_ranges, CommandEdit, Direction};
+use crate::outline::outline;
 use crate::panels::{ConflictPanel, HistoryPanel, JumpTo, OutlinePanel, Resolve};
 use nimt_core::Language;
 use crate::buffer::Buffer;
@@ -49,6 +50,33 @@ struct RenameSession {
     target: Option<(usize, String)>,
 }
 
+/// Button labels of the unsaved-changes prompt, in `close_action` order.
+pub const CLOSE_ANSWERS: [&str; 3] = ["Save", "Don't Save", "Cancel"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    SaveThenProceed,
+    Proceed,
+    Stay,
+}
+
+/// What the clicked prompt button (index into `CLOSE_ANSWERS`) means.
+pub fn close_action(answer: usize) -> CloseAction {
+    match answer {
+        0 => CloseAction::SaveThenProceed,
+        1 => CloseAction::Proceed,
+        _ => CloseAction::Stay,
+    }
+}
+
+fn finish_close(quit: bool, window: &mut Window, cx: &mut App) {
+    if quit {
+        cx.quit();
+    } else {
+        window.remove_window();
+    }
+}
+
 pub struct EditorView {
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
@@ -63,7 +91,11 @@ pub struct EditorView {
     lang: Option<Language>,
     /// `Some` when the file is inside a repo (inner `None`: not in HEAD).
     head: Option<Option<String>>,
+    /// Highlight spans (absolute offsets) covering `span_range` only.
     spans: Vec<HighlightSpan>,
+    span_range: Range<usize>,
+    /// Text the current tree was parsed from (spans are computed against it).
+    source: String,
     marks: Vec<GutterMark>,
     outline: Entity<OutlinePanel>,
     history: Entity<HistoryPanel>,
@@ -73,6 +105,8 @@ pub struct EditorView {
     /// Bumped on every edit; a debounced anchor update only applies if current.
     generation: u64,
     anchor_task: Option<gpui::Task<()>>,
+    /// A save-changes prompt is open (gpui allows one at a time).
+    prompting: bool,
     sel_stack: SelectionStack,
     rename: Option<RenameSession>,
     _subscriptions: Vec<Subscription>,
@@ -134,6 +168,8 @@ impl EditorView {
             lang,
             head,
             spans: Vec::new(),
+            span_range: 0..0,
+            source: String::new(),
             marks: Vec::new(),
             outline,
             history,
@@ -141,6 +177,7 @@ impl EditorView {
             syntax: lang.map(IncrementalParser::new),
             generation: 0,
             anchor_task: None,
+            prompting: false,
             sel_stack: SelectionStack::default(),
             rename: None,
             _subscriptions: subs,
@@ -196,16 +233,38 @@ impl EditorView {
         self.history.update(cx, |p, cx| p.set_cursor(cursor, cx));
     }
 
-    /// Re-highlight from the incrementally parsed tree (every keystroke).
+    /// Reparse incrementally after a text change (every keystroke). Spans are
+    /// dropped and recomputed lazily for the visible lines by `ensure_spans`.
     fn recompute(&mut self) {
-        let (Some(h), Some(syntax)) = (self.highlighter.as_ref(), self.syntax.as_mut()) else {
+        self.spans.clear();
+        self.span_range = 0..0;
+        let (Some(_), Some(syntax)) = (self.highlighter.as_ref(), self.syntax.as_mut()) else {
             return;
         };
         let text = self.buffer.text();
-        self.spans = match syntax.reparse(&text) {
-            Some(tree) => h.highlight_tree(tree, &text),
-            None => Vec::new(),
+        if syntax.reparse(&text).is_none() {
+            syntax.reset();
+        }
+        self.source = text;
+    }
+
+    /// Make sure `spans` cover the given lines, highlighting those lines plus
+    /// a margin when they are not already covered.
+    fn ensure_spans(&mut self, lines: Range<usize>) {
+        const MARGIN: usize = 60;
+        let count = self.buffer.line_count();
+        let line_off = |b: &Buffer, l: usize| if l >= count { b.len() } else { b.offset_at(l, 0) };
+        let need = line_off(&self.buffer, lines.start)..line_off(&self.buffer, lines.end);
+        if self.span_range.start <= need.start && need.end <= self.span_range.end {
+            return;
+        }
+        let (Some(h), Some(tree)) = (self.highlighter.as_ref(), self.syntax.as_ref().and_then(|s| s.tree())) else {
+            return;
         };
+        let range = line_off(&self.buffer, lines.start.saturating_sub(MARGIN))
+            ..line_off(&self.buffer, lines.end + MARGIN);
+        self.spans = h.highlight_range(tree, &self.source, range.clone());
+        self.span_range = range;
     }
 
     fn compute_marks(&self, text: &str) -> Vec<GutterMark> {
@@ -223,19 +282,28 @@ impl EditorView {
         let generation = self.generation;
         let head = self.head.clone();
         let lang = self.lang;
+        let outline_lang = self.outline.read(cx).lang();
         self.anchor_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
-            let Ok(text) = this.update(cx, |v, _| (v.generation == generation).then(|| v.buffer.text())) else {
+            let Ok(prep) = this.update(cx, |v, cx| {
+                (v.generation == generation).then(|| {
+                    let job = v.history.update(cx, |p, cx| p.job(cx));
+                    (v.buffer.text(), job)
+                })
+            }) else {
                 return;
             };
-            let Some(text) = text else { return };
-            let marks = cx
+            let Some((text, job)) = prep else { return };
+            let (marks, items, anchors) = cx
                 .background_executor()
                 .spawn(async move {
-                    match (head, lang) {
+                    let marks = match (head, lang) {
                         (Some(head), Some(lang)) => gutter_marks(head.as_deref(), &text, lang),
                         _ => Vec::new(),
-                    }
+                    };
+                    let items = outline_lang.map(|l| outline(&text, l)).unwrap_or_default();
+                    let anchors = job.map(|j| j.run(&text));
+                    (marks, items, anchors)
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
@@ -243,7 +311,16 @@ impl EditorView {
                     return;
                 }
                 v.marks = marks;
-                v.text_changed(cx);
+                let text = v.buffer.text();
+                let cursor = v.cursor;
+                v.outline.update(cx, |p, cx| p.set_items(items, cx));
+                v.conflicts.update(cx, |p, cx| p.set_text(&text, cx));
+                v.history.update(cx, |p, cx| {
+                    if let Some(a) = anchors {
+                        p.set_result(a, cx);
+                    }
+                    p.set_cursor(cursor, cx);
+                });
                 cx.notify();
             });
         }));
@@ -371,7 +448,23 @@ impl EditorView {
                 eprintln!("rename: {} -> {new_name} ({kind} at {off}), intent recorded: {recorded}", s.old_name);
             }
         }
-        let cmd = rename_all(&text, lang, &s.old_name, &new_name, self.cursor);
+        // Resolve scopes in the text before the retyping (its occurrence still
+        // has the old name), then shift the sites into the current text.
+        let delta = (s.end - s.start) as isize - s.old_name.len() as isize;
+        let sites = (s.old_text.get(s.start..s.start + s.old_name.len()) == Some(s.old_name.as_str()))
+            .then(|| crate::scope::rename_sites(&s.old_text, lang, s.start))
+            .flatten()
+            .map(|v| {
+                v.into_iter()
+                    .map(|r| if r.start == s.start { s.start..s.end } else if r.start > s.start {
+                        (r.start as isize + delta) as usize..(r.end as isize + delta) as usize
+                    } else { r })
+                    .collect::<Vec<_>>()
+            });
+        let cmd = match sites {
+            Some(hits) => replace_ranges(&text, &hits, &new_name, self.cursor),
+            None => rename_all(&text, lang, &s.old_name, &new_name, self.cursor),
+        };
         self.apply_command(cmd, cx);
     }
 
@@ -391,7 +484,12 @@ impl EditorView {
             }
         }
         if let Some(syntax) = &mut self.syntax {
-            syntax.edit(&self.buffer.text(), range.clone(), text);
+            syntax.edit_points(
+                range.clone(),
+                text,
+                self.buffer.point(range.start),
+                self.buffer.point(range.end),
+            );
         }
         self.buffer.replace(range.clone(), text);
         self.cursor = range.start + text.len();
@@ -492,7 +590,7 @@ impl EditorView {
 
     fn selected_text(&self) -> Option<String> {
         let sel = self.selection();
-        (!sel.is_empty()).then(|| self.buffer.text()[sel].to_string())
+        (!sel.is_empty()).then(|| self.buffer.slice(sel))
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.selected_text() {
@@ -538,15 +636,72 @@ impl EditorView {
     }
 
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
-        match self.buffer.save() {
+        self.save_now(cx);
+    }
+
+    /// Write the buffer to disk; false (and a message) on failure.
+    fn save_now(&mut self, cx: &mut Context<Self>) -> bool {
+        let ok = match self.buffer.save() {
             Ok(()) => {
                 self.recompute();
                 let text = self.buffer.text();
                 self.history.update(cx, |p, cx| p.invalidate(&text, cx));
+                true
             }
-            Err(e) => eprintln!("nimt-editor: save failed: {e}"),
-        }
+            Err(e) => {
+                eprintln!("nimt-editor: save failed: {e}");
+                false
+            }
+        };
         cx.notify();
+        ok
+    }
+
+    /// The window's close hook: true to close now, false when a prompt
+    /// took over (the window closes after the answer).
+    pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.buffer.is_dirty() {
+            return true;
+        }
+        self.request_close(false, window, cx)
+    }
+
+    /// Quit (`quit`) or close this window, asking first when there are
+    /// unsaved changes. Returns true when it went ahead right away.
+    pub fn request_close(&mut self, quit: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.buffer.is_dirty() {
+            finish_close(quit, window, cx);
+            return true;
+        }
+        if self.prompting {
+            return false;
+        }
+        self.prompting = true;
+        let msg = format!("Save changes to {}?", self.name);
+        let rx = window.prompt(
+            gpui::PromptLevel::Warning,
+            &msg,
+            Some("Your changes will be lost if you don't save them."),
+            &CLOSE_ANSWERS,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = rx.await.ok();
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.prompting = false;
+                match answer.map_or(CloseAction::Stay, close_action) {
+                    CloseAction::Stay => {}
+                    CloseAction::Proceed => finish_close(quit, window, cx),
+                    CloseAction::SaveThenProceed => {
+                        if v.save_now(cx) {
+                            finish_close(quit, window, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+        false
     }
 
     // ---- mouse ----
@@ -729,7 +884,7 @@ impl EntityInputHandler for EditorView {
     ) -> Option<String> {
         let r = self.range_from_utf16(&range_utf16);
         actual.replace(self.range_to_utf16(&r));
-        Some(self.buffer.text()[r].to_string())
+        Some(self.buffer.slice(r))
     }
 
     fn selected_text_range(
@@ -901,6 +1056,7 @@ impl Render for EditorView {
                             "lines",
                             count,
                             cx.processor(move |this, range: Range<usize>, _w, cx| {
+                                this.ensure_spans(range.clone());
                                 range
                                     .map(|ix| this.render_line(ix, adv, cx))
                                     .collect::<Vec<_>>()

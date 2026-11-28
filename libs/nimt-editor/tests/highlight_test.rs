@@ -59,3 +59,35 @@ fn rust_highlights() {
     assert!(has(&spans, src, "// c", HighlightClass::Comment), "{spans:?}");
     assert!(has(&spans, src, "main", HighlightClass::Function), "{spans:?}");
 }
+
+fn clip(spans: &[HighlightSpan], r: std::ops::Range<usize>) -> Vec<HighlightSpan> {
+    spans
+        .iter()
+        .filter(|s| s.range.start < r.end && s.range.end > r.start)
+        .map(|s| HighlightSpan {
+            range: s.range.start.max(r.start)..s.range.end.min(r.end),
+            class: s.class,
+        })
+        .collect()
+}
+
+#[test]
+fn highlight_range_matches_full_restricted() {
+    let src = "// head\nconst a = \"str\\n\";\n/* multi\nline */ let n: number = 1;\nfunction f(x: string) { return `t${x}`; }\nclass C { p = 2; }\n";
+    let h = Highlighter::new(Language::TypeScript);
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&(Language::TypeScript.spec().ts_language)()).unwrap();
+    let tree = parser.parse(src, None).unwrap();
+    let full = h.highlight_tree(&tree, src);
+    let mut starts: Vec<usize> = vec![0];
+    starts.extend(src.match_indices('\n').map(|(i, _)| i + 1));
+    for &a in &starts {
+        for &b in &starts {
+            if a < b {
+                assert_eq!(h.highlight_range(&tree, src, a..b), clip(&full, a..b), "{a}..{b}");
+            }
+        }
+    }
+    // mid-token boundaries too
+    assert_eq!(h.highlight_range(&tree, src, 3..40), clip(&full, 3..40));
+}

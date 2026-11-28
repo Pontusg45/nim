@@ -96,7 +96,21 @@ fn main() {
             KeyBinding::new("f2", StartRename, None),
             KeyBinding::new("escape", CancelRename, None),
         ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // Quit goes through the view so unsaved changes are asked about.
+        cx.on_action(|_: &Quit, cx| {
+            match cx.windows().into_iter().find_map(|w| w.downcast::<EditorView>()) {
+                Some(w) => {
+                    let _ = w.update(cx, |v, window, cx| v.request_close(true, window, cx));
+                }
+                None => cx.quit(),
+            }
+        });
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
 
         let bounds = Bounds::centered(None, size(px(1220.), px(720.)), cx);
         let window = cx
@@ -111,6 +125,10 @@ fn main() {
         window
             .update(cx, |view, window, cx| {
                 window.focus(&view.focus_handle(cx));
+                let entity = cx.entity();
+                window.on_window_should_close(cx, move |window, cx| {
+                    entity.update(cx, |v, cx| v.should_close(window, cx))
+                });
                 cx.activate(true);
             })
             .unwrap();

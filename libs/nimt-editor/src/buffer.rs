@@ -60,6 +60,23 @@ impl Buffer {
         self.rope.to_string()
     }
 
+    /// Text of the byte `range` (clamped to the buffer), without building the
+    /// whole buffer string.
+    pub fn slice(&self, range: Range<usize>) -> String {
+        let end = range.end.min(self.len());
+        let start = range.start.min(end);
+        self.rope.byte_slice(start..end).to_string()
+    }
+
+    /// (row, byte column) of `offset`, for incremental parsing. Rows follow
+    /// ropey's line breaks (CRLF is one break), columns are bytes from the
+    /// line start.
+    pub fn point(&self, offset: usize) -> (usize, usize) {
+        let offset = offset.min(self.len());
+        let row = self.rope.byte_to_line(offset);
+        (row, offset - self.rope.line_to_byte(row))
+    }
+
     pub fn len(&self) -> usize {
         self.rope.len_bytes()
     }

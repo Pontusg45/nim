@@ -130,7 +130,11 @@ fn consolidate_bounds_pack_count() {
         s.finish().unwrap();
     }
     assert!(s.consolidate(4).unwrap());
-    assert_eq!(s.stats().unwrap().packs, 2);
+    // The 20-object pack stays; the small ones are merged.
+    let packs = s.stats().unwrap().packs;
+    assert!((2..=6).contains(&packs), "{packs}");
+    while s.consolidate(4).unwrap() {}
+    assert!(s.stats().unwrap().packs <= 4);
     let s2 = Store::open(d.path()).unwrap();
     for h in &hs {
         assert!(s2.get(h).is_ok());
@@ -157,4 +161,63 @@ fn another_process_pack_is_found_and_gc_keeps_corrupt_loose() {
     a.put(&sample(8)).unwrap();
     a.finish().unwrap();
     assert_eq!(Store::open(d.path()).unwrap().get(&bad).unwrap(), sample(8));
+}
+
+#[test]
+fn find_prefix_in_packs_and_loose() {
+    let d = TempDir::new().unwrap();
+    let s = Store::open(d.path()).unwrap();
+    let loose = s.put(&sample(1)).unwrap();
+    s.begin();
+    let packed: Vec<Hash> = (2..40).map(|i| s.put(&sample(i)).unwrap()).collect();
+    s.finish().unwrap();
+    for h in packed.iter().chain([&loose]) {
+        let hex = h.to_string();
+        assert!(s.find_prefix(&hex[..6]).unwrap().contains(h));
+        assert_eq!(s.find_prefix(&hex.to_uppercase()).unwrap(), vec![*h]);
+    }
+    assert!(s.find_prefix("zz").unwrap().is_empty());
+}
+
+#[test]
+fn large_batches_flush_early_and_abort_removes_them() {
+    let d = TempDir::new().unwrap();
+    let s = Store::open(d.path()).unwrap();
+    s.set_batch_flush(100);
+    s.begin();
+    let hs: Vec<Hash> = (0..30).map(|i| s.put(&sample(i)).unwrap()).collect();
+    assert!(s.stats().unwrap().packs > 1, "flushed while open");
+    for (i, h) in hs.iter().enumerate() {
+        assert_eq!(s.get(h).unwrap(), sample(i as u32));
+    }
+    s.abort();
+    assert_eq!(s.stats().unwrap().packs, 0);
+    assert!(s.get(&hs[0]).is_err());
+    s.begin();
+    let kept: Vec<Hash> = (0..30).map(|i| s.put(&sample(i)).unwrap()).collect();
+    s.finish().unwrap();
+    let s2 = Store::open(d.path()).unwrap();
+    assert!(kept.iter().all(|h| s2.get(h).is_ok()));
+}
+
+#[test]
+fn gc_prune_keeps_reachable_history_only() {
+    let d = TempDir::new().unwrap();
+    let r = Repo::init(d.path()).unwrap();
+    let big: String = (0..5000).map(|i| format!("row {i}\n")).collect();
+    fs::write(d.path().join("a.ts"), "let x = 1;\n").unwrap();
+    fs::write(d.path().join("data.txt"), &big).unwrap();
+    let one = r.commit("one", "t").unwrap();
+    fs::write(d.path().join("a.ts"), "let x = 2;\n").unwrap();
+    fs::write(d.path().join("data.txt"), big.replace("row 7\n", "ROW\n")).unwrap();
+    let two = r.commit("two", "t").unwrap();
+    let orphan = r.store().put(&sample(999)).unwrap();
+    let (kept, dropped) = r.gc_prune().unwrap();
+    assert!(kept > 0 && dropped >= 1, "kept {kept} dropped {dropped}");
+    let r2 = Repo::open(d.path()).unwrap();
+    assert!(r2.store().get(&orphan).is_err());
+    assert_eq!(r2.read_file(Some(one), "a.ts").unwrap().unwrap(), b"let x = 1;\n");
+    assert_eq!(r2.read_file(Some(two), "data.txt").unwrap().unwrap(), big.replace("row 7\n", "ROW\n").as_bytes());
+    assert_eq!(r2.read_file(Some(one), "data.txt").unwrap().unwrap(), big.as_bytes());
+    assert_eq!(r2.blame(&two, "a.ts", HistoryOptions::default()).unwrap().len(), 1);
 }

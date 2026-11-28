@@ -156,22 +156,40 @@ pub fn rename_target(text: &str, lang: Language, offset: usize) -> Option<(usize
     Some((t.anchors[i].span.0 as usize, t.anchors[i].kind.clone()))
 }
 
-/// Replace every identifier token `old` with `new` (file-local, by text: no
-/// scope analysis). One edit spanning the first to the last occurrence.
-pub fn rename_all(text: &str, lang: Language, old: &str, new: &str, cursor: usize) -> Option<CommandEdit> {
-    let hits: Vec<Range<usize>> = identifiers(text, lang)?.into_iter().filter(|(_, t)| t == old).map(|(r, _)| r).collect();
+/// One edit replacing each of `hits` (sorted, disjoint) with `new`; the
+/// cursor shifts by the length changes before it.
+pub fn replace_ranges(text: &str, hits: &[Range<usize>], new: &str, cursor: usize) -> Option<CommandEdit> {
     let (first, last) = (hits.first()?.start, hits.last()?.end);
     let mut out = String::new();
     let mut pos = first;
-    let mut new_cursor = cursor;
-    for r in &hits {
+    let mut new_cursor = cursor as isize;
+    for r in hits {
         out.push_str(&text[pos..r.start]);
         out.push_str(new);
         if r.end <= cursor {
-            new_cursor = new_cursor + new.len() - old.len();
+            new_cursor += new.len() as isize - r.len() as isize;
         }
         pos = r.end;
     }
     out.push_str(&text[pos..last]);
-    Some(CommandEdit { range: first..last, text: out, cursor: new_cursor, intent: None })
+    Some(CommandEdit { range: first..last, text: out, cursor: new_cursor.max(0) as usize, intent: None })
+}
+
+/// Scope-aware rename of the identifier at `offset` (see `scope::rename_sites`).
+pub fn rename_at(text: &str, lang: Language, offset: usize, new: &str) -> Option<CommandEdit> {
+    let hits = crate::scope::rename_sites(text, lang, offset)?;
+    replace_ranges(text, &hits, new, offset)
+}
+
+/// Rename `old` to `new`. When the identifier at `cursor` is named `old`,
+/// scope-aware (only what resolves to the same declaration); otherwise every
+/// identifier token `old` in the file, by text.
+pub fn rename_all(text: &str, lang: Language, old: &str, new: &str, cursor: usize) -> Option<CommandEdit> {
+    if let Some(r) = identifier_at(text, lang, cursor).filter(|r| &text[r.clone()] == old) {
+        if let Some(hits) = crate::scope::rename_sites(text, lang, r.start) {
+            return replace_ranges(text, &hits, new, cursor);
+        }
+    }
+    let hits: Vec<Range<usize>> = identifiers(text, lang)?.into_iter().filter(|(_, t)| t == old).map(|(r, _)| r).collect();
+    replace_ranges(text, &hits, new, cursor)
 }

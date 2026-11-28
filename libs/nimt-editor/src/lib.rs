@@ -6,5 +6,6 @@ pub mod highlight;
 pub mod history_panel;
 pub mod outline;
 pub mod panels;
+pub mod scope;
 pub mod select;
 pub mod view;

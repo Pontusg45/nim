@@ -20,6 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const DIR: &str = ".nimt";
 /// Store layout version, kept in `.nimt/format`.
 pub const FORMAT_VERSION: u32 = 3;
+/// Node objects smaller than this are left to block compression.
+const NODE_DELTA_MIN: usize = 1024;
 /// Oldest store layout this version still reads (loose objects only).
 pub const MIN_FORMAT_VERSION: u32 = 2;
 
@@ -29,17 +31,55 @@ pub struct Repo {
     store: Store,
     /// Stats of the last snapshot, saved as the stat cache if it commits.
     pending_stats: std::sync::Arc<std::sync::Mutex<Option<StatCache>>>,
+    /// Memoised generation numbers (`Repo::generation`).
+    pub(crate) generations: std::sync::Arc<std::sync::Mutex<HashMap<Hash, u32>>>,
+    /// File map and identity map of the change written last: the next
+    /// commit's parent, so linear histories never re-walk or re-fold them.
+    last_maps: std::sync::Arc<std::sync::Mutex<Option<LastMaps>>>,
+    /// Files and directory tree hashes of the last tree built (`store_dir`).
+    last_tree: std::sync::Arc<std::sync::Mutex<Option<LastTree>>>,
 }
 
-/// `.nimt/stat-cache`: path → (mtime ns, size, file object) as of the last
-/// commit. Entries modified within 2 s of the cache write are not trusted.
+type LastTree = (BTreeMap<String, (Hash, bool)>, BTreeMap<String, Hash>);
+
+#[derive(Debug)]
+struct LastMaps {
+    change: Hash,
+    files: BTreeMap<String, Hash>,
+    ids: IdentityMap,
+}
+
+/// `.nimt/stat-cache`: path → (mtime ns, size, file object, blake3 of the
+/// bytes) as of the last commit or checkout. An entry modified within 2 s of
+/// the cache write is "racy": it is confirmed by hashing the file's bytes.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
-struct StatCache {
-    entries: HashMap<String, (i128, u64, Hash)>,
-    written_ns: i128,
+pub(crate) struct StatCache {
+    pub(crate) entries: HashMap<String, (i128, u64, Hash, [u8; 32])>,
+    pub(crate) written_ns: i128,
 }
 
-fn file_stat(p: &Path) -> Option<(i128, u64)> {
+/// A stat-cache match for a working file.
+enum CacheHit {
+    /// Stat matches and the entry is not racy: the file object, unread.
+    Trusted(Hash),
+    /// Stat matches but the file changed close to the cache write: compare
+    /// the bytes' hash with the recorded one.
+    Racy(Hash, [u8; 32]),
+}
+
+fn cache_lookup(cache: &StatCache, rel: &str, abs: &Path) -> Option<CacheHit> {
+    let &(m, n, h, content) = cache.entries.get(rel)?;
+    if file_stat(abs)? != (m, n) {
+        return None;
+    }
+    Some(if m + 2_000_000_000 < cache.written_ns { CacheHit::Trusted(h) } else { CacheHit::Racy(h, content) })
+}
+
+pub(crate) fn content_hash(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}
+
+pub(crate) fn file_stat(p: &Path) -> Option<(i128, u64)> {
     let m = fs::metadata(p).ok()?;
     let t = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos() as i128;
     Some((t, m.len()))
@@ -95,6 +135,16 @@ pub struct FileDiff {
     pub labels: HashMap<NodeId, AnchorLabel>,
 }
 
+/// `dir`'s files as path → (object, executable).
+fn flatten(dir: &Dir, prefix: &str, out: &mut BTreeMap<String, (Hash, bool)>) {
+    for (name, v) in &dir.files {
+        out.insert(if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") }, *v);
+    }
+    for (name, sub) in &dir.dirs {
+        flatten(sub, &(if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") }), out);
+    }
+}
+
 /// In-memory directory tree built from the working copy.
 #[derive(Default)]
 struct Dir {
@@ -113,7 +163,7 @@ impl Repo {
         fs::write(nimt.join("HEAD"), "")?;
         fs::write(nimt.join("format"), format!("{FORMAT_VERSION}\n"))?;
         let store = Store::open(&nimt)?;
-        Ok(Repo { root, store, pending_stats: Default::default() })
+        Ok(Repo { root, store, pending_stats: Default::default(), generations: Default::default(), last_maps: Default::default(), last_tree: Default::default() })
     }
 
     pub fn open(start: &Path) -> Result<Repo> {
@@ -129,7 +179,7 @@ impl Repo {
                     return Err(Error::UnsupportedFormat { found, expected: FORMAT_VERSION });
                 }
                 let store = Store::open(&nimt)?;
-                return Ok(Repo { root: dir.to_path_buf(), store, pending_stats: Default::default() });
+                return Ok(Repo { root: dir.to_path_buf(), store, pending_stats: Default::default(), generations: Default::default(), last_maps: Default::default(), last_tree: Default::default() });
             }
             cur = dir.parent();
         }
@@ -222,7 +272,11 @@ impl Repo {
                 return Err(Error::NothingToCommit);
             }
         }
-        self.commit_snapshot(head.into_iter().collect(), root_tree, &files, &HashMap::new(), message, author)
+        let h = self.commit_snapshot(head.into_iter().collect(), root_tree, &files, &HashMap::new(), message, author)?;
+        // Conflicts carry over only for files left byte-identical.
+        let kept = carried.iter().filter(|(p, (_, ch))| files.get(*p).is_some_and(|f| f.hash == *ch)).map(|(p, _)| p.clone());
+        self.save_conflict_list(&h, kept);
+        Ok(h)
     }
 
     /// Write a change for a snapshot. `preassigned` gives the anchor ids of
@@ -241,7 +295,6 @@ impl Repo {
         // Objects reach disk (one pack, fsynced) before HEAD points at them.
         self.store.finish()?;
         self.advance_head(&h)?;
-        self.clear_intents()?;
         self.save_stat_cache();
         Ok(h)
     }
@@ -269,7 +322,7 @@ impl Repo {
             id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
             id
         });
-        let (identities, edits) =
+        let (identities, edits, id_map) =
             self.store_identities(parents.first().copied(), parents.get(1).copied(), files, preassigned, change_id)?;
         let edits = self.store.put(&Object::Edits(edits))?;
         let change = ChangeObject {
@@ -282,7 +335,10 @@ impl Repo {
             identities,
             edits,
         };
-        self.store.put(&Object::Change(change))
+        let h = self.store.put(&Object::Change(change))?;
+        let file_map: BTreeMap<String, Hash> = files.iter().map(|(p, f)| (p.clone(), f.hash)).collect();
+        *self.last_maps.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastMaps { change: h, files: file_map, ids: id_map });
+        Ok(h)
     }
 
     /// Commit in-memory files (no working copy, HEAD untouched): for imports.
@@ -305,11 +361,23 @@ impl Repo {
             };
             let mut top = Dir::default();
             let mut snap = BTreeMap::new();
+            // New file contents are parsed and stored in parallel.
+            use rayon::prelude::*;
+            let fresh: Vec<(&String, &Vec<u8>)> = files
+                .iter()
+                .filter_map(|(p, f)| match &f.input {
+                    FileInput::Bytes(b) => Some((p, b)),
+                    FileInput::Stored(_) => None,
+                })
+                .collect();
+            let mut stored: HashMap<String, (Hash, Option<CstAnchors>)> = fresh
+                .par_iter()
+                .map(|(p, b)| Ok(((*p).clone(), self.store_file_based(p, b, parent_files.get(*p).copied())?)))
+                .collect::<Result<_>>()?;
             for (path, f) in files {
                 let (hash, cst, lazy) = match f.input {
-                    FileInput::Bytes(b) => {
-                        let base = parent_files.get(&path).copied();
-                        let (h, c) = self.store_file_based(&path, &b, base)?;
+                    FileInput::Bytes(_) => {
+                        let (h, c) = stored.remove(&path).expect("stored above");
                         (h, c, false)
                     }
                     FileInput::Stored(h) => (h, None, true),
@@ -338,6 +406,8 @@ impl Repo {
             f.sync_all()?;
         }
         fs::rename(&tmp, &path)?;
+        // Intents describe edits against the old HEAD: never carry them over.
+        self.clear_intents()?;
         Ok(())
     }
 
@@ -350,7 +420,7 @@ impl Repo {
         files: &BTreeMap<String, SnapFile>,
         preassigned: &HashMap<String, Vec<NodeId>>,
         change_id: [u8; 16],
-    ) -> Result<(Hash, EditsObject)> {
+    ) -> Result<(Hash, EditsObject, IdentityMap)> {
         let (parent_files, parent_ids) = match parent {
             Some(p) => (self.file_hashes(&p)?, self.identities(&p)?),
             None => (BTreeMap::new(), BTreeMap::new()),
@@ -496,6 +566,19 @@ impl Repo {
             edits.files.sort_by(|a, b| a.path.cmp(&b.path));
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
+        // Changed anchors' node objects are stored as deltas against the
+        // previous version of the same anchor when that is smaller.
+        if parent.is_some() {
+            let old: HashMap<NodeId, Hash> = parent_ids.values().flatten().map(|e| (e.id, e.object)).collect();
+            for f in &out {
+                for e in &f.anchors {
+                    if let Some(o) = old.get(&e.id).filter(|o| **o != e.object) {
+                        self.store.rebase(&e.object, o, NODE_DELTA_MIN)?;
+                    }
+                }
+            }
+        }
+        let new_map: IdentityMap = out.iter().map(|f| (f.path.clone(), f.anchors.clone())).collect();
         // A full checkpoint is stored as a pack delta against the previous
         // one (they differ little), keeping lookups bounded and packs small.
         let mut pack_base = None;
@@ -516,7 +599,7 @@ impl Repo {
             }
             None => IdentityObject::Full { files: out },
         };
-        Ok((self.store.put_with_base(&Object::Identities(obj), pack_base)?, edits))
+        Ok((self.store.put_with_base(&Object::Identities(obj), pack_base)?, edits, new_map))
     }
 
     /// Anchor tree and stored ids of `path` at `rev`, if they still line up.
@@ -548,6 +631,9 @@ impl Repo {
     /// Identity map of `rev`: path → anchors in document order, folded from
     /// the last full checkpoint.
     pub fn identities(&self, rev: &Hash) -> Result<IdentityMap> {
+        if let Some(m) = self.last_maps.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|m| m.change == *rev) {
+            return Ok(m.ids.clone());
+        }
         let mut cur = self.change(rev)?.identities;
         let mut deltas = Vec::new();
         let mut map = loop {
@@ -572,6 +658,9 @@ impl Repo {
 
     /// Every file of `rev`: path → `FileObject` hash.
     pub fn file_hashes(&self, rev: &Hash) -> Result<BTreeMap<String, Hash>> {
+        if let Some(m) = self.last_maps.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|m| m.change == *rev) {
+            return Ok(m.files.clone());
+        }
         let mut out = BTreeMap::new();
         self.collect_files(&self.change(rev)?.root_tree, "", &mut out)?;
         Ok(out)
@@ -602,14 +691,34 @@ impl Repo {
             None => (None, BTreeMap::new()),
         };
         let mut new_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        // Working files the stat cache vouches for, unchanged since `from`.
+        let mut unchanged: BTreeSet<String> = BTreeSet::new();
         if new_files.is_none() {
+            let cache = (self.head()? == Some(*from)).then(|| self.stat_cache());
             for (comps, abs) in self.walk_files()? {
-                new_bytes.insert(comps.join("/"), fs::read(abs)?);
+                let rel = comps.join("/");
+                match cache.as_ref().and_then(|c| cache_lookup(c, &rel, &abs)) {
+                    Some(CacheHit::Trusted(h)) if old_files.get(&rel) == Some(&h) => {
+                        unchanged.insert(rel);
+                        continue;
+                    }
+                    Some(CacheHit::Racy(h, content)) if old_files.get(&rel) == Some(&h) => {
+                        let bytes = fs::read(&abs)?;
+                        if content_hash(&bytes) == content {
+                            unchanged.insert(rel);
+                        } else {
+                            new_bytes.insert(rel, bytes);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                new_bytes.insert(rel, fs::read(abs)?);
             }
         }
         let paths: BTreeSet<String> = match &new_files {
             Some(nf) => old_files.keys().chain(nf.keys()).cloned().collect(),
-            None => old_files.keys().chain(new_bytes.keys()).cloned().collect(),
+            None => old_files.keys().chain(new_bytes.keys()).filter(|p| !unchanged.contains(*p)).cloned().collect(),
         };
         struct Side {
             bytes: Option<Vec<u8>>,
@@ -631,11 +740,11 @@ impl Repo {
                 }
             }
             let old = match old_hash {
-                Some(_) => self.read_view(Some(*from), &path)?,
+                Some(h) => Some(self.render_hash(h, true)?),
                 None => None,
             };
             let new = match (to, &new_files) {
-                (Some(t), Some(nf)) if nf.contains_key(&path) => self.read_view(Some(*t), &path)?,
+                (Some(_), Some(nf)) => nf.get(&path).map(|h| self.render_hash(h, true)).transpose()?,
                 (None, _) => new_bytes.remove(&path),
                 _ => None,
             };
@@ -643,8 +752,10 @@ impl Repo {
                 continue;
             }
             // A working file still equal to its conflict-marker rendering is unchanged.
-            if to.is_none() && old_hash.is_some() && new.is_some() && new == self.read_file(Some(*from), &path)? {
-                continue;
+            if let (None, Some(h), Some(n)) = (to, old_hash, &new) {
+                if *n == self.render_hash(h, false)? {
+                    continue;
+                }
             }
             let mut o = side(&path, old, &old_ids);
             if let (Some(t), None) = (&o.tree, &o.ids) {
@@ -762,14 +873,48 @@ impl Repo {
 
     /// Conflicted files of `rev`: path → (bytes with markers, file hash).
     pub fn conflicted_files(&self, rev: &Hash) -> Result<HashMap<String, (Vec<u8>, Hash)>> {
+        let files = self.file_hashes(rev)?;
         let mut out = HashMap::new();
-        for (path, hash) in self.file_hashes(rev)? {
-            let f = crate::cst::file_object(&self.store, &hash)?;
+        // `.nimt/conflicts` lists the conflicted paths of one change, so
+        // commits don't load every file object to find them.
+        let listed = self.load_conflict_list(rev);
+        let candidates: Vec<(&String, &Hash)> = match &listed {
+            Some(paths) => paths.iter().filter_map(|p| files.get_key_value(p)).collect(),
+            None => files.iter().collect(),
+        };
+        for (path, hash) in candidates {
+            let f = crate::cst::file_object(&self.store, hash)?;
             if matches!(f, FileObject::Conflicted { .. }) {
-                out.insert(path, (render_file(&self.store, &f)?, hash));
+                out.insert(path.clone(), (render_file(&self.store, &f)?, *hash));
             }
         }
+        if listed.is_none() {
+            self.save_conflict_list(rev, out.keys().cloned());
+        }
         Ok(out)
+    }
+
+    fn load_conflict_list(&self, rev: &Hash) -> Option<Vec<String>> {
+        let s = fs::read_to_string(self.root.join(DIR).join("conflicts")).ok()?;
+        let mut lines = s.lines();
+        (lines.next()? == rev.to_string()).then(|| lines.map(str::to_string).collect())
+    }
+
+    /// Record the conflicted paths of `rev` (a cache; a stale or missing one
+    /// only costs a full scan).
+    pub(crate) fn save_conflict_list(&self, rev: &Hash, paths: impl IntoIterator<Item = String>) {
+        let mut body = format!("{rev}\n");
+        let mut v: Vec<String> = paths.into_iter().collect();
+        v.sort();
+        for p in v {
+            body.push_str(&p);
+            body.push('\n');
+        }
+        let p = self.root.join(DIR).join("conflicts");
+        let tmp = p.with_file_name(format!("conflicts.tmp-{}", std::process::id()));
+        if fs::write(&tmp, body).is_ok() {
+            let _ = fs::rename(&tmp, &p);
+        }
     }
 
     /// Snapshot the working copy: root tree hash and every stored file.
@@ -788,13 +933,24 @@ impl Repo {
             None => BTreeMap::new(),
         };
         let mut seen = StatCache { entries: HashMap::new(), written_ns: 0 };
+        type Todo = (Vec<String>, PathBuf, String, Vec<u8>, Option<(i128, u64)>);
+        let mut todo: Vec<Todo> = Vec::new();
         for (comps, abs) in self.walk_files()? {
             let rel_str = comps.join("/");
             let stat = file_stat(&abs);
-            // Unchanged since the last commit (and not racily so): reuse its
-            // file object without reading or parsing.
-            if let (Some(st), Some(&(m, n, h))) = (stat, cache.entries.get(&rel_str)) {
-                if st == (m, n) && m + 2_000_000_000 < cache.written_ns && self.store.has(&h) {
+            // Unchanged since the last commit or checkout: reuse its file
+            // object without parsing (racy entries: after hashing the bytes).
+            let hit = match cache_lookup(&cache, &rel_str, &abs) {
+                Some(CacheHit::Trusted(h)) => Some((h, None)),
+                Some(CacheHit::Racy(h, content)) => {
+                    let bytes = fs::read(&abs)?;
+                    (content_hash(&bytes) == content).then_some((h, Some(bytes)))
+                }
+                None => None,
+            };
+            if let (Some((m, n)), Some((h, _))) = (stat, &hit) {
+                if self.store.has(h) {
+                    let h = *h;
                     let exec = is_executable(&abs);
                     let (name, parents) = comps.split_last().expect("non-empty path");
                     let mut dir = &mut top;
@@ -802,21 +958,33 @@ impl Repo {
                         dir = dir.dirs.entry(p.clone()).or_default();
                     }
                     dir.files.insert(name.clone(), (h, exec));
-                    seen.entries.insert(rel_str.clone(), (m, n, h));
+                    let content = cache.entries[&rel_str].3;
+                    seen.entries.insert(rel_str.clone(), (m, n, h, content));
                     files.insert(rel_str, SnapFile { hash: h, cst: None, lazy: true });
                     continue;
                 }
             }
-            let bytes = fs::read(&abs)?;
-            let (fh, cst) = match carried.get(&rel_str) {
-                Some((marked, hash)) if *marked == bytes => {
-                    let view = render_view(&self.store, &crate::cst::file_object(&self.store, hash)?)?;
-                    let cst = self.try_cst(&rel_str, &view).ok().flatten().map(|(_, c)| c);
-                    (*hash, cst)
-                }
-                Some(_) if has_conflict_markers(&bytes) => return Err(Error::UnresolvedConflicts(rel_str)),
-                _ => self.store_file_based(&rel_str, &bytes, parent_files.get(&rel_str).copied())?,
+            let bytes = match hit {
+                Some((_, Some(b))) => b,
+                _ => fs::read(&abs)?,
             };
+            todo.push((comps, abs, rel_str, bytes, stat));
+        }
+        // Read files are parsed and stored in parallel.
+        use rayon::prelude::*;
+        let done: Vec<(Hash, Option<CstAnchors>)> = todo
+            .par_iter()
+            .map(|(_, _, rel_str, bytes, _)| match carried.get(rel_str) {
+                Some((marked, hash)) if marked == bytes => {
+                    let view = render_view(&self.store, &crate::cst::file_object(&self.store, hash)?)?;
+                    let cst = self.try_cst(rel_str, &view).ok().flatten().map(|(_, c)| c);
+                    Ok((*hash, cst))
+                }
+                Some(_) if has_conflict_markers(bytes) => Err(Error::UnresolvedConflicts(rel_str.clone())),
+                _ => self.store_file_based(rel_str, bytes, parent_files.get(rel_str).copied()),
+            })
+            .collect::<Result<_>>()?;
+        for ((comps, abs, rel_str, bytes, stat), (fh, cst)) in todo.into_iter().zip(done) {
             let exec = is_executable(&abs);
             let (name, parents) = comps.split_last().expect("non-empty path");
             let mut dir = &mut top;
@@ -825,7 +993,7 @@ impl Repo {
             }
             dir.files.insert(name.clone(), (fh, exec));
             if let Some((m, n)) = stat {
-                seen.entries.insert(rel_str.clone(), (m, n, fh));
+                seen.entries.insert(rel_str.clone(), (m, n, fh, content_hash(&bytes)));
             }
             files.insert(rel_str, SnapFile { hash: fh, cst, lazy: false });
         }
@@ -842,7 +1010,12 @@ impl Repo {
 
     /// After a commit: remember the stats of the snapshot it was made from.
     fn save_stat_cache(&self) {
-        let Some(mut c) = self.pending_stats.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let Some(c) = self.pending_stats.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        self.write_stat_cache(c);
+    }
+
+    /// Write a stat cache, stamped now.
+    pub(crate) fn write_stat_cache(&self, mut c: StatCache) {
         c.written_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
         if let Ok(bytes) = bincode::serialize(&c) {
             let p = self.root.join(DIR).join("stat-cache");
@@ -853,14 +1026,72 @@ impl Repo {
         }
     }
 
-    fn store_dir(&self, dir: &Dir) -> Result<Hash> {
+    /// Store the tree objects of `top`. Directories whose files are all
+    /// unchanged since the last tree built here reuse its object hashes
+    /// without serializing.
+    fn store_dir(&self, top: &Dir) -> Result<Hash> {
+        let mut flat: BTreeMap<String, (Hash, bool)> = BTreeMap::new();
+        flatten(top, "", &mut flat);
+        let memo = self.last_tree.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let changed: Option<std::collections::HashSet<String>> = memo.as_ref().map(|(files, _)| {
+            let mut c = std::collections::HashSet::new();
+            let mut mark = |path: &str| {
+                let mut p = path;
+                while let Some((d, _)) = p.rsplit_once('/') {
+                    c.insert(d.to_string());
+                    p = d;
+                }
+                c.insert(String::new());
+            };
+            for (p, v) in &flat {
+                if files.get(p) != Some(v) {
+                    mark(p);
+                }
+            }
+            for p in files.keys() {
+                if !flat.contains_key(p) {
+                    mark(p);
+                }
+            }
+            c
+        });
+        let known = memo.as_ref().map(|(_, d)| d);
+        let mut dirs = BTreeMap::new();
+        let h = self.store_dir_rec(top, "", known, changed.as_ref(), &mut dirs)?;
+        *self.last_tree.lock().unwrap_or_else(|e| e.into_inner()) = Some((flat, dirs));
+        Ok(h)
+    }
+
+    fn store_dir_rec(
+        &self,
+        dir: &Dir,
+        prefix: &str,
+        known: Option<&BTreeMap<String, Hash>>,
+        changed: Option<&std::collections::HashSet<String>>,
+        out: &mut BTreeMap<String, Hash>,
+    ) -> Result<Hash> {
+        if let (Some(k), Some(c)) = (known, changed) {
+            if let Some(h) = k.get(prefix).filter(|h| !c.contains(prefix) && self.store.has(h)) {
+                // Reused: carry the nested directories' hashes along.
+                let sub = format!("{prefix}/");
+                for (p, x) in k.range(prefix.to_string()..) {
+                    if p == prefix || prefix.is_empty() || p.starts_with(&sub) {
+                        out.insert(p.clone(), *x);
+                    } else if p.as_str() > sub.as_str() {
+                        break;
+                    }
+                }
+                return Ok(*h);
+            }
+        }
         let mut entries = Vec::new();
         for (name, sub) in &dir.dirs {
+            let child = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
             entries.push(TreeEntry {
                 name: name.clone(),
                 kind: EntryKind::Tree,
                 executable: false,
-                hash: self.store_dir(sub)?,
+                hash: self.store_dir_rec(sub, &child, known, changed, out)?,
             });
         }
         for (name, (hash, exec)) in &dir.files {
@@ -872,7 +1103,9 @@ impl Repo {
             });
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        self.store.put(&Object::Tree(TreeObject { entries }))
+        let h = self.store.put(&Object::Tree(TreeObject { entries }))?;
+        out.insert(prefix.to_string(), h);
+        Ok(h)
     }
 
     pub(crate) fn store_file(&self, rel: &str, bytes: &[u8]) -> Result<(Hash, Option<CstAnchors>)> {
@@ -951,8 +1184,26 @@ impl Repo {
         if rev.len() < 4 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(unknown());
         }
-        let hashes: Vec<Hash> = self.reachable()?;
+        // Changes among the stored objects with this prefix (pack indexes are
+        // sorted, so this does not walk history).
+        let hashes: Vec<Hash> = self
+            .store
+            .find_prefix(rev)?
+            .into_iter()
+            .filter(|h| matches!(self.store.get(h), Ok(Object::Change(_))))
+            .collect();
         match_prefix(&hashes, rev)
+    }
+
+    /// Bytes of the file object `h`: with conflict markers, or (`view`) with
+    /// ours' side in conflict regions. No tree walk.
+    pub fn render_hash(&self, h: &Hash, view: bool) -> Result<Vec<u8>> {
+        let f = crate::cst::file_object(&self.store, h)?;
+        if view {
+            render_view(&self.store, &f)
+        } else {
+            render_file(&self.store, &f)
+        }
     }
 
     /// A file's bytes at `rev` (default HEAD), with conflict markers.

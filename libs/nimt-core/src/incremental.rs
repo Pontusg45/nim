@@ -36,9 +36,23 @@ impl IncrementalParser {
     /// Record that `old_text[range]` was replaced by `new_text`. Call before
     /// `reparse` with the text after the edit.
     pub fn edit(&mut self, old_text: &str, range: Range<usize>, new_text: &str) {
+        let start = point(old_text, range.start);
+        let old_end = point(old_text, range.end);
+        self.edit_points(range, new_text, (start.row, start.column), (old_end.row, old_end.column));
+    }
+
+    /// Like `edit`, but the caller supplies the (row, byte column) of the
+    /// range start and end in the old text, so no old text is needed.
+    pub fn edit_points(
+        &mut self,
+        range: Range<usize>,
+        new_text: &str,
+        start: (usize, usize),
+        old_end: (usize, usize),
+    ) {
         let Some(tree) = &mut self.tree else { return };
-        let start_position = point(old_text, range.start);
-        let old_end_position = point(old_text, range.end);
+        let start_position = Point { row: start.0, column: start.1 };
+        let old_end_position = Point { row: old_end.0, column: old_end.1 };
         // End point of the inserted text, relative to the start.
         let rows = new_text.bytes().filter(|&b| b == b'\n').count();
         let new_end_position = if rows == 0 {
