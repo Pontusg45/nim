@@ -31,11 +31,11 @@ program
       return_statement
         object
           shorthand_property_identifier: id
-          pair
+          pair: name
             property_identifier: name
             string
               string_fragment: Alice
-          pair
+          pair: email
             property_identifier: email
             string
               string_fragment: alice@example.com

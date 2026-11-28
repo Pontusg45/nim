@@ -4,9 +4,19 @@ use std::io::{Read, Write};
 use xxhash_rust::xxh3::xxh3_64;
 
 pub const MAGIC: [u8; 4] = *b"AST\x01";
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 
 pub const NULL_INDEX: u32 = u32::MAX;
+
+/// `Node.flags`: the node is named (always set; `nodes` is named-only).
+pub const FLAG_NAMED: u8 = 1 << 0;
+/// The node is an ERROR/MISSING node or contains one.
+pub const FLAG_ERROR: u8 = 1 << 1;
+/// The node is an anchor per its `LanguageSpec`.
+pub const FLAG_ANCHOR: u8 = 1 << 2;
+/// The node is a tree-sitter extra (a comment). Extras are never anchors and
+/// do not contribute to `shape_hash`.
+pub const FLAG_EXTRA: u8 = 1 << 3;
 
 #[derive(Debug, Clone)]
 pub struct AstFile {
@@ -42,7 +52,7 @@ pub struct Node {
     pub parent: u32,
     pub first_child: u32,
     pub next_sibling: u32,
-    pub subtree_hash: u64,
+    pub shape_hash: u64,
     pub span_start: u32,
     pub span_end: u32,
 }
@@ -68,7 +78,7 @@ impl Node {
         w.write_all(&self.parent.to_le_bytes())?;
         w.write_all(&self.first_child.to_le_bytes())?;
         w.write_all(&self.next_sibling.to_le_bytes())?;
-        w.write_all(&self.subtree_hash.to_le_bytes())?;
+        w.write_all(&self.shape_hash.to_le_bytes())?;
         w.write_all(&self.span_start.to_le_bytes())?;
         w.write_all(&self.span_end.to_le_bytes())?;
         Ok(())
@@ -95,7 +105,7 @@ impl Node {
         r.read_exact(&mut buf4)?;
         let next_sibling = u32::from_le_bytes(buf4);
         r.read_exact(&mut buf8)?;
-        let subtree_hash = u64::from_le_bytes(buf8);
+        let shape_hash = u64::from_le_bytes(buf8);
         r.read_exact(&mut buf4)?;
         let span_start = u32::from_le_bytes(buf4);
         r.read_exact(&mut buf4)?;
@@ -108,7 +118,7 @@ impl Node {
             parent,
             first_child,
             next_sibling,
-            subtree_hash,
+            shape_hash,
             span_start,
             span_end,
         })
@@ -256,11 +266,24 @@ pub fn compute_source_hash(source: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-pub fn compute_subtree_hash(kind: u16, identity_bytes: &[u8], children_hashes: &[u64]) -> u64 {
+/// Token-aware structural hash: kind name (not the file-local kind id), identity, own token texts (named and
+/// anonymous, in order) and child shape hashes. Trivia never enters it.
+pub fn compute_shape_hash(
+    kind: &str,
+    identity_bytes: &[u8],
+    own_tokens: &[&str],
+    children_hashes: &[u64],
+) -> u64 {
     let mut data = Vec::new();
-    data.extend_from_slice(&kind.to_le_bytes());
+    data.extend_from_slice(&(kind.len() as u32).to_le_bytes());
+    data.extend_from_slice(kind.as_bytes());
     data.extend_from_slice(&(identity_bytes.len() as u32).to_le_bytes());
     data.extend_from_slice(identity_bytes);
+    data.extend_from_slice(&(own_tokens.len() as u32).to_le_bytes());
+    for t in own_tokens {
+        data.extend_from_slice(&(t.len() as u32).to_le_bytes());
+        data.extend_from_slice(t.as_bytes());
+    }
     for &h in children_hashes {
         data.extend_from_slice(&h.to_le_bytes());
     }
@@ -334,7 +357,7 @@ impl AstFile {
         let mut buf2 = [0u8; 2];
         r.read_exact(&mut buf2)?;
         let version = u16::from_le_bytes(buf2);
-        if version != 1 && version != FORMAT_VERSION {
+        if !(1..=FORMAT_VERSION).contains(&version) {
             return Err(crate::Error::InvalidFormat(format!(
                 "unsupported version {version}"
             )));

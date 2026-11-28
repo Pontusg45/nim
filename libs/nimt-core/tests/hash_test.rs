@@ -1,5 +1,5 @@
 use nimt_core::format::{
-    compute_source_hash, compute_subtree_hash, KindTable, StringTable,
+    compute_source_hash, compute_shape_hash, KindTable, StringTable,
 };
 use nimt_core::Language;
 use nimt_core::parser::parse;
@@ -68,30 +68,30 @@ fn source_hash_differs_for_different_input() {
 }
 
 #[test]
-fn subtree_hash_deterministic() {
-    let h1 = compute_subtree_hash(0, b"", &[1, 2, 3]);
-    let h2 = compute_subtree_hash(0, b"", &[1, 2, 3]);
+fn shape_hash_deterministic() {
+    let h1 = compute_shape_hash("a", b"", &[], &[1, 2, 3]);
+    let h2 = compute_shape_hash("a", b"", &[], &[1, 2, 3]);
     assert_eq!(h1, h2);
 }
 
 #[test]
-fn subtree_hash_changes_with_children() {
-    let h1 = compute_subtree_hash(0, b"", &[1, 2, 3]);
-    let h2 = compute_subtree_hash(0, b"", &[1, 2, 4]);
+fn shape_hash_changes_with_children() {
+    let h1 = compute_shape_hash("a", b"", &[], &[1, 2, 3]);
+    let h2 = compute_shape_hash("a", b"", &[], &[1, 2, 4]);
     assert_ne!(h1, h2);
 }
 
 #[test]
-fn subtree_hash_changes_with_kind() {
-    let h1 = compute_subtree_hash(0, b"", &[1]);
-    let h2 = compute_subtree_hash(1, b"", &[1]);
+fn shape_hash_changes_with_kind() {
+    let h1 = compute_shape_hash("a", b"", &[], &[1]);
+    let h2 = compute_shape_hash("b", b"", &[], &[1]);
     assert_ne!(h1, h2);
 }
 
 #[test]
-fn subtree_hash_changes_with_identity() {
-    let h1 = compute_subtree_hash(0, b"foo", &[]);
-    let h2 = compute_subtree_hash(0, b"bar", &[]);
+fn shape_hash_changes_with_identity() {
+    let h1 = compute_shape_hash("a", b"foo", &[], &[]);
+    let h2 = compute_shape_hash("a", b"bar", &[], &[]);
     assert_ne!(h1, h2);
 }
 
@@ -100,7 +100,7 @@ fn parsed_root_hash_same_for_same_source() {
     let source = include_str!("../../../fixtures/sample.ts");
     let ast1 = parse(source, Language::TypeScript).unwrap();
     let ast2 = parse(source, Language::TypeScript).unwrap();
-    assert_eq!(ast1.nodes[0].subtree_hash, ast2.nodes[0].subtree_hash);
+    assert_eq!(ast1.nodes[0].shape_hash, ast2.nodes[0].shape_hash);
 }
 
 #[test]
@@ -109,5 +109,5 @@ fn parsed_root_hash_differs_for_different_source() {
     let source2 = include_str!("../../../fixtures/sample_modified.ts");
     let ast1 = parse(source1, Language::TypeScript).unwrap();
     let ast2 = parse(source2, Language::TypeScript).unwrap();
-    assert_ne!(ast1.nodes[0].subtree_hash, ast2.nodes[0].subtree_hash);
+    assert_ne!(ast1.nodes[0].shape_hash, ast2.nodes[0].shape_hash);
 }

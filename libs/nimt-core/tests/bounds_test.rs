@@ -13,7 +13,7 @@ fn sample_ast() -> AstFile {
         parent: NULL_INDEX,
         first_child: 1,
         next_sibling: NULL_INDEX,
-        subtree_hash: 0,
+        shape_hash: 0,
         span_start: 0,
         span_end: 100,
     });
@@ -24,7 +24,7 @@ fn sample_ast() -> AstFile {
         parent: 0,
         first_child: NULL_INDEX,
         next_sibling: NULL_INDEX,
-        subtree_hash: 0,
+        shape_hash: 0,
         span_start: 0,
         span_end: 50,
     });
@@ -87,17 +87,17 @@ fn children_iterates_multiple_siblings() {
     let bar = ast.strings.intern("bar");
     ast.nodes.push(Node {
         kind: 0, flags: 0, identity: NULL_INDEX, parent: NULL_INDEX,
-        first_child: 1, next_sibling: NULL_INDEX, subtree_hash: 0,
+        first_child: 1, next_sibling: NULL_INDEX, shape_hash: 0,
         span_start: 0, span_end: 100,
     });
     ast.nodes.push(Node {
         kind: 1, flags: 0, identity: foo, parent: 0,
-        first_child: NULL_INDEX, next_sibling: 2, subtree_hash: 0,
+        first_child: NULL_INDEX, next_sibling: 2, shape_hash: 0,
         span_start: 0, span_end: 40,
     });
     ast.nodes.push(Node {
         kind: 1, flags: 0, identity: bar, parent: 0,
-        first_child: NULL_INDEX, next_sibling: NULL_INDEX, subtree_hash: 0,
+        first_child: NULL_INDEX, next_sibling: NULL_INDEX, shape_hash: 0,
         span_start: 41, span_end: 80,
     });
     let children: Vec<u32> = ast.children(0).collect();

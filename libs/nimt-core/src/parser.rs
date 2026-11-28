@@ -1,14 +1,13 @@
 use tree_sitter::Parser;
 
-use crate::format::{self, AstFile, Node, Token, NULL_INDEX};
+use crate::format::{self, AstFile, Node, Token, FLAG_ANCHOR, FLAG_ERROR, FLAG_EXTRA, FLAG_NAMED, NULL_INDEX};
+use crate::spec::LanguageSpec;
 use crate::Language;
 
 pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
+    let spec = language.spec();
     let mut parser = Parser::new();
-    let ts_lang = match language {
-        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-    };
+    let ts_lang = (spec.ts_language)();
     parser
         .set_language(&ts_lang)
         .map_err(|e| crate::Error::Parse(e.to_string()))?;
@@ -21,7 +20,7 @@ pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
     let mut ast = AstFile::new(language.id(), source_hash);
 
     let root = tree.root_node();
-    let mut ctx = TokenCtx { source, prev_end: 0, ok: true, tokens: Vec::new() };
+    let mut ctx = TokenCtx { source, spec, prev_end: 0, ok: true, tokens: Vec::new() };
     build_node(&mut ast, &root, NULL_INDEX, &mut ctx);
     if ctx.ok {
         let trailing = &source[ctx.prev_end..];
@@ -45,8 +44,9 @@ fn extract_identity(
     strings: &mut crate::format::StringTable,
     ts_node: &tree_sitter::Node,
     source: &[u8],
+    spec: &LanguageSpec,
 ) -> u32 {
-    if let Some(name_node) = ts_node.child_by_field_name("name") {
+    if let Some(name_node) = ts_node.child_by_field_name(spec.name_field_for(ts_node.kind())) {
         let name = name_node.utf8_text(source).unwrap_or_default();
         return strings.intern(name);
     }
@@ -59,10 +59,11 @@ fn extract_identity(
 
 struct TokenCtx<'a> {
     source: &'a str,
+    spec: &'static LanguageSpec,
     prev_end: usize,
     ok: bool,
     /// Token kinds are interned after the named-node pass so named kind ids
-    /// (which feed `subtree_hash`) stay identical to the pre-token layout.
+    /// (which feed `shape_hash`) stay identical to the pre-token layout.
     tokens: Vec<(Token, &'static str)>,
 }
 
@@ -81,6 +82,9 @@ fn push_token(ast: &mut AstFile, ts_node: &tree_sitter::Node, owner: u32, ctx: &
     }
     let leading = ast.strings.intern(&ctx.source[ctx.prev_end..start]);
     let text = ast.strings.intern(&ctx.source[start..end]);
+    if ts_node.is_missing() || ts_node.is_error() {
+        ast.nodes[owner as usize].flags |= FLAG_ERROR;
+    }
     let token = Token { owner, kind: 0, named: ts_node.is_named(), leading, text };
     ctx.tokens.push((token, ts_node.kind()));
     ctx.prev_end = end;
@@ -90,17 +94,31 @@ fn build_node(ast: &mut AstFile, ts_node: &tree_sitter::Node, parent: u32, ctx: 
     let source = ctx.source.as_bytes();
     let kind_id = ast.kind_table.intern(ts_node.kind());
 
-    let identity = extract_identity(&mut ast.strings, ts_node, source);
+    let identity = extract_identity(&mut ast.strings, ts_node, source, ctx.spec);
+
+    let mut flags = FLAG_NAMED;
+    if ts_node.is_extra() {
+        flags |= FLAG_EXTRA;
+    }
+    if ts_node.is_error() || ts_node.is_missing() {
+        flags |= FLAG_ERROR;
+    }
+    if !ts_node.is_extra() && parent != NULL_INDEX {
+        let parent_kind = ast.kind_table.get(ast.nodes[parent as usize].kind).unwrap_or("");
+        if ctx.spec.is_decl(ts_node.kind()) || ctx.spec.is_container(parent_kind) {
+            flags |= FLAG_ANCHOR;
+        }
+    }
 
     let node_idx = ast.nodes.len() as u32;
     ast.nodes.push(Node {
         kind: kind_id,
-        flags: 0,
+        flags,
         identity,
         parent,
         first_child: NULL_INDEX,
         next_sibling: NULL_INDEX,
-        subtree_hash: 0,
+        shape_hash: 0,
         span_start: ts_node.start_byte() as u32,
         span_end: ts_node.end_byte() as u32,
     });
@@ -143,19 +161,30 @@ fn visit_children(
 }
 
 fn compute_hashes(ast: &mut AstFile) {
+    // Own token texts per node, in document order.
+    let mut own: Vec<Vec<u32>> = vec![Vec::new(); ast.nodes.len()];
+    for t in &ast.tokens {
+        if let Some(v) = own.get_mut(t.owner as usize) {
+            v.push(t.text);
+        }
+    }
     for i in (0..ast.nodes.len()).rev() {
         let mut child_hashes = Vec::new();
         let mut child_idx = ast.nodes[i].first_child_idx();
         while let Some(idx) = child_idx {
-            child_hashes.push(ast.nodes[idx as usize].subtree_hash);
-            child_idx = ast.nodes[idx as usize].next_sibling_idx();
+            let child = &ast.nodes[idx as usize];
+            if child.flags & FLAG_EXTRA == 0 {
+                child_hashes.push(child.shape_hash);
+            }
+            child_idx = child.next_sibling_idx();
         }
         let node = &ast.nodes[i];
         let identity_bytes = node.identity_idx()
             .and_then(|id| ast.strings.get(id))
             .map(|s| s.as_bytes())
             .unwrap_or(b"");
-        ast.nodes[i].subtree_hash =
-            format::compute_subtree_hash(node.kind, identity_bytes, &child_hashes);
+        let texts: Vec<&str> = own[i].iter().filter_map(|&id| ast.strings.get(id)).collect();
+        ast.nodes[i].shape_hash =
+            format::compute_shape_hash(ast.kind_table.get(node.kind).unwrap_or(""), identity_bytes, &texts, &child_hashes);
     }
 }
