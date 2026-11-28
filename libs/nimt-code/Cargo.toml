@@ -1,0 +1,14 @@
+[package]
+name = "nimt-code"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nimt-core.workspace = true
+nimt-store.workspace = true
+tree-sitter.workspace = true
+streaming-iterator.workspace = true
+ignore.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

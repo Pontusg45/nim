@@ -1,5 +1,5 @@
 use nimt_core::Language;
-use nimt_editor::outline::outline;
+use nimt_code::outline::outline;
 
 #[test]
 fn nested_declarations_once_each() {
@@ -18,7 +18,7 @@ fn nested_declarations_once_each() {
 fn shared_parse_equals_outline() {
     use nimt_core::anchor::anchor_tree;
     use nimt_core::parser::parse;
-    use nimt_editor::outline::outline_from;
+    use nimt_code::outline::outline_from;
     let samples = [
         (Language::TypeScript, "export function f() {\n  return 1;\n}\nclass A {\n  run() {}\n  x = 1;\n}\nconst k = 2;\n"),
         (Language::TypeScript, "interface I { a: string }\nenum E { A, B }\nnamespace N { export const z = 1 }\n"),

@@ -8,6 +8,7 @@ members = [
     "libs/nimt-napi",
     "libs/nimt-store",
     "libs/nimt-editor",
+    "libs/nimt-code",
 ]
 default-members = [
     "libs/nimt-core",
@@ -16,6 +17,7 @@ default-members = [
     "libs/nimt-bench",
     "libs/nimt-napi",
     "libs/nimt-store",
+    "libs/nimt-code",
 ]
 
 [workspace.package]

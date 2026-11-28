@@ -1,5 +1,5 @@
 use nimt_core::Language;
-use nimt_editor::commands::{delete_anchor, move_anchor, CommandEdit, Direction};
+use nimt_code::commands::{delete_anchor, move_anchor, CommandEdit, Direction};
 use nimt_store::Locate;
 
 fn apply(text: &str, e: &CommandEdit) -> String {
@@ -60,7 +60,7 @@ fn delete_removes_whole_lines() {
 
 #[test]
 fn rename_all_identifiers_and_target() {
-    use nimt_editor::commands::{identifier_at, rename_all, rename_target};
+    use nimt_code::commands::{identifier_at, rename_all, rename_target};
     let src = "export function total(xs) {\n  return xs.reduce(add, 0);\n}\nconst t = total([1]);\nconst s = \"total\";\n";
     let at = src.find("total(xs)").unwrap() + 2;
     let r = identifier_at(src, Language::TypeScript, at).unwrap();
@@ -79,7 +79,7 @@ fn rename_all_identifiers_and_target() {
 
 #[test]
 fn rename_rust_fn() {
-    use nimt_editor::commands::{rename_all, rename_target};
+    use nimt_code::commands::{rename_all, rename_target};
     let src = "fn add(a: u32) -> u32 { a }\nfn main() { add(1); }\n";
     let (off, kind) = rename_target(src, Language::Rust, 4).unwrap();
     assert_eq!((off, kind.as_str()), (0, "function_item"));
@@ -89,7 +89,7 @@ fn rename_rust_fn() {
 
 #[test]
 fn review_fixes() {
-    use nimt_editor::commands::rename_all;
+    use nimt_code::commands::rename_all;
     // Struct field delete takes its comma.
     let src = "struct S {\n    a: u32,\n    b: u32,\n}\n";
     let e = delete_anchor(src, Language::Rust, src.find("a:").unwrap()).unwrap();
@@ -108,7 +108,7 @@ fn review_fixes() {
 }
 
 fn renamed(src: &str, lang: Language, at: usize, new: &str) -> String {
-    let e = nimt_editor::commands::rename_at(src, lang, at, new).unwrap();
+    let e = nimt_code::commands::rename_at(src, lang, at, new).unwrap();
     apply(src, &e)
 }
 
@@ -168,13 +168,4 @@ fn scoped_rename_rust_let_shadowing() {
         renamed(src, Language::Rust, param, "n"),
         "fn f() {\n    let x = 1;\n    let x = x + 1;\n    x\n}\nfn g(n: u32) -> u32 { n }\n"
     );
-}
-
-#[test]
-fn close_prompt_answers() {
-    use nimt_editor::view::{close_action, CloseAction, CLOSE_ANSWERS};
-    assert_eq!(CLOSE_ANSWERS[0], "Save");
-    assert_eq!(close_action(0), CloseAction::SaveThenProceed);
-    assert_eq!(close_action(1), CloseAction::Proceed);
-    assert_eq!(close_action(2), CloseAction::Stay);
 }

@@ -1,6 +1,6 @@
 use nimt_core::Language::{Rust, TypeScript};
-use nimt_editor::commands::{CommandEdit, Direction};
-use nimt_editor::refactor::{duplicate_statement, extract_function, select_siblings, swap_siblings};
+use nimt_code::commands::{CommandEdit, Direction};
+use nimt_code::refactor::{duplicate_statement, extract_function, select_siblings, swap_siblings};
 use nimt_store::Locate;
 
 fn apply(text: &str, e: &CommandEdit) -> String {

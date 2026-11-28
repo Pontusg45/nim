@@ -3733,6 +3733,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nimt-code"
+version = "0.1.0"
+dependencies = [
+ "ignore",
+ "nimt-core",
+ "nimt-store",
+ "streaming-iterator",
+ "tempfile",
+ "tree-sitter",
+]
+
+[[package]]
 name = "nimt-core"
 version = "0.1.0"
 dependencies = [
@@ -3767,6 +3779,7 @@ dependencies = [
  "gpui",
  "ignore",
  "libc",
+ "nimt-code",
  "nimt-core",
  "nimt-diff",
  "nimt-store",
