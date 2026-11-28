@@ -605,34 +605,43 @@ pub fn edits(old: &AnchorTree, old_ids: &[NodeId], new: &AnchorTree, new_ids: &[
             }
             continue;
         };
-        let a = &old.anchors[o];
-        if let (Some(x), Some(y)) = (&a.name, &b.name) {
-            // Wrappers (`export function f`) borrow a child's name; the child reports it.
-            let borrowed = b.children.iter().any(|&c| new.anchors[c].name.as_ref() == Some(y));
-            if x != y && !borrowed {
-                out.push(Edit::Rename { id, old: x.clone(), new: y.clone() });
-            }
-        }
-        if a.own_content != b.own_content {
-            let trivia_only = a.own_shape == b.own_shape;
-            let tokens = if trivia_only { Vec::new() } else { token_changes(a, b) };
-            // A rename alone changes only the name token: no separate Update.
-            let rename_only = tokens.len() == 1
-                && a.name.as_deref() != b.name.as_deref()
-                && tokens[0].old_text == a.name.clone().unwrap_or_default()
-                && tokens[0].new_text == b.name.clone().unwrap_or_default();
-            if a.error || b.error {
-                if !trivia_only {
-                    out.push(Edit::Opaque { id, text_hunks: text_hunks(a, b) });
-                } else if !moved.contains(&id) {
-                    out.push(Edit::Update { id, tokens: Vec::new(), trivia_only });
-                }
-            } else if !(rename_only || trivia_only && moved.contains(&id)) {
-                out.push(Edit::Update { id, tokens, trivia_only });
-            }
-        }
+        out.extend(pair_edits(id, &old.anchors[o], new, n, moved.contains(&id)));
         if moved.contains(&id) {
             out.push(Edit::Move { id, new_parent: parent_id, after: after_of(n), new_path: None });
+        }
+    }
+    out
+}
+
+/// Rename/Update/Opaque edits between an old anchor `a` and new anchor
+/// `new.anchors[n]` that share `id`. `moved`: the anchor also gets a `Move`,
+/// which absorbs a trivia-only update.
+pub fn pair_edits(id: NodeId, a: &Anchor, new: &AnchorTree, n: usize, moved: bool) -> Vec<Edit> {
+    let b = &new.anchors[n];
+    let mut out = Vec::new();
+    if let (Some(x), Some(y)) = (&a.name, &b.name) {
+        // Wrappers (`export function f`) borrow a child's name; the child reports it.
+        let borrowed = b.children.iter().any(|&c| new.anchors[c].name.as_ref() == Some(y));
+        if x != y && !borrowed {
+            out.push(Edit::Rename { id, old: x.clone(), new: y.clone() });
+        }
+    }
+    if a.own_content != b.own_content {
+        let trivia_only = a.own_shape == b.own_shape;
+        let tokens = if trivia_only { Vec::new() } else { token_changes(a, b) };
+        // A rename alone changes only the name token: no separate Update.
+        let rename_only = tokens.len() == 1
+            && a.name.as_deref() != b.name.as_deref()
+            && tokens[0].old_text == a.name.clone().unwrap_or_default()
+            && tokens[0].new_text == b.name.clone().unwrap_or_default();
+        if a.error || b.error {
+            if !trivia_only {
+                out.push(Edit::Opaque { id, text_hunks: text_hunks(a, b) });
+            } else if !moved {
+                out.push(Edit::Update { id, tokens: Vec::new(), trivia_only });
+            }
+        } else if !(rename_only || trivia_only && moved) {
+            out.push(Edit::Update { id, tokens, trivia_only });
         }
     }
     out

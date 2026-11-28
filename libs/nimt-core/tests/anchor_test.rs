@@ -141,3 +141,25 @@ fn doc_comment_edit_is_trivia_only() {
     assert_eq!(a.anchors[0].shape_hash, b.anchors[0].shape_hash);
     assert_eq!(a.anchors[0].own_shape, b.anchors[0].own_shape);
 }
+
+#[test]
+fn line_owners_per_statement() {
+    use nimt_core::anchor::line_owners;
+    let src = "// doc\nfunction f() {\n  let a = 1;\n\n  return a;\n}\nconst s = `x\ny`;\n";
+    let ast = parse(src, Language::TypeScript).unwrap();
+    let t = anchor_tree(&ast);
+    let lines = line_owners(&ast, &t);
+    assert_eq!(lines.len(), src.lines().count());
+    let name = |l: usize| -> Vec<String> {
+        lines[l].iter().map(|&a| format!("{}:{}", t.anchors[a].kind, t.anchors[a].name.clone().unwrap_or_default())).collect()
+    };
+    let f = name(1);
+    assert_eq!(name(0), f, "doc comment belongs to f");
+    assert_eq!(f.len(), 1);
+    assert!(f[0].starts_with("function_declaration"), "{f:?}");
+    let let_line = name(2);
+    assert_ne!(let_line, f);
+    assert_eq!(name(3), name(4), "blank line goes to the next statement");
+    assert_eq!(name(5), f, "closing brace is f's own token");
+    assert_eq!(name(6), name(7), "multi-line template string");
+}

@@ -32,7 +32,9 @@ fn samples() -> Vec<Object> {
             timestamp: 42,
             message: "msg".into(),
             identities: h,
+            edits: h,
         }),
+        Object::Edits(EditsObject { files: vec![FileEdits { path: "a.ts".into(), edits: vec![] }] }),
     ]
 }
 

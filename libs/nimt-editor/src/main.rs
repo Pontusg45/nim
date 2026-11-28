@@ -6,8 +6,7 @@ use nimt_editor::buffer::Buffer;
 use nimt_store::Repo;
 use std::path::{Path, PathBuf};
 
-mod view;
-use view::*;
+use nimt_editor::view::*;
 
 /// `None`: no gutter (no repo, or HEAD lookup failed with a warning).
 /// `Some(None)`: in a repo but the file is not in HEAD (every line is Added).
@@ -92,7 +91,7 @@ fn main() {
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
-        let bounds = Bounds::centered(None, size(px(900.), px(640.)), cx);
+        let bounds = Bounds::centered(None, size(px(1220.), px(720.)), cx);
         let window = cx
             .open_window(
                 WindowOptions {

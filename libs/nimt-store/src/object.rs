@@ -1,5 +1,5 @@
 use crate::hash::Hash;
-use nimt_diff::anchor::NodeId;
+use nimt_diff::anchor::{Edit, NodeId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -9,6 +9,7 @@ pub enum Object {
     Tree(TreeObject),
     Change(ChangeObject),
     Identities(IdentityObject),
+    Edits(EditsObject),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -62,6 +63,24 @@ pub struct ChangeObject {
     pub message: String,
     /// `IdentityObject` for this change's tree.
     pub identities: Hash,
+    /// `EditsObject`: structural changes vs the first parent (empty for a root).
+    pub edits: Hash,
+}
+
+/// Structural changeset of one change vs its first parent (spec §3.1).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct EditsObject {
+    /// Changed CST files, sorted by path.
+    pub files: Vec<FileEdits>,
+}
+
+/// Edits of one file. Unlike `nimt_diff::anchor::edits`, every new anchor has
+/// its own `Insert` (including ones nested in an inserted subtree), so each
+/// NodeId has a creating change.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FileEdits {
+    pub path: String,
+    pub edits: Vec<Edit>,
 }
 
 /// A full identity map is written when a delta chain would reach this depth.

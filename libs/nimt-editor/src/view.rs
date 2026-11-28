@@ -2,13 +2,14 @@ use gpui::{
     actions, canvas, div, prelude::*, px, rgb, rgba, uniform_list, App, ClipboardItem,
     Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     HighlightStyle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, ScrollStrategy, SharedString, StyledText, UTF16Selection,
+    Point, Render, ScrollStrategy, SharedString, StyledText, Subscription, UTF16Selection,
     UniformListScrollHandle, Window,
 };
+use crate::panels::{HistoryPanel, JumpTo, OutlinePanel};
 use nimt_core::Language;
-use nimt_editor::buffer::Buffer;
-use nimt_editor::gutter::{gutter_marks, GutterMark, MarkKind};
-use nimt_editor::highlight::{HighlightClass, HighlightSpan, Highlighter};
+use crate::buffer::Buffer;
+use crate::gutter::{gutter_marks, GutterMark, MarkKind};
+use crate::highlight::{HighlightClass, HighlightSpan, Highlighter};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -26,6 +27,7 @@ const BAR_W: f32 = 4.;
 const NUM_W: f32 = 56.;
 const TEXT_LEFT: f32 = BAR_W + NUM_W;
 const FONT: &str = "Menlo";
+const SIDEBAR_W: f32 = 320.;
 
 pub struct EditorView {
     focus_handle: FocusHandle,
@@ -43,6 +45,9 @@ pub struct EditorView {
     head: Option<Option<String>>,
     spans: Vec<HighlightSpan>,
     marks: Vec<GutterMark>,
+    outline: Entity<OutlinePanel>,
+    history: Entity<HistoryPanel>,
+    _subscriptions: Vec<Subscription>,
 }
 
 fn class_color(c: HighlightClass) -> u32 {
@@ -69,6 +74,12 @@ impl EditorView {
         head: Option<Option<String>>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let outline = cx.new(|_| OutlinePanel::new(lang));
+        let history = cx.new(|_| HistoryPanel::new(&file));
+        let subs = vec![cx.subscribe(&outline, |this: &mut Self, _, ev: &JumpTo, cx| {
+            let off = ev.0.min(this.buffer.len());
+            this.move_to(off, false, cx);
+        })];
         let name = file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -88,9 +99,41 @@ impl EditorView {
             head,
             spans: Vec::new(),
             marks: Vec::new(),
+            outline,
+            history,
+            _subscriptions: subs,
         };
         v.recompute();
+        v.text_changed(cx);
         v
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn outline_panel(&self) -> &Entity<OutlinePanel> {
+        &self.outline
+    }
+
+    pub fn history_panel(&self) -> &Entity<HistoryPanel> {
+        &self.history
+    }
+
+    /// Push the buffer text to the side panels.
+    fn text_changed(&mut self, cx: &mut Context<Self>) {
+        let text = self.buffer.text();
+        let cursor = self.cursor;
+        self.outline.update(cx, |p, cx| p.set_text(&text, cx));
+        self.history.update(cx, |p, cx| {
+            p.set_text(&text, cx);
+            p.set_cursor(cursor, cx);
+        });
+    }
+
+    fn cursor_moved(&mut self, cx: &mut Context<Self>) {
+        let cursor = self.cursor;
+        self.history.update(cx, |p, cx| p.set_cursor(cursor, cx));
     }
 
     fn recompute(&mut self) {
@@ -123,6 +166,7 @@ impl EditorView {
         }
         self.marked_range = None;
         self.reveal();
+        self.cursor_moved(cx);
         cx.notify();
     }
 
@@ -133,6 +177,7 @@ impl EditorView {
             self.goal_col = None;
         }
         self.reveal();
+        self.cursor_moved(cx);
         cx.notify();
     }
 
@@ -143,6 +188,7 @@ impl EditorView {
         self.goal_col = None;
         self.recompute();
         self.reveal();
+        self.text_changed(cx);
         cx.notify();
     }
 
@@ -267,12 +313,17 @@ impl EditorView {
         self.goal_col = None;
         self.recompute();
         self.reveal();
+        self.text_changed(cx);
         cx.notify();
     }
 
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
         match self.buffer.save() {
-            Ok(()) => self.recompute(),
+            Ok(()) => {
+                self.recompute();
+                let text = self.buffer.text();
+                self.history.update(cx, |p, cx| p.invalidate(&text, cx));
+            }
             Err(e) => eprintln!("nimt-editor: save failed: {e}"),
         }
         cx.notify();
@@ -519,6 +570,7 @@ impl EntityInputHandler for EditorView {
             let e = self.off_from_utf16(self.off_to_utf16(base) + sel.end);
             self.anchor = s;
             self.cursor = e;
+            self.cursor_moved(cx);
         }
     }
 
@@ -589,38 +641,70 @@ impl Render for EditorView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .size_full()
-            .relative()
+            .flex()
+            .flex_row()
             .bg(rgb(0x1e2227))
             .text_color(rgb(0xdcdfe4))
             .font_family(SharedString::from(FONT))
             .text_size(px(FONT_SIZE))
             .line_height(px(LINE_HEIGHT))
             .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, cx| {
-                        window.handle_input(
-                            &focus,
-                            ElementInputHandler::new(bounds, entity),
-                            cx,
-                        );
-                    },
-                )
-                .absolute()
-                .size_full(),
+                div()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .relative()
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, cx| {
+                                window.handle_input(
+                                    &focus,
+                                    ElementInputHandler::new(bounds, entity),
+                                    cx,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(
+                        uniform_list(
+                            "lines",
+                            count,
+                            cx.processor(move |this, range: Range<usize>, _w, cx| {
+                                range
+                                    .map(|ix| this.render_line(ix, adv, cx))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(self.scroll.clone())
+                        .size_full(),
+                    ),
             )
             .child(
-                uniform_list(
-                    "lines",
-                    count,
-                    cx.processor(move |this, range: Range<usize>, _w, cx| {
-                        range
-                            .map(|ix| this.render_line(ix, adv, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(self.scroll.clone())
-                .size_full(),
+                div()
+                    .flex_none()
+                    .w(px(SIDEBAR_W))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .border_l_1()
+                    .border_color(rgb(0x2c313a))
+                    .bg(rgb(0x21252b))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .child(div().flex().flex_col().h(gpui::relative(0.4)).min_h_0().child(self.outline.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .border_t_1()
+                            .border_color(rgb(0x2c313a))
+                            .child(self.history.clone()),
+                    ),
             )
     }
 }

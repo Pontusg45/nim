@@ -1,15 +1,16 @@
 use crate::cst::{render_file, store_cst_anchors};
+use crate::edits::{change_edits, Side as EditSide};
 use crate::error::{Error, Result};
 use crate::hash::Hash;
 use crate::identity::{apply_delta, attach, carry_change, delta, entries, IdAlloc, IdentityMap};
 use crate::object::{
-    AnchorEntry, ChangeObject, EntryKind, CHECKPOINT_INTERVAL, FileIdentities, FileObject, IdentityObject, Object, TreeEntry,
+    AnchorEntry, ChangeObject, EditsObject, EntryKind, FileEdits, CHECKPOINT_INTERVAL, FileIdentities, FileObject, IdentityObject, Object, TreeEntry,
     TreeObject,
 };
 use crate::store::Store;
 use nimt_core::anchor::{anchor_tree, AnchorTree};
 use nimt_core::{parser, Language};
-use nimt_diff::anchor::{edits, Edit, NodeId};
+use nimt_diff::anchor::{Edit, NodeId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
@@ -17,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DIR: &str = ".nimt";
+/// Store layout version, kept in `.nimt/format`.
+pub const FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -76,6 +79,7 @@ impl Repo {
         }
         fs::create_dir_all(nimt.join("objects"))?;
         fs::write(nimt.join("HEAD"), "")?;
+        fs::write(nimt.join("format"), format!("{FORMAT_VERSION}\n"))?;
         let store = Store::open(&nimt)?;
         Ok(Repo { root, store })
     }
@@ -86,6 +90,11 @@ impl Repo {
         while let Some(dir) = cur {
             let nimt = dir.join(DIR);
             if nimt.is_dir() {
+                let found = fs::read_to_string(nimt.join("format")).unwrap_or_default();
+                if found.trim() != FORMAT_VERSION.to_string() {
+                    let found = if found.trim().is_empty() { "1".to_string() } else { found.trim().to_string() };
+                    return Err(Error::UnsupportedFormat { found, expected: FORMAT_VERSION });
+                }
                 let store = Store::open(&nimt)?;
                 return Ok(Repo { root: dir.to_path_buf(), store });
             }
@@ -152,7 +161,7 @@ impl Repo {
         s.parse::<Hash>().map(Some).map_err(Error::Encode)
     }
 
-    fn change(&self, h: &Hash) -> Result<ChangeObject> {
+    pub fn change(&self, h: &Hash) -> Result<ChangeObject> {
         match self.store.get(h)? {
             Object::Change(c) => Ok(c),
             _ => Err(Error::WrongObjectType { hash: *h, expected: "change" }),
@@ -174,7 +183,8 @@ impl Repo {
         hasher.update(&root_tree.0);
         let mut change_id = [0u8; 16];
         change_id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-        let identities = self.store_identities(head, &files, change_id)?;
+        let (identities, edits) = self.store_identities(head, &files, change_id)?;
+        let edits = self.store.put(&Object::Edits(edits))?;
         let change = ChangeObject {
             parents: head.into_iter().collect(),
             root_tree,
@@ -183,6 +193,7 @@ impl Repo {
             timestamp: now.as_secs() as i64,
             message: message.to_string(),
             identities,
+            edits,
         };
         let h = self.store.put(&Object::Change(change))?;
         self.write_head(&h)?;
@@ -201,13 +212,14 @@ impl Repo {
         Ok(())
     }
 
-    /// Assign NodeIds to every CST file of a snapshot and store the map.
+    /// Assign NodeIds to every CST file of a snapshot, store the map, and
+    /// compute the change's edits vs `parent` (empty for a root change).
     fn store_identities(
         &self,
         parent: Option<Hash>,
         files: &BTreeMap<String, SnapFile>,
         change_id: [u8; 16],
-    ) -> Result<Hash> {
+    ) -> Result<(Hash, EditsObject)> {
         let (parent_files, parent_ids) = match parent {
             Some(p) => (self.file_hashes(&p)?, self.identities(&p)?),
             None => (BTreeMap::new(), BTreeMap::new()),
@@ -246,10 +258,30 @@ impl Repo {
             .map(|(_, o, n)| (o.as_ref().map(|(t, i)| (t, i.as_slice())), n.map(|c| &c.0)))
             .collect();
         let new_ids = carry_change(&pairs, &mut alloc);
-        for ((path, _, new), ids) in changed.iter().zip(new_ids) {
+        for ((path, _, new), ids) in changed.iter().zip(&new_ids) {
             if let Some((tree, objects)) = new {
-                out.push(FileIdentities { path: path.clone(), anchors: entries(tree, &ids, objects) });
+                out.push(FileIdentities { path: path.clone(), anchors: entries(tree, ids, objects) });
             }
+        }
+        let mut edits = EditsObject::default();
+        if parent.is_some() {
+            let inputs: Vec<(&str, EditSide, EditSide)> = changed
+                .iter()
+                .zip(&new_ids)
+                .map(|((path, old, new), ids)| {
+                    (
+                        path.as_str(),
+                        old.as_ref().map(|(t, i)| (t, i.as_slice())),
+                        new.map(|c| (&c.0, ids.as_slice())),
+                    )
+                })
+                .collect();
+            for ((path, _, _), e) in inputs.iter().zip(change_edits(&inputs, true)) {
+                if !e.is_empty() {
+                    edits.files.push(FileEdits { path: path.to_string(), edits: e });
+                }
+            }
+            edits.files.sort_by(|a, b| a.path.cmp(&b.path));
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         let obj = match parent {
@@ -264,7 +296,7 @@ impl Repo {
             }
             None => IdentityObject::Full { files: out },
         };
-        self.store.put(&Object::Identities(obj))
+        Ok((self.store.put(&Object::Identities(obj))?, edits))
     }
 
     /// Anchor tree and stored ids of `path` at `rev`, if they still line up.
@@ -415,6 +447,23 @@ impl Repo {
         }
 
         let empty = AnchorTree::default();
+        let structural_of = |o: &Side, n: &Side| {
+            (o.bytes.is_none() || o.tree.is_some()) && (n.bytes.is_none() || n.tree.is_some())
+        };
+        let inputs: Vec<(&str, EditSide, EditSide)> = changed
+            .iter()
+            .map(|(path, o, n)| {
+                fn side(s: &Side) -> EditSide<'_> {
+                    s.tree.as_ref().zip(s.ids.as_deref())
+                }
+                if structural_of(o, n) {
+                    (path.as_str(), side(o), side(n))
+                } else {
+                    (path.as_str(), None, None)
+                }
+            })
+            .collect();
+        let mut all_edits = change_edits(&inputs, false).into_iter();
         let mut out = Vec::new();
         for (path, o, n) in changed {
             let status = match (&o.bytes, &n.bytes) {
@@ -422,8 +471,7 @@ impl Repo {
                 (Some(_), None) => FileStatus::Deleted,
                 _ => FileStatus::Modified,
             };
-            let structural =
-                (o.bytes.is_none() || o.tree.is_some()) && (n.bytes.is_none() || n.tree.is_some());
+            let structural = structural_of(&o, &n);
             let ot = o.tree.as_ref().unwrap_or(&empty);
             let nt = n.tree.as_ref().unwrap_or(&empty);
             let oi = o.ids.unwrap_or_default();
@@ -434,10 +482,9 @@ impl Repo {
                     labels.insert(*id, AnchorLabel { kind: a.kind.clone(), name: a.name.clone() });
                 }
             }
-            let edits = if structural { edits(ot, &oi, nt, &ni) } else { Vec::new() };
+            let edits = all_edits.next().expect("one per file");
             out.push(FileDiff { path, status, structural, edits, labels });
         }
-        fold_cross_file_moves(&mut out);
         Ok(out)
     }
 
@@ -660,37 +707,9 @@ fn is_executable(_: &Path) -> bool {
 }
 
 /// Anchor tree of a file, when its language is known and it parses losslessly.
-fn parse_anchors(path: &str, bytes: &[u8]) -> Option<AnchorTree> {
+pub(crate) fn parse_anchors(path: &str, bytes: &[u8]) -> Option<AnchorTree> {
     let lang = Language::detect(Path::new(path))?;
     let text = std::str::from_utf8(bytes).ok()?;
     let ast = parser::parse(text, lang).ok()?;
     ast.lossless.then(|| anchor_tree(&ast))
-}
-
-/// An anchor deleted from one file and inserted into another becomes a
-/// `Move` with `new_path` in the destination file.
-fn fold_cross_file_moves(files: &mut [FileDiff]) {
-    let mut deleted: HashMap<NodeId, usize> = HashMap::new();
-    for (i, f) in files.iter().enumerate() {
-        for e in &f.edits {
-            if let Edit::Delete { id } = e {
-                deleted.insert(*id, i);
-            }
-        }
-    }
-    let mut moved: BTreeSet<NodeId> = BTreeSet::new();
-    for (i, file) in files.iter_mut().enumerate() {
-        let path = file.path.clone();
-        for e in file.edits.iter_mut() {
-            if let Edit::Insert { id, parent, after } = *e {
-                if deleted.get(&id).is_some_and(|&src| src != i) {
-                    moved.insert(id);
-                    *e = Edit::Move { id, new_parent: parent, after, new_path: Some(path.clone()) };
-                }
-            }
-        }
-    }
-    for f in files.iter_mut() {
-        f.edits.retain(|e| !matches!(e, Edit::Delete { id } if moved.contains(id)));
-    }
 }
