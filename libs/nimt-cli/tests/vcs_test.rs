@@ -402,3 +402,49 @@ fn merge_conflict_status_and_resolve() {
     run(&["vcs", "commit", "-m", "resolve"]);
     assert_eq!(run(&["vcs", "status"]), "On bookmark main\nWorking copy clean\n");
 }
+
+#[test]
+fn export_to_git() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("work");
+    fs::create_dir(&p).unwrap();
+    let run = |args: &[&str]| stdout_of(nimt(&p).args(args));
+    run(&["vcs", "init"]);
+    fs::write(p.join("a.ts"), "let x = 1;\n").unwrap();
+    fs::create_dir(p.join("src")).unwrap();
+    fs::write(p.join("src/b.txt"), "b\n").unwrap();
+    run(&["vcs", "commit", "-m", "base", "--author", "ann"]);
+    run(&["vcs", "bookmark", "main"]);
+    run(&["vcs", "bookmark", "topic"]);
+    run(&["vcs", "checkout", "topic"]);
+    fs::write(p.join("a.ts"), "let x = 3;\n").unwrap();
+    run(&["vcs", "commit", "-m", "t"]);
+    run(&["vcs", "checkout", "main"]);
+    fs::write(p.join("a.ts"), "let x = 2;\n").unwrap();
+    run(&["vcs", "commit", "-m", "o"]);
+    run(&["vcs", "merge", "topic"]);
+
+    let out = run(&["vcs", "export", "../out.git"]);
+    assert!(out.starts_with("Exported 4 change(s) (0 already exported)"), "{out}");
+    let git = git2::Repository::open(d.path().join("out.git")).unwrap();
+    let main = git.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap();
+    assert_eq!(main.parent_count(), 2);
+    assert!(main.message().unwrap().contains("\n\nNimt-Change-Id: "));
+    let tree = main.tree().unwrap();
+    let a = tree.get_name("a.ts").unwrap().to_object(&git).unwrap().peel_to_blob().unwrap();
+    assert!(std::str::from_utf8(a.content()).unwrap().starts_with("<<<<<<< ours\nlet x = 2;\n"));
+    let b = tree.get_path(Path::new("src/b.txt")).unwrap().to_object(&git).unwrap().peel_to_blob().unwrap();
+    assert_eq!(b.content(), b"b\n");
+    assert_eq!(main.author().name(), Some("unknown"));
+    let topic = git.find_reference("refs/heads/topic").unwrap().peel_to_commit().unwrap();
+    assert_eq!(main.parent_id(1).unwrap(), topic.id());
+    assert_eq!(git.head().unwrap().shorthand(), Some("main"));
+
+    // Incremental: nothing new to write.
+    fs::write(p.join("a.ts"), "let x = 23;\n").unwrap();
+    run(&["vcs", "commit", "-m", "resolve"]);
+    let out = run(&["vcs", "export", "../out.git", "-b", "main"]);
+    assert!(out.starts_with("Exported 1 change(s) (1 already exported)"), "{out}");
+    let main2 = git.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap();
+    assert_eq!(main2.parent_id(0).unwrap(), main.id());
+}

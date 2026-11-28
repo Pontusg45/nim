@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 pub fn command() -> Command {
     Command::new("vcs")
-        .about("Version control: init, commit, log, cat, diff, blame, history, bookmark, checkout, merge")
+        .about("Version control: init, commit, log, status, cat, diff, blame, history, bookmark, checkout, merge, export")
         .subcommand_required(true)
         .subcommand(Command::new("init").about("Create an empty nimt repository in the current directory"))
         .subcommand(
@@ -76,6 +76,18 @@ pub fn command() -> Command {
                 .arg(Arg::new("rev").required(true).help("Revision or bookmark to merge"))
                 .arg(Arg::new("message").short('m').long("message").help("Merge message (default: \"Merge <rev>\")"))
                 .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR or \"unknown\")")),
+        )
+        .subcommand(
+            Command::new("export")
+                .about("Write changes to a git repository as commits (conflicts as markers); bookmarks become branches")
+                .arg(Arg::new("git-dir").required(true).help("Target git repository (created bare if missing)"))
+                .arg(
+                    Arg::new("bookmark")
+                        .long("bookmark")
+                        .short('b')
+                        .action(clap::ArgAction::Append)
+                        .help("Bookmark to export (repeatable; default: all, or HEAD as main)"),
+                ),
         )
         .subcommand(
             Command::new("cat")
@@ -271,6 +283,16 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                 }
             }
             out.flush()?;
+        }
+        Some(("export", sub)) => {
+            let repo = Repo::open(&cwd)?;
+            let target = cwd.join(sub.get_one::<String>("git-dir").unwrap());
+            let names: Vec<String> = sub.get_many::<String>("bookmark").map(|v| v.cloned().collect()).unwrap_or_default();
+            let r = crate::export::export(&repo, &target, &names)?;
+            println!("Exported {} change(s) ({} already exported)", r.written, r.reused);
+            for (name, oid) in r.refs {
+                println!("  refs/heads/{name} -> {}", &oid.to_string()[..12]);
+            }
         }
         Some(("cat", sub)) => {
             let repo = Repo::open(&cwd)?;

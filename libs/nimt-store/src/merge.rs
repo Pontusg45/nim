@@ -34,7 +34,7 @@ struct Side {
 }
 
 /// A file in a tree: object hash and executable bit.
-type Entries = BTreeMap<String, (Hash, bool)>;
+pub type Entries = BTreeMap<String, (Hash, bool)>;
 
 impl Repo {
     fn nimt_dir(&self) -> PathBuf {
@@ -182,7 +182,7 @@ impl Repo {
     }
 
     /// Every file of `rev` with its executable bit.
-    pub(crate) fn file_entries(&self, rev: &Hash) -> Result<Entries> {
+    pub fn file_entries(&self, rev: &Hash) -> Result<Entries> {
         fn walk(repo: &Repo, tree: &Hash, prefix: &str, out: &mut Entries) -> Result<()> {
             let Object::Tree(t) = repo.store().get(tree)? else {
                 return Err(Error::WrongObjectType { hash: *tree, expected: "tree" });
