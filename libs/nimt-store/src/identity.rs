@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use nimt_core::anchor::AnchorTree;
-use nimt_diff::anchor::{assign_ids, match_trees, NodeId};
+use nimt_diff::anchor::{assign_change_ids, match_change, NodeId};
 
 use crate::hash::Hash;
 use crate::object::AnchorEntry;
@@ -44,12 +44,15 @@ pub fn attach(tree: &AnchorTree, entries: &[AnchorEntry]) -> Option<Vec<NodeId>>
         .collect()
 }
 
-/// NodeIds for `new`: matched anchors keep `old`'s ids, the rest are fresh.
-pub fn carry(old: Option<(&AnchorTree, &[NodeId])>, new: &AnchorTree, alloc: &mut IdAlloc) -> Vec<NodeId> {
-    match old {
-        Some((tree, ids)) => assign_ids(ids, &match_trees(tree, new), || alloc.alloc()),
-        None => (0..new.len()).map(|_| alloc.alloc()).collect(),
-    }
+/// One file of a change: old side (tree + ids) and new side, either absent.
+pub type FilePair<'a> = (Option<(&'a AnchorTree, &'a [NodeId])>, Option<&'a AnchorTree>);
+
+/// NodeIds for every new side of a change: matched anchors (also across
+/// files) keep their old ids, the rest are fresh. Empty for absent new sides.
+pub fn carry_change(pairs: &[FilePair], alloc: &mut IdAlloc) -> Vec<Vec<NodeId>> {
+    let trees: Vec<_> = pairs.iter().map(|(o, n)| (o.map(|x| x.0), *n)).collect();
+    let ids: Vec<&[NodeId]> = pairs.iter().map(|(o, _)| o.map(|x| x.1).unwrap_or(&[])).collect();
+    assign_change_ids(&ids, &match_change(&trees), || alloc.alloc())
 }
 
 /// Identity entries for `tree`, in document order.

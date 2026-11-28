@@ -1,7 +1,7 @@
 use crate::cst::{render_file, store_cst_anchors};
 use crate::error::{Error, Result};
 use crate::hash::Hash;
-use crate::identity::{attach, carry, entries, IdAlloc};
+use crate::identity::{attach, carry_change, entries, IdAlloc};
 use crate::object::{
     AnchorEntry, ChangeObject, EntryKind, FileIdentities, FileObject, IdentityObject, Object, TreeEntry,
     TreeObject,
@@ -213,25 +213,44 @@ impl Repo {
             None => (BTreeMap::new(), BTreeMap::new()),
         };
         let mut alloc = IdAlloc::new(change_id);
-        let mut out = Vec::new();
+        let mut out: Vec<FileIdentities> = Vec::new();
+        // Changed files go through the change-wide matcher together, so
+        // anchors moved between files keep their ids.
+        let mut changed: Vec<(String, Option<(AnchorTree, Vec<NodeId>)>, Option<&CstAnchors>)> = Vec::new();
         for (path, f) in files {
-            let Some((tree, objects)) = &f.cst else { continue };
+            let Some(cst) = &f.cst else { continue };
             let inherited = (parent_files.get(path) == Some(&f.hash))
                 .then(|| parent_ids.get(path))
                 .flatten()
-                .and_then(|e| attach(tree, e));
-            let ids = match inherited {
-                Some(ids) => ids,
-                None => {
-                    let old = match (parent, parent_ids.get(path)) {
-                        (Some(p), Some(e)) => self.stored_anchors(&p, path, e)?,
-                        _ => None,
-                    };
-                    carry(old.as_ref().map(|(t, i)| (t, i.as_slice())), tree, &mut alloc)
-                }
-            };
-            out.push(FileIdentities { path: path.clone(), anchors: entries(tree, &ids, objects) });
+                .and_then(|e| attach(&cst.0, e));
+            match inherited {
+                Some(ids) => out.push(FileIdentities { path: path.clone(), anchors: entries(&cst.0, &ids, &cst.1) }),
+                None => changed.push((path.clone(), None, Some(cst))),
+            }
         }
+        for path in parent_ids.keys() {
+            if !files.get(path).is_some_and(|f| f.cst.is_some()) {
+                changed.push((path.clone(), None, None));
+            }
+        }
+        if let Some(p) = parent {
+            for (path, old, _) in &mut changed {
+                if let Some(e) = parent_ids.get(path.as_str()) {
+                    *old = self.stored_anchors(&p, path, e)?;
+                }
+            }
+        }
+        let pairs: Vec<_> = changed
+            .iter()
+            .map(|(_, o, n)| (o.as_ref().map(|(t, i)| (t, i.as_slice())), n.map(|c| &c.0)))
+            .collect();
+        let new_ids = carry_change(&pairs, &mut alloc);
+        for ((path, _, new), ids) in changed.iter().zip(new_ids) {
+            if let Some((tree, objects)) = new {
+                out.push(FileIdentities { path: path.clone(), anchors: entries(tree, &ids, objects) });
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
         self.store.put(&Object::Identities(IdentityObject::Full { files: out }))
     }
 
@@ -305,8 +324,18 @@ impl Repo {
             Some(nf) => old_files.keys().chain(nf.keys()).cloned().collect(),
             None => old_files.keys().chain(new_bytes.keys()).cloned().collect(),
         };
+        struct Side {
+            bytes: Option<Vec<u8>>,
+            tree: Option<AnchorTree>,
+            ids: Option<Vec<NodeId>>,
+        }
+        let side = |path: &str, bytes: Option<Vec<u8>>, ids: &BTreeMap<String, Vec<AnchorEntry>>| {
+            let tree = bytes.as_ref().and_then(|b| parse_anchors(path, b));
+            let ids = tree.as_ref().and_then(|t| ids.get(path).and_then(|e| attach(t, e)));
+            Side { bytes, tree, ids }
+        };
         let mut alloc = IdAlloc::new([0xff; 16]);
-        let mut out = Vec::new();
+        let mut changed: Vec<(String, Side, Side)> = Vec::new();
         for path in paths {
             let old_hash = old_files.get(&path);
             if let (Some(nf), Some(oh)) = (&new_files, old_hash) {
@@ -326,31 +355,44 @@ impl Repo {
             if old == new {
                 continue;
             }
-            let status = match (&old, &new) {
+            let mut o = side(&path, old, &old_ids);
+            if o.tree.is_some() && o.ids.is_none() {
+                o.ids = Some((0..o.tree.as_ref().unwrap().len()).map(|_| alloc.alloc()).collect());
+            }
+            let n = side(&path, new, &new_ids);
+            changed.push((path, o, n));
+        }
+
+        // New sides without stored ids (working copy) are matched change-wide.
+        if changed.iter().any(|(_, _, n)| n.tree.is_some() && n.ids.is_none()) {
+            let pairs: Vec<_> = changed
+                .iter()
+                .map(|(_, o, n)| {
+                    (o.tree.as_ref().zip(o.ids.as_deref()), n.tree.as_ref().filter(|_| n.ids.is_none()))
+                })
+                .collect();
+            let carried = carry_change(&pairs, &mut alloc);
+            for ((_, _, n), ids) in changed.iter_mut().zip(carried) {
+                if n.tree.is_some() && n.ids.is_none() {
+                    n.ids = Some(ids);
+                }
+            }
+        }
+
+        let empty = AnchorTree::default();
+        let mut out = Vec::new();
+        for (path, o, n) in changed {
+            let status = match (&o.bytes, &n.bytes) {
                 (None, Some(_)) => FileStatus::Added,
                 (Some(_), None) => FileStatus::Deleted,
                 _ => FileStatus::Modified,
             };
-            let side = |bytes: &Option<Vec<u8>>, ids: &BTreeMap<String, Vec<AnchorEntry>>| {
-                let tree = bytes.as_ref().and_then(|b| parse_anchors(&path, b));
-                let ids = tree.as_ref().and_then(|t| ids.get(&path).and_then(|e| attach(t, e)));
-                (tree, ids)
-            };
-            let (old_tree, old_ids_v) = side(&old, &old_ids);
-            let (new_tree, new_ids_v) = side(&new, &new_ids);
-            let structural = old.is_none() || old_tree.is_some();
-            let structural = structural && (new.is_none() || new_tree.is_some());
-            let empty = AnchorTree::default();
-            let ot = old_tree.as_ref().unwrap_or(&empty);
-            let nt = new_tree.as_ref().unwrap_or(&empty);
-            let oi = match old_ids_v {
-                Some(ids) => ids,
-                None => (0..ot.len()).map(|_| alloc.alloc()).collect(),
-            };
-            let ni = match new_ids_v {
-                Some(ids) => ids,
-                None => carry(Some((ot, &oi)), nt, &mut alloc),
-            };
+            let structural =
+                (o.bytes.is_none() || o.tree.is_some()) && (n.bytes.is_none() || n.tree.is_some());
+            let ot = o.tree.as_ref().unwrap_or(&empty);
+            let nt = n.tree.as_ref().unwrap_or(&empty);
+            let oi = o.ids.unwrap_or_default();
+            let ni = n.ids.unwrap_or_default();
             let mut labels = HashMap::new();
             for (t, ids) in [(ot, &oi), (nt, &ni)] {
                 for (a, id) in t.anchors.iter().zip(ids.iter()) {
@@ -360,6 +402,7 @@ impl Repo {
             let edits = if structural { edits(ot, &oi, nt, &ni) } else { Vec::new() };
             out.push(FileDiff { path, status, structural, edits, labels });
         }
+        fold_cross_file_moves(&mut out);
         Ok(out)
     }
 
@@ -587,4 +630,32 @@ fn parse_anchors(path: &str, bytes: &[u8]) -> Option<AnchorTree> {
     let text = std::str::from_utf8(bytes).ok()?;
     let ast = parser::parse(text, lang).ok()?;
     ast.lossless.then(|| anchor_tree(&ast))
+}
+
+/// An anchor deleted from one file and inserted into another becomes a
+/// `Move` with `new_path` in the destination file.
+fn fold_cross_file_moves(files: &mut [FileDiff]) {
+    let mut deleted: HashMap<NodeId, usize> = HashMap::new();
+    for (i, f) in files.iter().enumerate() {
+        for e in &f.edits {
+            if let Edit::Delete { id } = e {
+                deleted.insert(*id, i);
+            }
+        }
+    }
+    let mut moved: BTreeSet<NodeId> = BTreeSet::new();
+    for i in 0..files.len() {
+        let path = files[i].path.clone();
+        for e in files[i].edits.iter_mut() {
+            if let Edit::Insert { id, parent, after } = *e {
+                if deleted.get(&id).is_some_and(|&src| src != i) {
+                    moved.insert(id);
+                    *e = Edit::Move { id, new_parent: parent, after, new_path: Some(path.clone()) };
+                }
+            }
+        }
+    }
+    for f in files.iter_mut() {
+        f.edits.retain(|e| !matches!(e, Edit::Delete { id } if moved.contains(id)));
+    }
 }

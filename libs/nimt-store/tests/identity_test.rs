@@ -91,3 +91,41 @@ fn opaque_files_diff_as_non_structural() {
     assert!(!diff[0].structural);
     assert!(diff[0].edits.is_empty());
 }
+
+const MOVER: &str = "function mover(p: number) {\n  const q = p + 1;\n  return q * 2;\n}\n";
+
+#[test]
+fn function_moved_between_files_keeps_id() {
+    let a1 = format!("function keep() {{ x(); }}\n{MOVER}");
+    let (d, repo) = repo_with(&[("a.ts", &a1), ("b.ts", "function other() { y(); }\n")]);
+    let c1 = repo.head().unwrap().unwrap();
+    let mover_id = repo.identities(&c1).unwrap()["a.ts"][2].id;
+    fs::write(d.path().join("a.ts"), "function keep() { x(); }\n").unwrap();
+    fs::write(d.path().join("b.ts"), format!("function other() {{ y(); }}\n{MOVER}")).unwrap();
+
+    // Working copy diff already sees the move.
+    let wc = repo.diff(&c1, None).unwrap();
+    let c2 = repo.commit("move", "t").unwrap();
+    let b_ids = &repo.identities(&c2).unwrap()["b.ts"];
+    assert_eq!(b_ids[2].id, mover_id);
+
+    for diff in [wc, repo.diff(&c1, Some(&c2)).unwrap()] {
+        let a = diff.iter().find(|f| f.path == "a.ts").unwrap();
+        assert!(a.edits.is_empty(), "{:?}", a.edits);
+        let b = diff.iter().find(|f| f.path == "b.ts").unwrap();
+        assert_eq!(
+            b.edits,
+            vec![Edit::Move { id: mover_id, new_parent: None, after: Some(b_ids[0].id), new_path: Some("b.ts".into()) }]
+        );
+    }
+}
+
+#[test]
+fn file_rename_keeps_ids() {
+    let (d, repo) = repo_with(&[("old.ts", MOVER)]);
+    let c1 = repo.head().unwrap().unwrap();
+    let before = ids_named(&repo, &c1, "old.ts");
+    fs::rename(d.path().join("old.ts"), d.path().join("new.ts")).unwrap();
+    let c2 = repo.commit("rename file", "t").unwrap();
+    assert_eq!(ids_named(&repo, &c2, "new.ts"), before);
+}

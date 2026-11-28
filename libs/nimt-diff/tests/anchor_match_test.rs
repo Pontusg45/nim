@@ -105,5 +105,106 @@ fn reorder_matches_exactly() {
         "function g() { b(); }\nfunction f() { a(); }\n",
     );
     assert_eq!(ids_b, vec![ids_a[2], ids_a[3], ids_a[0], ids_a[1]]);
-    assert!(e.iter().all(|x| matches!(x, Edit::Update { trivia_only: true, .. })), "{e:?}");
+    // One of the two moved relative to the other; its trivia change is folded in.
+    let moves: Vec<_> = e.iter().filter(|x| matches!(x, Edit::Move { .. })).collect();
+    assert_eq!(moves.len(), 1, "{e:?}");
+    assert!(e.iter().all(|x| matches!(x, Edit::Move { new_parent: None, .. } | Edit::Update { trivia_only: true, .. })), "{e:?}");
+}
+
+#[test]
+fn method_moved_between_classes() {
+    let (_, ids_a, tb, ids_b, e) = run(
+        "class A {
+  m(x) { const y = x * 2; return y + 1; }
+  k() {}
+}
+class B {
+  z() {}
+}
+",
+        "class A {
+  k() {}
+}
+class B {
+  z() {}
+  m(x) { const y = x * 2; return y + 1; }
+}
+",
+    );
+    // A, m, (2 stmts), k, B, z
+    let m_id = ids_a[1];
+    assert!(ids_b.contains(&m_id));
+    let n = ids_b.iter().position(|&i| i == m_id).unwrap();
+    assert_eq!(tb.anchors[tb.anchors[n].parent.unwrap()].name.as_deref(), Some("B"));
+    let b_id = ids_a[5];
+    let z_id = ids_a[6];
+    assert!(
+        e.contains(&Edit::Move { id: m_id, new_parent: Some(b_id), after: Some(z_id), new_path: None }),
+        "{e:?}"
+    );
+    assert!(!e.iter().any(|x| matches!(x, Edit::Insert { .. } | Edit::Delete { .. })), "{e:?}");
+}
+
+#[test]
+fn statement_moved_between_functions() {
+    let (_, ids_a, _, ids_b, e) = run(
+        "function f() { prepare(config, 42); a(); }
+function g() { b(); }
+",
+        "function f() { a(); }
+function g() { prepare(config, 42); b(); }
+",
+    );
+    let moved = ids_a[1];
+    assert_eq!(ids_b[3], moved);
+    assert!(e.iter().any(|x| matches!(x, Edit::Move { id, new_parent: Some(p), .. } if *id == moved && *p == ids_a[3])), "{e:?}");
+}
+
+#[test]
+fn error_region_gives_opaque_edit() {
+    let (_, ids_a, _, _, e) = run(
+        "function f() {
+  a();
+  g(;
+}
+",
+        "function f() {
+  a();
+  g(1;
+}
+",
+    );
+    let op = e.iter().find(|x| matches!(x, Edit::Opaque { .. })).unwrap_or_else(|| panic!("{e:?}"));
+    let Edit::Opaque { text_hunks, .. } = op else { unreachable!() };
+    assert_eq!(text_hunks.len(), 1);
+    assert!(text_hunks[0].new_text.contains("g(1;"), "{text_hunks:?}");
+    assert!(!e.iter().any(|x| matches!(x, Edit::Update { trivia_only: false, .. })), "{e:?} {ids_a:?}");
+}
+
+#[test]
+fn change_matching_finds_cross_file_moves() {
+    let a1 = tree("function keep() { x(); }
+function mover(p) { const q = p + 1; return q; }
+");
+    let b1 = tree("function other() { y(); }
+");
+    let a2 = tree("function keep() { x(); }
+");
+    let b2 = tree("function other() { y(); }
+function mover(p) { const q = p + 1; return q; }
+");
+    let cm = match_change(&[(Some(&a1), Some(&a2)), (Some(&b1), Some(&b2))]);
+    // mover is anchor 2 in a1 and anchor 2 in b2.
+    assert_eq!(cm.new_to_old[1][2].map(|x| (x.0, x.1)), Some((0, 2)));
+    // Its statements follow it.
+    assert_eq!(cm.new_to_old[1][3].map(|x| (x.0, x.1)), Some((0, 3)));
+    let ids_a1: Vec<NodeId> = (0..a1.len() as u64).map(NodeId).collect();
+    let ids_b1: Vec<NodeId> = (10..10 + b1.len() as u64).map(NodeId).collect();
+    let mut k = 100;
+    let ids = assign_change_ids(&[&ids_a1, &ids_b1], &cm, || {
+        k += 1;
+        NodeId(k)
+    });
+    assert_eq!(ids[1][2], ids_a1[2]);
+    assert!(ids.iter().flatten().all(|i| i.0 < 100), "nothing new: {ids:?}");
 }
