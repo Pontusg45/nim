@@ -1,4 +1,5 @@
 pub mod blame;
+pub mod bookmarks;
 pub mod timetravel;
 pub mod buffer;
 pub mod changes;

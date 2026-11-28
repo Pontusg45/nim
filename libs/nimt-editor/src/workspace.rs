@@ -1,5 +1,6 @@
 //! The window root: tabs of `EditorView`s plus the cmd-p file switcher.
 
+use crate::bookmarks::{self, BookmarkEntry, ConflictFile, OpError, OpReport};
 use crate::buffer::Buffer;
 use crate::theme;
 use crate::file_tree::{FileTree, OpenTreeFile};
@@ -28,7 +29,8 @@ actions!(
         OpenFile, CloseTab, NextTab, PrevTab, QuickOpen, SwitcherUp, SwitcherDown,
         SwitcherConfirm, SwitcherCancel, SwitcherBackspace, GotoLine, GotoSymbol,
         ToggleFileTree, FindInProject, SplitPane, FocusPane1, FocusPane2, FocusPane3,
-        MoveTabLeft, MoveTabRight
+        MoveTabLeft, MoveTabRight, BookmarkSwitcher, SwitcherMerge, SwitcherCreate,
+        NextConflict, PrevConflict
     ]
 );
 
@@ -146,6 +148,14 @@ enum SwitchMode {
     Line,
     /// Outline item byte offsets, parallel to `Switcher::labels`.
     Symbol(Vec<usize>),
+    /// Bookmarks (sorted); `Switcher::labels` holds their rows, `results` indexes both.
+    Bookmarks(Vec<BookmarkEntry>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BmOp {
+    Checkout,
+    Merge,
 }
 
 struct Switcher {
@@ -184,6 +194,13 @@ pub struct Workspace {
     search: Entity<ProjectSearch>,
     search_open: bool,
     repo_info: Option<RepoInfo>,
+    /// Outcome of the last bookmark operation, shown in the status bar for a while.
+    note: Option<String>,
+    note_task: Option<gpui::Task<()>>,
+    /// A checkout / merge is in flight.
+    busy: bool,
+    /// Files the last merge left conflicted (for "next conflict").
+    conflict_files: Vec<PathBuf>,
     last_saved: Option<String>,
     save_task: Option<gpui::Task<()>>,
     /// A quit is in progress: tabs removed by its prompts must not reach the session file.
@@ -235,6 +252,10 @@ impl Workspace {
             search,
             search_open: false,
             repo_info: None,
+            note: None,
+            note_task: None,
+            busy: false,
+            conflict_files: Vec::new(),
             last_saved: None,
             save_task: None,
             quitting: false,
@@ -884,9 +905,10 @@ impl Workspace {
 
     fn requery(&mut self) {
         if let Some(sw) = &mut self.switcher {
-            sw.results = match sw.mode {
+            sw.results = match &sw.mode {
                 SwitchMode::Files => rank(&sw.query, &self.files, MAX_RESULTS),
                 SwitchMode::Symbol(_) => rank_symbols(&sw.query, &sw.labels, MAX_RESULTS),
+                SwitchMode::Bookmarks(entries) => bookmarks::filter(&sw.query, entries, MAX_RESULTS),
                 SwitchMode::Line => Vec::new(),
             };
             sw.selected = 0;
@@ -923,13 +945,18 @@ impl Workspace {
     fn switcher_cancel(&mut self, _: &SwitcherCancel, _: &mut Window, cx: &mut Context<Self>) {
         self.close_switcher(cx);
     }
-    fn switcher_confirm(&mut self, _: &SwitcherConfirm, _: &mut Window, cx: &mut Context<Self>) {
+    fn switcher_confirm(&mut self, _: &SwitcherConfirm, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sw) = self.switcher.as_ref() else { return };
         let pick = sw.results.get(sw.selected).copied();
+        if let SwitchMode::Bookmarks(_) = sw.mode {
+            self.bookmark_pick(BmOp::Checkout, window, cx);
+            return;
+        }
         let target = match &sw.mode {
             SwitchMode::Files => pick.map(|i| Target::File(self.files[i].clone())),
             SwitchMode::Symbol(offsets) => pick.map(|i| Target::Offset(offsets[i])),
             SwitchMode::Line => parse_line_col(&sw.query).map(|(l, c)| Target::Line(l, c)),
+            SwitchMode::Bookmarks(_) => None,
         };
         self.close_switcher(cx);
         match target {
@@ -942,6 +969,299 @@ impl Workspace {
             Some(Target::Line(l, c)) => self.with_active(cx, |v, cx| v.goto_line_col(l, c, cx)),
             None => {}
         }
+    }
+
+    // ---- bookmarks and merge ----
+
+    fn set_note(&mut self, note: String, cx: &mut Context<Self>) {
+        self.note = Some(note);
+        self.note_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(12)).await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.note = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn bookmark_switcher(&mut self, _: &BookmarkSwitcher, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_bookmarks(window, cx);
+    }
+
+    /// Open the switcher in bookmark mode; the list loads on the background executor.
+    fn open_bookmarks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        self.note = None;
+        self.switcher = Some(Switcher {
+            mode: SwitchMode::Bookmarks(Vec::new()),
+            query: String::new(),
+            selected: 0,
+            results: Vec::new(),
+            labels: Vec::new(),
+        });
+        self.search_open = false;
+        window.focus(&self.switcher_focus);
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { bookmarks::list(&root) }).await;
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(entries) => {
+                    if let Some(sw) = ws.switcher.as_mut() {
+                        if matches!(sw.mode, SwitchMode::Bookmarks(_)) {
+                            sw.labels = entries.iter().map(|e| e.label()).collect();
+                            sw.mode = SwitchMode::Bookmarks(entries);
+                            ws.requery();
+                        }
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    ws.switcher = None;
+                    ws.set_note(e.message().to_string(), cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn switcher_merge(&mut self, _: &SwitcherMerge, window: &mut Window, cx: &mut Context<Self>) {
+        self.bookmark_pick(BmOp::Merge, window, cx);
+    }
+
+    /// The highlighted bookmark's name, in bookmark mode.
+    fn picked_bookmark(&self) -> Option<String> {
+        let sw = self.switcher.as_ref()?;
+        let SwitchMode::Bookmarks(entries) = &sw.mode else { return None };
+        sw.results.get(sw.selected).map(|&i| entries[i].name.clone())
+    }
+
+    fn bookmark_pick(&mut self, op: BmOp, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.picked_bookmark() else { return };
+        self.close_switcher(cx);
+        self.run_op(op, name, window, cx);
+    }
+
+    /// Alt-enter: create the typed name as a bookmark at HEAD.
+    fn switcher_create(&mut self, _: &SwitcherCreate, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(sw) = self.switcher.as_ref() else { return };
+        let SwitchMode::Bookmarks(entries) = &sw.mode else { return };
+        if !bookmarks::can_create(&sw.query, entries) {
+            return;
+        }
+        let name = sw.query.trim().to_string();
+        let Some(root) = self.root.clone() else { return };
+        self.close_switcher(cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { bookmarks::create_at_head(&root, &name) }).await;
+            let _ = this.update(cx, |ws, cx| {
+                match res {
+                    Ok(note) => ws.set_note(note, cx),
+                    Err(e) => ws.set_note(e.message().to_string(), cx),
+                }
+                ws.refresh_repo(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn first_dirty(&self, cx: &App) -> Option<Entity<EditorView>> {
+        self.all_views().into_iter().find(|v| {
+            let v = v.read(cx);
+            v.is_dirty() && !v.is_read_only()
+        })
+    }
+
+    /// Check out or merge bookmark `name`: save-all prompt when tabs have
+    /// unsaved edits, the repo operation on the background executor, then
+    /// `finish_op`.
+    fn run_op(&mut self, op: BmOp, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.note = None;
+        let dirty = self.first_dirty(cx).is_some();
+        let verb = if op == BmOp::Merge { "merging" } else { "checking out" };
+        let prompt = dirty.then(|| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                &format!("Save all unsaved files before {verb} {name}?"),
+                Some("Unsaved edits would be lost or block the operation."),
+                &["Save all and continue", "Cancel"],
+                cx,
+            )
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(rx) = prompt {
+                if rx.await.ok() != Some(0) {
+                    let _ = this.update(cx, |ws, cx| ws.busy = false);
+                    return;
+                }
+                loop {
+                    let Ok(Some(view)) = this.update(cx, |ws, cx| ws.first_dirty(cx)) else { break };
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    let sent = view.update_in(cx, |v, window, cx| {
+                        v.save_formatted(window, cx, move |_, ok, _, _| {
+                            let _ = tx.send(ok);
+                        })
+                    });
+                    if sent.is_err() || rx.await != Ok(true) {
+                        let _ = this.update(cx, |ws, cx| {
+                            ws.busy = false;
+                            ws.set_note(format!("Save failed \u{2014} {verb} cancelled"), cx);
+                        });
+                        return;
+                    }
+                }
+            }
+            let n = name.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    match op {
+                        BmOp::Checkout => bookmarks::checkout(&root, &n),
+                        BmOp::Merge => bookmarks::merge_into_head(&root, &n),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.busy = false;
+                ws.finish_op(res, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_op(&mut self, res: Result<OpReport, OpError>, window: &mut Window, cx: &mut Context<Self>) {
+        match res {
+            Ok(report) => {
+                if report.changed {
+                    self.reload_everything(cx);
+                }
+                self.conflict_files = report.conflicted.clone();
+                self.show_conflicts(&report.conflicted, cx);
+                self.set_note(report.note, cx);
+                self.refresh_repo(cx);
+            }
+            Err(OpError::Dirty(msg)) => {
+                self.set_note(msg.clone(), cx);
+                let rx = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    &msg,
+                    Some("Commit or discard the saved changes (Changes panel, right), then try again."),
+                    &["Open Changes panel", "Close"],
+                    cx,
+                );
+                cx.spawn_in(window, async move |this, cx| {
+                    if rx.await.ok() == Some(0) {
+                        let _ = this.update_in(cx, |ws, window, cx| {
+                            ws.changes.read(cx).focus_commit(window);
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(OpError::Other(msg)) => self.set_note(msg, cx),
+        }
+    }
+
+    /// The working copy changed under us: reload every open file, and
+    /// refresh blame / HEAD caches, the Changes panel and the file tree.
+    fn reload_everything(&mut self, cx: &mut Context<Self>) {
+        for v in self.all_views() {
+            if !v.read(cx).is_read_only() {
+                v.update(cx, |v, cx| v.reload_from_disk(cx));
+            }
+        }
+        self.after_commit(cx);
+        self.tree.update(cx, |t, cx| t.refresh(cx));
+    }
+
+    /// Open the conflicted files as tabs and focus the first conflict.
+    fn show_conflicts(&mut self, files: &[PathBuf], cx: &mut Context<Self>) {
+        let Some(first) = files.first() else { return };
+        for f in files.iter().skip(1) {
+            self.open_path(f, cx);
+        }
+        self.open_conflict_at(first, None, cx);
+    }
+
+    /// Show `path` in a tab (an existing one in any pane, else a new one in
+    /// the focused pane) and put the cursor at `offset`, or at its first conflict.
+    fn open_conflict_at(&mut self, path: &Path, offset: Option<usize>, cx: &mut Context<Self>) {
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let found = self.panes.iter().enumerate().find_map(|(pi, p)| {
+            p.tabs.iter().position(|t| t.path == key && !t.view_is_revision()).map(|ix| (pi, ix))
+        });
+        match found {
+            Some((pi, ix)) => {
+                self.focus_pane(pi, cx);
+                self.activate(ix, cx);
+            }
+            None => self.open_path(path, cx),
+        }
+        self.with_active(cx, |v, cx| {
+            let off = offset.or_else(|| v.conflict_offsets(cx).first().copied());
+            if let Some(off) = off {
+                v.goto_offset(off, cx);
+            }
+        });
+    }
+
+    /// Conflicted files in walk order: open tabs (pane, tab order) holding
+    /// conflict blocks, then the last merge's other conflicted files that
+    /// still carry markers.
+    fn conflict_walk(&self, cx: &App) -> Vec<ConflictFile> {
+        let mut out: Vec<ConflictFile> = Vec::new();
+        for t in self.panes.iter().flat_map(|p| p.tabs.iter()) {
+            if t.view_is_revision() || out.iter().any(|f| f.path == t.path) {
+                continue;
+            }
+            let offs = t.view.read(cx).conflict_offsets(cx);
+            if !offs.is_empty() {
+                out.push(ConflictFile { path: t.path.clone(), offsets: Some(offs) });
+            }
+        }
+        let open: Vec<PathBuf> = self.panes.iter().flat_map(|p| p.tabs.iter().map(|t| t.path.clone())).collect();
+        for f in &self.conflict_files {
+            let key = f.canonicalize().unwrap_or_else(|_| f.clone());
+            if open.contains(&key) || out.iter().any(|o| o.path == key) {
+                continue;
+            }
+            let marked = std::fs::read_to_string(&key)
+                .map(|t| !crate::conflicts::conflict_blocks(&t).is_empty())
+                .unwrap_or(false);
+            if marked {
+                out.push(ConflictFile { path: key, offsets: None });
+            }
+        }
+        out
+    }
+
+    fn step_conflict(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let files = self.conflict_walk(cx);
+        let from = self.pane().tabs.get(self.pane().active).and_then(|t| {
+            let i = files.iter().position(|f| f.path == t.path)?;
+            Some((i, t.view.read(cx).cursor()))
+        });
+        match bookmarks::next_stop(&files, from, forward) {
+            Some((i, off)) => {
+                let path = files[i].path.clone();
+                let at = files[i].offsets.is_some().then_some(off);
+                self.open_conflict_at(&path, at, cx);
+            }
+            None => self.set_note("No conflicts".to_string(), cx),
+        }
+    }
+
+    fn next_conflict(&mut self, _: &NextConflict, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_conflict(true, cx);
+    }
+
+    fn prev_conflict(&mut self, _: &PrevConflict, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_conflict(false, cx);
     }
 
     fn with_active(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut EditorView, &mut Context<EditorView>)) {
@@ -966,6 +1286,18 @@ impl Workspace {
             SwitchMode::Files => "Go to file...".to_string(),
             SwitchMode::Symbol(_) => "Go to symbol...".to_string(),
             SwitchMode::Line => format!("Go to line (1-{line_count}, LINE:COL)..."),
+            SwitchMode::Bookmarks(_) => "Bookmarks: filter, or type a new name...".to_string(),
+        };
+        let footer = match &sw.mode {
+            SwitchMode::Bookmarks(entries) => {
+                let create = if bookmarks::can_create(&sw.query, entries) {
+                    format!("alt-enter create '{}'", sw.query.trim())
+                } else {
+                    "alt-enter create (type a new name)".to_string()
+                };
+                Some(format!("enter check out \u{b7} cmd-enter merge into HEAD \u{b7} {create}"))
+            }
+            _ => None,
         };
         let query = if sw.query.is_empty() {
             SharedString::from(hint)
@@ -1000,7 +1332,17 @@ impl Workspace {
                             .text_color(if sw.query.is_empty() { rgb(theme::p().dim) } else { rgb(theme::p().fg) })
                             .child(query),
                     )
-                    .children(rows),
+                    .children(rows)
+                    .children(footer.map(|f| {
+                        div()
+                            .px_3()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(rgb(theme::p().border))
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::p().dim))
+                            .child(SharedString::from(f))
+                    })),
             )
     }
 }
@@ -1162,7 +1504,17 @@ impl Render for Workspace {
                 .child(item(st.language.to_string()))
                 .child(item(st.indent))
                 .children(st.note.clone().map(|n| div().text_color(rgb(theme::p().red)).child(SharedString::from(n))))
-                .children(self.repo_info.as_ref().map(|r| item(r.text())))
+                                .children(self.repo_info.as_ref().map(|r| {
+                    div()
+                        .flex_none()
+                        .hover(|s| s.text_color(rgb(theme::p().fg)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ws, _, window, cx| ws.open_bookmarks(window, cx)),
+                        )
+                        .child(SharedString::from(r.text()))
+                }))
+                .children(self.note.clone().map(|n| div().flex_none().text_color(rgb(theme::p().yellow)).child(SharedString::from(n))))
                 .children(conflicts)
         });
 
@@ -1184,6 +1536,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::focus_pane_3))
             .on_action(cx.listener(Self::move_tab_left))
             .on_action(cx.listener(Self::move_tab_right))
+            .on_action(cx.listener(Self::bookmark_switcher))
+            .on_action(cx.listener(Self::switcher_merge))
+            .on_action(cx.listener(Self::switcher_create))
+            .on_action(cx.listener(Self::next_conflict))
+            .on_action(cx.listener(Self::prev_conflict))
             .on_action(cx.listener(Self::switcher_up))
             .on_action(cx.listener(Self::switcher_down))
             .on_action(cx.listener(Self::switcher_confirm))

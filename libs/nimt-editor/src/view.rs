@@ -1474,7 +1474,7 @@ impl EditorView {
     /// is applied only if the buffer is unchanged meanwhile; otherwise the
     /// buffer is saved as is and the status bar says so. Any formatter
     /// failure keeps the text and goes to the status bar.
-    fn save_formatted(
+    pub fn save_formatted(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1861,6 +1861,11 @@ impl EditorView {
 
     pub fn outline_items(&self, cx: &App) -> Vec<crate::outline::OutlineItem> {
         self.outline.read(cx).items().to_vec()
+    }
+
+    /// Start offsets of the conflict blocks in the buffer, in order.
+    pub fn conflict_offsets(&self, cx: &App) -> Vec<usize> {
+        self.conflicts.read(cx).blocks().iter().map(|b| b.range.start).collect()
     }
 
     pub fn status(&self, cx: &App) -> ViewStatus {

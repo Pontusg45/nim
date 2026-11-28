@@ -90,6 +90,10 @@ impl ChangesPanel {
         }));
     }
 
+    pub fn focus_commit(&self, window: &mut Window) {
+        window.focus(&self.focus);
+    }
+
     pub fn set_unsaved(&mut self, n: usize, cx: &mut Context<Self>) {
         if n != self.unsaved {
             self.unsaved = n;
