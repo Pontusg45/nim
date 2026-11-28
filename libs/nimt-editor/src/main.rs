@@ -90,6 +90,9 @@ fn main() {
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("alt-up", ExpandSelection, None),
             KeyBinding::new("alt-down", ShrinkSelection, None),
+            KeyBinding::new("alt-shift-up", MoveNodeUp, None),
+            KeyBinding::new("alt-shift-down", MoveNodeDown, None),
+            KeyBinding::new("cmd-shift-k", DeleteNode, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 

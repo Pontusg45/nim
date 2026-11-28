@@ -65,3 +65,12 @@ enum Locate { Name(String), Content([u8; 32]) }
 - Slice 3 done: `select::{expand, SelectionStack}` (lib, tested) on the
   incremental tree; `alt-up` / `alt-down` (`ExpandSelection` /
   `ShrinkSelection`). Key handling in the app not checked (no keystrokes).
+- Slice 4 done: `commands::{move_anchor, delete_anchor}` (lib, tested; TS and
+  Rust). `nimt_store::intent` (`.nimt/intents`, bincode `IntentLog`; cleared by
+  commit, checkout, fast-forward). `Locate::Shape(u64)` replaces the planned
+  `Content([u8; 32])`: a move changes the anchor's leading whitespace, so its
+  content hash changes but its shape does not. Commit pins each intent's single
+  matching anchor to its HEAD id (`identity::apply_pins`, after the matcher;
+  an anchor that held the id gets a fresh one). Editor: `alt-shift-up/down`
+  move, `cmd-shift-k` delete; the History source records the intent.
+  Deleting an inline anchor (object property) leaves its separator.

@@ -1,7 +1,7 @@
 //! History of the anchor under the cursor, from the repo's stored edits.
 
 use nimt_diff::anchor::{Edit, NodeId};
-use nimt_store::{working_anchors_from, FileAnchors, HistoryOptions, Repo};
+use nimt_store::{working_anchors_from, FileAnchors, HistoryOptions, Intent, Locate, Repo};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -79,6 +79,26 @@ impl HistorySource {
     pub fn invalidate(&mut self) {
         self.cache.clear();
         self.head = None;
+    }
+
+    /// Record an editor intent for the anchor of `kind` starting at
+    /// `offset` in `text` (the text before the command). Returns false when
+    /// it has no id at HEAD (new anchor) or cannot be found.
+    pub fn record_intent(&mut self, text: &str, offset: usize, kind: &str, locate: Locate) -> bool {
+        self.set_text(text);
+        let Some((fa, committed)) = &self.anchors else { return false };
+        let Some(a) = fa.anchors.iter().find(|a| a.span.0 as usize == offset && a.kind == kind) else { return false };
+        if !committed.contains(&a.id) {
+            return false;
+        }
+        let intent = Intent { path: self.rel.clone(), id: a.id, kind: kind.to_string(), locate };
+        match self.repo.record_intent(intent) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("nimt-editor: could not record intent: {e}");
+                false
+            }
+        }
     }
 
     /// History of the innermost anchor at byte `offset`.

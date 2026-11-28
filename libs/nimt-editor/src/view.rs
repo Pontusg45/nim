@@ -9,6 +9,7 @@ use crate::conflicts::{conflict_blocks, resolution};
 use nimt_core::incremental::IncrementalParser;
 use std::time::Duration;
 use crate::select::SelectionStack;
+use crate::commands::{delete_anchor, move_anchor, CommandEdit, Direction};
 use crate::panels::{ConflictPanel, HistoryPanel, JumpTo, OutlinePanel, Resolve};
 use nimt_core::Language;
 use crate::buffer::Buffer;
@@ -22,7 +23,7 @@ actions!(
     [
         Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown, Home, End,
         Backspace, Delete, Enter, Tab, SelectAll, Copy, Cut, Paste, Undo, Redo, Save, Quit,
-        ExpandSelection, ShrinkSelection,
+        ExpandSelection, ShrinkSelection, MoveNodeUp, MoveNodeDown, DeleteNode,
     ]
 );
 
@@ -289,6 +290,43 @@ impl EditorView {
         if let Some(r) = self.sel_stack.shrink(self.selection()) {
             self.set_selection(r, cx);
         }
+    }
+
+    /// Apply a structural command as one undo step and record its intent.
+    fn apply_command(&mut self, cmd: Option<CommandEdit>, cx: &mut Context<Self>) {
+        let Some(e) = cmd else { return };
+        if let Some((off, kind, locate)) = e.intent.clone() {
+            let text = self.buffer.text();
+            let recorded = self.history.update(cx, |p, _| p.record_intent(&text, off, &kind, locate));
+            if std::env::var_os("NIMT_EDITOR_TRACE").is_some() {
+                eprintln!("command: {kind} at {off}, intent recorded: {recorded}");
+            }
+        }
+        self.buffer.break_undo_group();
+        self.edit(e.range, &e.text, cx);
+        self.buffer.break_undo_group();
+        self.cursor = e.cursor.min(self.buffer.len());
+        self.anchor = self.cursor;
+        self.cursor_moved(cx);
+        cx.notify();
+    }
+
+    fn move_node_up(&mut self, _: &MoveNodeUp, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        let cmd = move_anchor(&self.buffer.text(), lang, self.cursor, Direction::Up);
+        self.apply_command(cmd, cx);
+    }
+
+    fn move_node_down(&mut self, _: &MoveNodeDown, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        let cmd = move_anchor(&self.buffer.text(), lang, self.cursor, Direction::Down);
+        self.apply_command(cmd, cx);
+    }
+
+    fn delete_node(&mut self, _: &DeleteNode, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        let cmd = delete_anchor(&self.buffer.text(), lang, self.cursor);
+        self.apply_command(cmd, cx);
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
@@ -735,6 +773,9 @@ impl Render for EditorView {
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::move_node_up))
+            .on_action(cx.listener(Self::move_node_down))
+            .on_action(cx.listener(Self::delete_node))
             .on_action(cx.listener(Self::expand_selection))
             .on_action(cx.listener(Self::shrink_selection))
             .on_action(cx.listener(Self::left))
