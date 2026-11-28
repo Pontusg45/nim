@@ -19,6 +19,7 @@ pub fn command() -> Command {
                 .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR or \"unknown\")")),
         )
         .subcommand(Command::new("log").about("Show changes, newest first"))
+        .subcommand(Command::new("gc").about("Repack all objects into one pack file"))
         .subcommand(Command::new("status").about("Show changed files and unresolved conflicts in the working copy"))
         .subcommand(
             Command::new("diff")
@@ -127,6 +128,12 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                 }
                 println!("{}{deco} {} {}", h.short(), c.author, first_line(&c.message));
             }
+        }
+        Some(("gc", _)) => {
+            let repo = Repo::open(&cwd)?;
+            let n = repo.store().gc()?;
+            let st = repo.store().stats()?;
+            println!("Packed {n} object(s) into {} pack(s), {} bytes", st.packs, st.pack_bytes);
         }
         Some(("status", _)) => {
             let repo = Repo::open(&cwd)?;

@@ -18,4 +18,4 @@ pub use intent::{Intent, Locate};
 pub use merge::MergeOutcome;
 pub use object::*;
 pub use repo::{AnchorLabel, FileDiff, FileStatus, Repo};
-pub use store::Store;
+pub use store::{Store, StoreStats};

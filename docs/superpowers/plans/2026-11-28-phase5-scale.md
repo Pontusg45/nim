@@ -1,0 +1,53 @@
+# Phase 5: Scale — plan (2026-11-28)
+
+Spec: `docs/superpowers/specs/2026-11-16-editor-and-ast-vcs-design.md` §3.1, §3.3, §6, §9.
+Branch: `t3/scale-phase-5`. Data model approved 2026-11-28. Benchmark repo:
+`~/projects/vpg-platform` (8790 commits, 578 merges, 11.4k files, mostly TS/TSX, `.git` 3.4 GB).
+
+## Data model
+
+- `.nimt/packs/pack-<blake3>.pack`: zstd-compressed objects back to back;
+  `.idx`: `(hash, offset, len)` sorted by hash. Each commit / merge / imported
+  git commit writes its new objects as one batch → one pack + idx, one fsync
+  each, before HEAD moves. `Store::get`: open batch → loose → packs (indexes
+  loaded at open). `nimt vcs gc` folds packs + loose objects into one pack.
+  Object encoding unchanged; `.nimt/format` 3 (2 still readable).
+- `Repo::commit_files(parents, files, author, timestamp, message)`: commit
+  in-memory files (shares store_file / store_dir / store_identities).
+  Unchanged files (same object hash as the parent) copy the parent's identity
+  entries without parsing.
+- `.nimt/git-import`: git commit oid → change hash (incremental import).
+  Imported merges: unmatched anchors get a second pass against parent 2.
+
+## Tasks
+
+### Slice 1 — packs per commit (thin slice)
+1. `pack` module: write pack + idx, read via index; `Store` batch API.
+2. commit / merge / checkout paths use a batch; format 3.
+3. `nimt vcs gc`; tests: commit → read back → gc → read back; format-2 repo still opens.
+
+### Slice 2 — commit_files + unchanged-file shortcut
+4. `Repo::commit_files`; `store_identities` skips parsing unchanged files.
+
+### Slice 3 — git import
+5. `nimt vcs import <git-repo> [--branch B]… [--max-count N]` (nimt-cli, git2):
+   oldest first, parents mapped, bookmarks per branch, `.nimt/git-import` map.
+6. Merges: second matching pass against parent 2.
+7. Test: import → export gives identical git tree oids; re-import adds nothing.
+
+### Slice 4 — stats + benchmarks
+8. `nimt vcs stats` (objects, loose/packed bytes, identity full/delta bytes,
+   edits bytes, last import's commit timings).
+9. Benchmark on vpg-platform (prefix, then full if feasible) vs git; tune
+   `CHECKPOINT_INTERVAL`.
+
+### Slice 5 — docs
+10. Spec §10 "Phase 5 as built" with the numbers, README.
+
+## Status
+- Slice 1 done: `Store` batches (`begin`/`finish`/`abort`/`batch`) write one
+  pack + idx per commit (2 fsyncs instead of one per object); loose objects
+  are still read and written outside a batch. Packs indexed in memory at
+  open; `pread` reads. `Store::gc` repacks loose + packs into one (no
+  pruning); `nimt vcs gc`. Format 3; format 2 opens. Tiny-file commit, release
+  build, including process start: 24 ms median (was ~35 ms).

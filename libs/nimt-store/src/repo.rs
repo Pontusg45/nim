@@ -19,7 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const DIR: &str = ".nimt";
 /// Store layout version, kept in `.nimt/format`.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
+/// Oldest store layout this version still reads (loose objects only).
+pub const MIN_FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -91,7 +93,8 @@ impl Repo {
             let nimt = dir.join(DIR);
             if nimt.is_dir() {
                 let found = fs::read_to_string(nimt.join("format")).unwrap_or_default();
-                if found.trim() != FORMAT_VERSION.to_string() {
+                let ok = found.trim().parse::<u32>().is_ok_and(|v| (MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&v));
+                if !ok {
                     let found = if found.trim().is_empty() { "1".to_string() } else { found.trim().to_string() };
                     return Err(Error::UnsupportedFormat { found, expected: FORMAT_VERSION });
                 }
@@ -169,6 +172,15 @@ impl Repo {
     }
 
     pub fn commit(&self, message: &str, author: &str) -> Result<Hash> {
+        self.store.begin();
+        let r = self.commit_inner(message, author);
+        if r.is_err() {
+            self.store.abort();
+        }
+        r
+    }
+
+    fn commit_inner(&self, message: &str, author: &str) -> Result<Hash> {
         let head = self.head()?;
         let carried = match head {
             Some(h) => self.conflicted_files(&h)?,
@@ -216,6 +228,8 @@ impl Repo {
             edits,
         };
         let h = self.store.put(&Object::Change(change))?;
+        // Objects reach disk (one pack, fsynced) before HEAD points at them.
+        self.store.finish()?;
         self.advance_head(&h)?;
         self.clear_intents()?;
         Ok(h)
