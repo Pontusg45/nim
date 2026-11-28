@@ -163,3 +163,17 @@ fn line_owners_per_statement() {
     assert_eq!(name(5), f, "closing brace is f's own token");
     assert_eq!(name(6), name(7), "multi-line template string");
 }
+
+#[test]
+fn own_items_render_the_source() {
+    use nimt_core::anchor::render_anchor_tree;
+    for src in [
+        "",
+        "\n\n",
+        "// header\nimport x from 'y';\n\nfunction f(a) {\n  if (a) { return 1; }\n  return 2;\n}\n\nclass A { m() { g(); } }\n// tail\n",
+        "export const x = 1;\nlet y = { a: 1, b: 2 };\n  \n",
+        "function f() { g(; }\n",
+    ] {
+        assert_eq!(render_anchor_tree(&tree(src)), src, "{src:?}");
+    }
+}

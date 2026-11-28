@@ -4,12 +4,12 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
 use nimt_diff::anchor::{Edit, NodeId};
-use nimt_store::{FileDiff, FileStatus, Hash, HistoryOptions, Repo};
+use nimt_store::{FileDiff, FileStatus, Hash, HistoryOptions, MergeOutcome, Repo};
 use std::collections::HashMap;
 
 pub fn command() -> Command {
     Command::new("vcs")
-        .about("Version control: init, commit, log, cat, diff, blame, history")
+        .about("Version control: init, commit, log, cat, diff, blame, history, bookmark, checkout, merge")
         .subcommand_required(true)
         .subcommand(Command::new("init").about("Create an empty nimt repository in the current directory"))
         .subcommand(
@@ -51,6 +51,32 @@ pub fn command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("bookmark")
+                .about("List bookmarks, or create/move/delete one")
+                .arg(Arg::new("name").help("Bookmark name (omit to list)"))
+                .arg(Arg::new("rev").long("rev").help("Revision to point at (default: HEAD)"))
+                .arg(
+                    Arg::new("delete")
+                        .short('d')
+                        .long("delete")
+                        .action(clap::ArgAction::SetTrue)
+                        .requires("name")
+                        .help("Delete the bookmark"),
+                ),
+        )
+        .subcommand(
+            Command::new("checkout")
+                .about("Replace the working copy with a revision; a bookmark becomes the active one")
+                .arg(Arg::new("rev").required(true).help("Revision or bookmark")),
+        )
+        .subcommand(
+            Command::new("merge")
+                .about("Merge a revision into HEAD (three-way, per anchor and token)")
+                .arg(Arg::new("rev").required(true).help("Revision or bookmark to merge"))
+                .arg(Arg::new("message").short('m').long("message").help("Merge message (default: \"Merge <rev>\")"))
+                .arg(Arg::new("author").long("author").help("Author name (default: $NIMT_AUTHOR or \"unknown\")")),
+        )
+        .subcommand(
             Command::new("cat")
                 .about("Print a file as of a revision")
                 .arg(Arg::new("path").required(true).help("File path relative to the current directory"))
@@ -68,18 +94,64 @@ pub fn run(m: &ArgMatches) -> Result<()> {
         Some(("commit", sub)) => {
             let repo = Repo::open(&cwd)?;
             let msg = sub.get_one::<String>("message").unwrap();
-            let author = sub
-                .get_one::<String>("author")
-                .cloned()
-                .or_else(|| std::env::var("NIMT_AUTHOR").ok().filter(|s| !s.is_empty()))
-                .unwrap_or_else(|| "unknown".to_string());
-            let h = repo.commit(msg, &author)?;
+            let h = repo.commit(msg, &author(sub))?;
             println!("[{}] {}", h.short(), first_line(msg));
         }
         Some(("log", _)) => {
             let repo = Repo::open(&cwd)?;
+            let mut marks: HashMap<Hash, Vec<String>> = HashMap::new();
+            for (name, h) in repo.bookmarks()? {
+                marks.entry(h).or_default().push(name);
+            }
             for (h, c) in repo.log()? {
-                println!("{} {} {}", h.short(), c.author, first_line(&c.message));
+                let mut deco = String::new();
+                if let Some(names) = marks.get(&h) {
+                    deco.push_str(&format!(" [{}]", names.join(", ")));
+                }
+                if c.parents.len() > 1 {
+                    let others: Vec<String> = c.parents[1..].iter().map(|p| p.short()).collect();
+                    deco.push_str(&format!(" (merge {})", others.join(" ")));
+                }
+                println!("{}{deco} {} {}", h.short(), c.author, first_line(&c.message));
+            }
+        }
+        Some(("bookmark", sub)) => {
+            let repo = Repo::open(&cwd)?;
+            match sub.get_one::<String>("name") {
+                None => {
+                    let active = repo.active_bookmark()?;
+                    for (name, h) in repo.bookmarks()? {
+                        let mark = if active.as_deref() == Some(name.as_str()) { '*' } else { ' ' };
+                        println!("{mark} {name} {}", h.short());
+                    }
+                }
+                Some(name) if sub.get_flag("delete") => {
+                    repo.delete_bookmark(name)?;
+                    println!("Deleted bookmark {name}");
+                }
+                Some(name) => {
+                    let rev = repo.resolve(sub.get_one::<String>("rev").map(String::as_str).unwrap_or("HEAD"))?;
+                    repo.set_bookmark(name, &rev)?;
+                    println!("{name} -> {}", rev.short());
+                }
+            }
+        }
+        Some(("checkout", sub)) => {
+            let repo = Repo::open(&cwd)?;
+            let rev = sub.get_one::<String>("rev").unwrap();
+            let h = repo.checkout(rev)?;
+            let msg = repo.change(&h)?.message;
+            println!("Now at {} {}", h.short(), first_line(&msg));
+        }
+        Some(("merge", sub)) => {
+            let repo = Repo::open(&cwd)?;
+            let rev = sub.get_one::<String>("rev").unwrap();
+            let theirs = repo.resolve(rev)?;
+            let msg = sub.get_one::<String>("message").cloned().unwrap_or_else(|| format!("Merge {rev}"));
+            match repo.merge(&theirs, &msg, &author(sub))? {
+                MergeOutcome::UpToDate => println!("Already up to date"),
+                MergeOutcome::FastForward(h) => println!("Fast-forward to {}", h.short()),
+                MergeOutcome::Merged(h) => println!("[{}] {}", h.short(), first_line(&msg)),
             }
         }
         Some(("diff", sub)) => {
@@ -179,6 +251,13 @@ pub fn run(m: &ArgMatches) -> Result<()> {
         _ => unreachable!("subcommand_required"),
     }
     Ok(())
+}
+
+fn author(sub: &ArgMatches) -> String {
+    sub.get_one::<String>("author")
+        .cloned()
+        .or_else(|| std::env::var("NIMT_AUTHOR").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn first_line(s: &str) -> &str {

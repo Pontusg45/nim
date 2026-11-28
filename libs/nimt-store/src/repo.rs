@@ -31,9 +31,9 @@ pub struct Repo {
 type CstAnchors = (AnchorTree, HashMap<u32, Hash>);
 
 /// One working-copy file after snapshotting.
-struct SnapFile {
-    hash: Hash,
-    cst: Option<CstAnchors>,
+pub(crate) struct SnapFile {
+    pub(crate) hash: Hash,
+    pub(crate) cst: Option<CstAnchors>,
 }
 
 /// How a file changed between two versions.
@@ -176,6 +176,22 @@ impl Repo {
                 return Err(Error::NothingToCommit);
             }
         }
+        self.commit_snapshot(head.into_iter().collect(), root_tree, &files, &HashMap::new(), message, author)
+    }
+
+    /// Write a change for a snapshot. `preassigned` gives the anchor ids of
+    /// files whose ids are already known (merge results); others are matched
+    /// against the first parent.
+    pub(crate) fn commit_snapshot(
+        &self,
+        parents: Vec<Hash>,
+        root_tree: Hash,
+        files: &BTreeMap<String, SnapFile>,
+        preassigned: &HashMap<String, Vec<NodeId>>,
+        message: &str,
+        author: &str,
+    ) -> Result<Hash> {
+        let head = parents.first().copied();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut hasher = blake3::Hasher::new();
         hasher.update(&now.as_nanos().to_le_bytes());
@@ -183,10 +199,10 @@ impl Repo {
         hasher.update(&root_tree.0);
         let mut change_id = [0u8; 16];
         change_id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-        let (identities, edits) = self.store_identities(head, &files, change_id)?;
+        let (identities, edits) = self.store_identities(head, files, preassigned, change_id)?;
         let edits = self.store.put(&Object::Edits(edits))?;
         let change = ChangeObject {
-            parents: head.into_iter().collect(),
+            parents,
             root_tree,
             change_id,
             author: author.to_string(),
@@ -196,11 +212,11 @@ impl Repo {
             edits,
         };
         let h = self.store.put(&Object::Change(change))?;
-        self.write_head(&h)?;
+        self.advance_head(&h)?;
         Ok(h)
     }
 
-    fn write_head(&self, h: &Hash) -> Result<()> {
+    pub(crate) fn write_head(&self, h: &Hash) -> Result<()> {
         let path = self.head_path();
         let tmp = path.with_file_name(format!("HEAD.tmp-{}", std::process::id()));
         {
@@ -218,6 +234,7 @@ impl Repo {
         &self,
         parent: Option<Hash>,
         files: &BTreeMap<String, SnapFile>,
+        preassigned: &HashMap<String, Vec<NodeId>>,
         change_id: [u8; 16],
     ) -> Result<(Hash, EditsObject)> {
         let (parent_files, parent_ids) = match parent {
@@ -228,7 +245,8 @@ impl Repo {
         let mut out: Vec<FileIdentities> = Vec::new();
         // Changed files go through the change-wide matcher together, so
         // anchors moved between files keep their ids.
-        type Changed<'a> = (String, Option<(AnchorTree, Vec<NodeId>)>, Option<&'a CstAnchors>);
+        // (path, parent side, new side, preassigned ids)
+        type Changed<'a> = (String, Option<(AnchorTree, Vec<NodeId>)>, Option<&'a CstAnchors>, Option<&'a Vec<NodeId>>);
         let mut changed: Vec<Changed> = Vec::new();
         for (path, f) in files {
             let Some(cst) = &f.cst else { continue };
@@ -238,27 +256,38 @@ impl Repo {
                 .and_then(|e| attach(&cst.0, e));
             match inherited {
                 Some(ids) => out.push(FileIdentities { path: path.clone(), anchors: entries(&cst.0, &ids, &cst.1) }),
-                None => changed.push((path.clone(), None, Some(cst))),
+                None => {
+                    let pre = preassigned.get(path).filter(|ids| ids.len() == cst.0.len());
+                    changed.push((path.clone(), None, Some(cst), pre))
+                }
             }
         }
         for path in parent_ids.keys() {
             if files.get(path).is_none_or(|f| f.cst.is_none()) {
-                changed.push((path.clone(), None, None));
+                changed.push((path.clone(), None, None, None));
             }
         }
         if let Some(p) = parent {
-            for (path, old, _) in &mut changed {
+            for (path, old, _, _) in &mut changed {
                 if let Some(e) = parent_ids.get(path.as_str()) {
                     *old = self.stored_anchors(&p, path, e)?;
                 }
             }
         }
+        // Files with preassigned ids stay out of the matcher.
         let pairs: Vec<_> = changed
             .iter()
-            .map(|(_, o, n)| (o.as_ref().map(|(t, i)| (t, i.as_slice())), n.map(|c| &c.0)))
+            .map(|(_, o, n, pre)| match pre {
+                Some(_) => (None, None),
+                None => (o.as_ref().map(|(t, i)| (t, i.as_slice())), n.map(|c| &c.0)),
+            })
             .collect();
-        let new_ids = carry_change(&pairs, &mut alloc);
-        for ((path, _, new), ids) in changed.iter().zip(&new_ids) {
+        let new_ids: Vec<Vec<NodeId>> = carry_change(&pairs, &mut alloc)
+            .into_iter()
+            .zip(&changed)
+            .map(|(ids, (_, _, _, pre))| pre.map_or(ids, |p| p.to_vec()))
+            .collect();
+        for ((path, _, new, _), ids) in changed.iter().zip(&new_ids) {
             if let Some((tree, objects)) = new {
                 out.push(FileIdentities { path: path.clone(), anchors: entries(tree, ids, objects) });
             }
@@ -268,7 +297,7 @@ impl Repo {
             let inputs: Vec<(&str, EditSide, EditSide)> = changed
                 .iter()
                 .zip(&new_ids)
-                .map(|((path, old, new), ids)| {
+                .map(|((path, old, new, _), ids)| {
                     (
                         path.as_str(),
                         old.as_ref().map(|(t, i)| (t, i.as_slice())),
@@ -489,7 +518,7 @@ impl Repo {
     }
 
     /// Repo-relative files of the working copy (path components, absolute path).
-    fn walk_files(&self) -> Result<Vec<(Vec<String>, PathBuf)>> {
+    pub(crate) fn walk_files(&self) -> Result<Vec<(Vec<String>, PathBuf)>> {
         let walker = ignore::WalkBuilder::new(&self.root)
             .hidden(false)
             .git_ignore(true)
@@ -526,7 +555,7 @@ impl Repo {
     }
 
     /// Snapshot the working copy: root tree hash and every stored file.
-    fn snapshot(&self) -> Result<(Hash, BTreeMap<String, SnapFile>)> {
+    pub(crate) fn snapshot(&self) -> Result<(Hash, BTreeMap<String, SnapFile>)> {
         let mut top = Dir::default();
         let mut files = BTreeMap::new();
         for (comps, abs) in self.walk_files()? {
@@ -610,7 +639,8 @@ impl Repo {
         Ok(out)
     }
 
-    /// Resolve `HEAD`, a hex prefix, or either followed by `~N` (N-th first parent).
+    /// Resolve `HEAD`, a bookmark, a hex prefix of a change reachable from
+    /// HEAD or a bookmark, or any of these followed by `~N` (N-th first parent).
     pub fn resolve(&self, rev: &str) -> Result<Hash> {
         let unknown = || Error::UnknownRevision(rev.to_string());
         if let Some((base, n)) = rev.rsplit_once('~') {
@@ -624,10 +654,13 @@ impl Repo {
         if rev == "HEAD" {
             return self.head()?.ok_or_else(unknown);
         }
+        if let Ok(Some(h)) = self.bookmark(rev) {
+            return Ok(h);
+        }
         if rev.len() < 4 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(unknown());
         }
-        let hashes: Vec<Hash> = self.log()?.into_iter().map(|(h, _)| h).collect();
+        let hashes: Vec<Hash> = self.reachable()?;
         match_prefix(&hashes, rev)
     }
 

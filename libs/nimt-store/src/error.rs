@@ -39,6 +39,12 @@ pub enum Error {
     UnknownSymbol(String),
     #[error("ambiguous symbol {symbol}: {candidates}")]
     AmbiguousSymbol { symbol: String, candidates: String },
+    #[error("the working copy has uncommitted changes; commit them first")]
+    DirtyWorkingCopy,
+    #[error("merge conflicts:\n  {}", .0.join("\n  "))]
+    MergeConflicts(Vec<String>),
+    #[error("invalid bookmark name: {0}")]
+    InvalidBookmark(String),
     #[error("object {hash} is not a {expected}")]
     WrongObjectType { hash: Hash, expected: &'static str },
 }

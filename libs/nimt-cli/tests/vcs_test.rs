@@ -314,3 +314,76 @@ fn move_into_new_file_with_new_child_and_reparent() {
     commit_as(p, "bob", "move");
     assert_eq!(blame_authors(p, &["b.ts"]), ["ann", "bob", "ann", "ann", "ann", "ann", "ann", "ann"]);
 }
+
+#[test]
+fn branch_merge_and_blame() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let run = |args: &[&str]| stdout_of(nimt(p).args(args));
+    run(&["vcs", "init"]);
+    let base = "function f() {\n  return 1;\n}\n\nfunction g() {\n  return 2;\n}\n";
+    fs::write(p.join("a.ts"), base).unwrap();
+    run(&["vcs", "commit", "-m", "base", "--author", "ann"]);
+    run(&["vcs", "bookmark", "main"]);
+    run(&["vcs", "bookmark", "topic"]);
+    assert!(run(&["vcs", "checkout", "topic"]).starts_with("Now at "));
+    fs::write(p.join("a.ts"), base.replace("2;", "20;")).unwrap();
+    run(&["vcs", "commit", "-m", "theirs", "--author", "tom"]);
+    run(&["vcs", "checkout", "main"]);
+    assert_eq!(fs::read_to_string(p.join("a.ts")).unwrap(), base);
+    fs::write(p.join("a.ts"), base.replace("1;", "10;")).unwrap();
+    run(&["vcs", "commit", "-m", "ours", "--author", "olga"]);
+    let list = run(&["vcs", "bookmark"]);
+    assert!(list.contains("* main") && list.contains("  topic"), "{list}");
+
+    let out = run(&["vcs", "merge", "topic", "--author", "olga"]);
+    assert!(out.ends_with("] Merge topic\n"), "{out}");
+    assert_eq!(fs::read_to_string(p.join("a.ts")).unwrap(), base.replace("1;", "10;").replace("2;", "20;"));
+    let log = run(&["vcs", "log"]);
+    let first = log.lines().next().unwrap();
+    assert!(first.contains("[main] (merge ") && first.ends_with("olga Merge topic"), "{log}");
+
+    let blame = run(&["vcs", "blame", "a.ts"]);
+    let lines: Vec<&str> = blame.lines().collect();
+    assert!(lines[1].contains("olga") && lines[1].ends_with("return 10;"), "{blame}");
+    assert!(lines[5].contains("tom") && lines[5].ends_with("return 20;"), "{blame}");
+    assert!(lines[0].contains("ann"), "{blame}");
+
+    assert_eq!(run(&["vcs", "merge", "topic"]), "Already up to date\n");
+    nimt(p)
+        .args(["vcs", "checkout", "topic"])
+        .assert()
+        .success();
+    fs::write(p.join("a.ts"), "let dirty = 1;\n").unwrap();
+    nimt(p)
+        .args(["vcs", "merge", "main"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("uncommitted changes"));
+    fs::write(p.join("a.ts"), base.replace("2;", "20;")).unwrap();
+    let ff = run(&["vcs", "merge", "main"]);
+    assert!(ff.starts_with("Fast-forward to "), "{ff}");
+}
+
+#[test]
+fn merge_conflict_is_reported() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let run = |args: &[&str]| stdout_of(nimt(p).args(args));
+    run(&["vcs", "init"]);
+    fs::write(p.join("a.ts"), "let x = 1;\n").unwrap();
+    run(&["vcs", "commit", "-m", "base"]);
+    run(&["vcs", "bookmark", "main"]);
+    run(&["vcs", "bookmark", "topic"]);
+    run(&["vcs", "checkout", "topic"]);
+    fs::write(p.join("a.ts"), "let x = 3;\n").unwrap();
+    run(&["vcs", "commit", "-m", "t"]);
+    run(&["vcs", "checkout", "main"]);
+    fs::write(p.join("a.ts"), "let x = 2;\n").unwrap();
+    run(&["vcs", "commit", "-m", "o"]);
+    nimt(p)
+        .args(["vcs", "merge", "topic"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("a.ts: both sides changed the same code"));
+}

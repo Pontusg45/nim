@@ -1,0 +1,455 @@
+//! Bookmarks, checkout and three-way merge of changes (spec §4.3).
+
+use crate::error::{Error, Result};
+use crate::hash::Hash;
+use crate::identity::attach;
+use crate::object::{EntryKind, Object};
+use crate::repo::{parse_anchors, Repo};
+use nimt_core::anchor::AnchorTree;
+use nimt_diff::anchor::NodeId;
+use nimt_diff::merge::{merge_change, ConflictKind, MergeInput, MergeSide};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// What `Repo::merge` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// The revision is already contained in HEAD.
+    UpToDate,
+    /// HEAD was an ancestor of the revision and now points to it.
+    FastForward(Hash),
+    /// A merge change with two parents.
+    Merged(Hash),
+}
+
+/// One side of a file in a merge.
+struct Side {
+    bytes: Option<Vec<u8>>,
+    cst: Option<(AnchorTree, Vec<NodeId>)>,
+    exec: bool,
+}
+
+/// A file in a tree: object hash and executable bit.
+type Entries = BTreeMap<String, (Hash, bool)>;
+
+impl Repo {
+    fn nimt_dir(&self) -> PathBuf {
+        self.root().join(".nimt")
+    }
+
+    fn bookmark_dir(&self) -> PathBuf {
+        self.nimt_dir().join("refs").join("bookmarks")
+    }
+
+    /// All bookmarks, sorted by name.
+    pub fn bookmarks(&self) -> Result<Vec<(String, Hash)>> {
+        let dir = self.bookmark_dir();
+        let mut out = Vec::new();
+        if !dir.is_dir() {
+            return Ok(out);
+        }
+        let mut stack = vec![(dir.clone(), String::new())];
+        while let Some((d, prefix)) = stack.pop() {
+            for e in fs::read_dir(&d)? {
+                let e = e?;
+                let Some(name) = e.file_name().to_str().map(str::to_owned) else { continue };
+                let full = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+                if e.file_type()?.is_dir() {
+                    stack.push((e.path(), full));
+                } else if !name.contains(".tmp-") {
+                    let h = fs::read_to_string(e.path())?.trim().parse::<Hash>().map_err(Error::Encode)?;
+                    out.push((full, h));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    pub fn bookmark(&self, name: &str) -> Result<Option<Hash>> {
+        check_bookmark_name(name)?;
+        let p = self.bookmark_dir().join(name);
+        if !p.is_file() {
+            return Ok(None);
+        }
+        fs::read_to_string(p)?.trim().parse::<Hash>().map(Some).map_err(Error::Encode)
+    }
+
+    /// Create or move bookmark `name` to change `h`.
+    pub fn set_bookmark(&self, name: &str, h: &Hash) -> Result<()> {
+        check_bookmark_name(name)?;
+        self.change(h)?;
+        let p = self.bookmark_dir().join(name);
+        fs::create_dir_all(p.parent().expect("under refs"))?;
+        write_atomic(&p, h.to_string().as_bytes())
+    }
+
+    pub fn delete_bookmark(&self, name: &str) -> Result<()> {
+        check_bookmark_name(name)?;
+        let p = self.bookmark_dir().join(name);
+        if !p.is_file() {
+            return Err(Error::UnknownRevision(name.to_string()));
+        }
+        fs::remove_file(p)?;
+        if self.active_bookmark()?.as_deref() == Some(name) {
+            self.set_active_bookmark(None)?;
+        }
+        Ok(())
+    }
+
+    /// The bookmark that commits and merges advance, if any.
+    pub fn active_bookmark(&self) -> Result<Option<String>> {
+        let p = self.nimt_dir().join("BOOKMARK");
+        if !p.is_file() {
+            return Ok(None);
+        }
+        let s = fs::read_to_string(p)?.trim().to_string();
+        Ok((!s.is_empty()).then_some(s))
+    }
+
+    pub fn set_active_bookmark(&self, name: Option<&str>) -> Result<()> {
+        let p = self.nimt_dir().join("BOOKMARK");
+        match name {
+            Some(n) => {
+                check_bookmark_name(n)?;
+                write_atomic(&p, n.as_bytes())
+            }
+            None => {
+                if p.exists() {
+                    fs::remove_file(p)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Point HEAD (and the active bookmark) at `h`.
+    pub(crate) fn advance_head(&self, h: &Hash) -> Result<()> {
+        self.write_head(h)?;
+        if let Some(b) = self.active_bookmark()? {
+            self.set_bookmark(&b, h)?;
+        }
+        Ok(())
+    }
+
+    /// Every change reachable from HEAD and the bookmarks, breadth first.
+    pub fn reachable(&self) -> Result<Vec<Hash>> {
+        let mut starts: Vec<Hash> = self.head()?.into_iter().collect();
+        starts.extend(self.bookmarks()?.into_iter().map(|(_, h)| h));
+        self.ancestors_bfs(&starts)
+    }
+
+    /// `starts` and all their ancestors, breadth first (all parents).
+    pub fn ancestors_bfs(&self, starts: &[Hash]) -> Result<Vec<Hash>> {
+        let mut seen: HashSet<Hash> = HashSet::new();
+        let mut queue: VecDeque<Hash> = starts.iter().copied().collect();
+        let mut out = Vec::new();
+        while let Some(h) = queue.pop_front() {
+            if !seen.insert(h) {
+                continue;
+            }
+            out.push(h);
+            queue.extend(self.change(&h)?.parents);
+        }
+        Ok(out)
+    }
+
+    /// True when `a` is `b` or one of its ancestors.
+    pub fn is_ancestor(&self, a: &Hash, b: &Hash) -> Result<bool> {
+        Ok(self.ancestors_bfs(&[*b])?.contains(a))
+    }
+
+    /// The best common ancestor of `a` and `b` (one that is not an ancestor
+    /// of another common ancestor; the nearest to `b` among several).
+    pub fn merge_base(&self, a: &Hash, b: &Hash) -> Result<Option<Hash>> {
+        let of_a: HashSet<Hash> = self.ancestors_bfs(&[*a])?.into_iter().collect();
+        let common: Vec<Hash> = self.ancestors_bfs(&[*b])?.into_iter().filter(|h| of_a.contains(h)).collect();
+        let mut dominated: HashSet<Hash> = HashSet::new();
+        for c in &common {
+            if dominated.contains(c) {
+                continue;
+            }
+            let parents = self.change(c)?.parents;
+            for p in self.ancestors_bfs(&parents)? {
+                dominated.insert(p);
+            }
+        }
+        Ok(common.into_iter().find(|c| !dominated.contains(c)))
+    }
+
+    /// Every file of `rev` with its executable bit.
+    pub(crate) fn file_entries(&self, rev: &Hash) -> Result<Entries> {
+        fn walk(repo: &Repo, tree: &Hash, prefix: &str, out: &mut Entries) -> Result<()> {
+            let Object::Tree(t) = repo.store().get(tree)? else {
+                return Err(Error::WrongObjectType { hash: *tree, expected: "tree" });
+            };
+            for e in t.entries {
+                let path = if prefix.is_empty() { e.name.clone() } else { format!("{prefix}/{}", e.name) };
+                match e.kind {
+                    EntryKind::File => {
+                        out.insert(path, (e.hash, e.executable));
+                    }
+                    EntryKind::Tree => walk(repo, &e.hash, &path, out)?,
+                }
+            }
+            Ok(())
+        }
+        let mut out = Entries::new();
+        walk(self, &self.change(rev)?.root_tree, "", &mut out)?;
+        Ok(out)
+    }
+
+    /// Error unless the working copy matches HEAD exactly.
+    fn ensure_clean(&self) -> Result<Option<Hash>> {
+        let head = self.head()?;
+        let (root, _) = self.snapshot()?;
+        let clean = match head {
+            Some(h) => self.change(&h)?.root_tree == root,
+            None => self.walk_files()?.is_empty(),
+        };
+        if !clean {
+            return Err(Error::DirtyWorkingCopy);
+        }
+        Ok(head)
+    }
+
+    /// Replace the working copy (which matches `from`) with `to`'s files.
+    fn materialize(&self, from: &Entries, to: &Entries, rev: &Hash) -> Result<()> {
+        for path in from.keys() {
+            if !to.contains_key(path) {
+                self.remove_file(path)?;
+            }
+        }
+        for (path, (hash, exec)) in to {
+            if from.get(path) == Some(&(*hash, *exec)) {
+                continue;
+            }
+            let bytes = self.read_file(Some(*rev), path)?.ok_or_else(|| Error::PathNotFound(path.clone()))?;
+            self.write_file(path, &bytes, *exec)?;
+        }
+        Ok(())
+    }
+
+    fn remove_file(&self, path: &str) -> Result<()> {
+        let abs = self.root().join(path);
+        if abs.exists() {
+            fs::remove_file(&abs)?;
+        }
+        // Prune empty parent directories.
+        let mut dir = abs.parent();
+        while let Some(d) = dir {
+            if d == self.root() || fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
+        Ok(())
+    }
+
+    fn write_file(&self, path: &str, bytes: &[u8], exec: bool) -> Result<()> {
+        let abs = self.root().join(path);
+        if let Some(p) = abs.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(&abs, bytes)?;
+        set_executable(&abs, exec)?;
+        Ok(())
+    }
+
+    /// Resolve a revision; when it names a bookmark, return that name too.
+    pub fn resolve_named(&self, rev: &str) -> Result<(Hash, Option<String>)> {
+        if check_bookmark_name(rev).is_ok() {
+            if let Some(h) = self.bookmark(rev)? {
+                return Ok((h, Some(rev.to_string())));
+            }
+        }
+        Ok((self.resolve(rev)?, None))
+    }
+
+    /// Check out `rev`: the working copy becomes its files and HEAD points to
+    /// it. A bookmark name becomes the active bookmark. The working copy must
+    /// be clean.
+    pub fn checkout(&self, rev: &str) -> Result<Hash> {
+        let (target, name) = self.resolve_named(rev)?;
+        let head = self.ensure_clean()?;
+        let from = match head {
+            Some(h) => self.file_entries(&h)?,
+            None => Entries::new(),
+        };
+        self.materialize(&from, &self.file_entries(&target)?, &target)?;
+        self.write_head(&target)?;
+        self.set_active_bookmark(name.as_deref())?;
+        Ok(target)
+    }
+
+    /// Merge `theirs` into HEAD. The working copy must be clean; it ends up
+    /// holding the result.
+    pub fn merge(&self, theirs: &Hash, message: &str, author: &str) -> Result<MergeOutcome> {
+        let head = self.ensure_clean()?.ok_or_else(|| Error::UnknownRevision("HEAD".into()))?;
+        if self.is_ancestor(theirs, &head)? {
+            return Ok(MergeOutcome::UpToDate);
+        }
+        let ours_files = self.file_entries(&head)?;
+        let theirs_files = self.file_entries(theirs)?;
+        if self.is_ancestor(&head, theirs)? {
+            self.materialize(&ours_files, &theirs_files, theirs)?;
+            self.advance_head(theirs)?;
+            return Ok(MergeOutcome::FastForward(*theirs));
+        }
+        let base = self.merge_base(&head, theirs)?;
+        let base_files = match &base {
+            Some(b) => self.file_entries(b)?,
+            None => Entries::new(),
+        };
+        let ids = |rev: &Option<Hash>| -> Result<BTreeMap<String, Vec<crate::object::AnchorEntry>>> {
+            match rev {
+                Some(r) => self.identities(r),
+                None => Ok(BTreeMap::new()),
+            }
+        };
+        let (base_ids, ours_ids, theirs_ids) = (ids(&base)?, ids(&Some(head))?, ids(&Some(*theirs))?);
+
+        let load = |rev: Option<Hash>, files: &Entries, map: &BTreeMap<String, Vec<_>>, path: &str| -> Result<Side> {
+            let Some((_, exec)) = files.get(path) else { return Ok(Side { bytes: None, cst: None, exec: false }) };
+            let bytes = self.read_file(rev, path)?;
+            let cst = bytes.as_ref().and_then(|b| parse_anchors(path, b)).and_then(|t| {
+                let ids = attach(&t, map.get(path)?)?;
+                Some((t, ids))
+            });
+            Ok(Side { bytes, cst, exec: *exec })
+        };
+
+        let paths: BTreeSet<&String> = base_files.keys().chain(ours_files.keys()).chain(theirs_files.keys()).collect();
+        // path → (bytes or None for deleted, exec)
+        let mut result: BTreeMap<String, (Option<Vec<u8>>, bool)> = BTreeMap::new();
+        let mut structural: Vec<(String, [Side; 3])> = Vec::new();
+        let mut conflicts: Vec<String> = Vec::new();
+        for path in paths {
+            let (b, o, t) = (base_files.get(path), ours_files.get(path), theirs_files.get(path));
+            if o == t {
+                continue;
+            }
+            let sides = [
+                load(base, &base_files, &base_ids, path)?,
+                load(Some(head), &ours_files, &ours_ids, path)?,
+                load(Some(*theirs), &theirs_files, &theirs_ids, path)?,
+            ];
+            let all_cst = sides.iter().all(|s| s.bytes.is_none() || s.cst.is_some());
+            if all_cst && o.map(|x| x.0) != t.map(|x| x.0) {
+                structural.push((path.clone(), sides));
+                continue;
+            }
+            // Text or binary file (or only the exec bit changed): one-sided changes win.
+            let [_, so, st] = sides;
+            if b == o {
+                result.insert(path.clone(), (st.bytes, st.exec));
+            } else if b == t || o.map(|x| x.0) == t.map(|x| x.0) {
+                result.insert(path.clone(), (so.bytes, so.exec));
+            } else {
+                conflicts.push(format!("{path}: both sides changed the file"));
+            }
+        }
+
+        let inputs: Vec<MergeInput> = structural
+            .iter()
+            .map(|(path, [b, o, t])| {
+                fn side(s: &Side) -> Option<MergeSide<'_>> {
+                    s.cst.as_ref().map(|(tree, ids)| MergeSide { tree, ids })
+                }
+                MergeInput { path, base: side(b), ours: side(o), theirs: side(t) }
+            })
+            .collect();
+        let merged = merge_change(&inputs);
+        for c in &merged.conflicts {
+            let what = match c.kind {
+                ConflictKind::Content => "both sides changed the same code",
+                ConflictKind::DeleteModify => "deleted on one side, changed on the other",
+                ConflictKind::MoveMove => "moved to different places",
+            };
+            let at = c.id.map(|id| format!(" (anchor #{:x})", id.0)).unwrap_or_default();
+            conflicts.push(format!("{}: {what}{at}", c.path));
+        }
+        if !conflicts.is_empty() {
+            return Err(Error::MergeConflicts(conflicts));
+        }
+
+        let mut preassigned: HashMap<String, Vec<NodeId>> = HashMap::new();
+        for ((path, [b, o, t]), (_, text)) in structural.iter().zip(merged.files) {
+            let exec = match (b.bytes.is_some(), o.bytes.is_some(), t.bytes.is_some()) {
+                (true, true, true) if b.exec == o.exec => t.exec,
+                (_, true, _) => o.exec,
+                _ => t.exec,
+            };
+            let Some(text) = text else {
+                result.insert(path.clone(), (None, false));
+                continue;
+            };
+            let kinds_match = parse_anchors(path, text.text.as_bytes()).is_some_and(|tree| {
+                tree.len() == text.ids.len() && tree.anchors.iter().zip(&text.kinds).all(|(a, k)| &a.kind == k)
+            });
+            if kinds_match {
+                preassigned.insert(path.clone(), text.ids);
+            } else {
+                eprintln!("warning: {path}: merged anchors do not reparse the same; matching against ours");
+            }
+            result.insert(path.clone(), (Some(text.text.into_bytes()), exec));
+        }
+
+        for (path, (bytes, exec)) in &result {
+            match bytes {
+                Some(b) => self.write_file(path, b, *exec)?,
+                None => self.remove_file(path)?,
+            }
+        }
+        let (root_tree, files) = self.snapshot()?;
+        let h = self.commit_snapshot(vec![head, *theirs], root_tree, &files, &preassigned, message, author)?;
+        Ok(MergeOutcome::Merged(h))
+    }
+}
+
+fn check_bookmark_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name != "HEAD"
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with('/')
+        && !name.contains("..")
+        && !name.contains("//")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::InvalidBookmark(name.to_string()))
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("ref");
+    let tmp = path.with_file_name(format!("{name}.tmp-{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_executable(p: &Path, exec: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perm = fs::metadata(p)?.permissions();
+    let mode = perm.mode();
+    let new = if exec { mode | ((mode & 0o444) >> 2) } else { mode & !0o111 };
+    if new != mode {
+        perm.set_mode(new);
+        fs::set_permissions(p, perm)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_executable(_: &Path, _: bool) -> Result<()> {
+    Ok(())
+}
