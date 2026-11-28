@@ -23,6 +23,7 @@ use crate::theme;
 use crate::selections::{self, MultiEdit, Selection, Selections};
 use crate::input::{one_line, typed_text};
 use crate::reload::{self, FileStamp, Reaction};
+use crate::refactor;
 use crate::status;
 use nimt_core::Language;
 use crate::buffer::Buffer;
@@ -46,6 +47,7 @@ actions!(
         FindClose, FindReplaceAll, FindToggleCase, FindPaste, AddNextOccurrence, SelectAllOccurrences,
         AddCursorAbove, AddCursorBelow, FontBigger, FontSmaller, FontReset,
         ToggleBlame, OlderRevision, NewerRevision, RestoreStatement, InsertStatement, DiffWithHead,
+        ExtractFunction, SwapPrev, SwapNext, SelectSiblings, DuplicateStatement,
     ]
 );
 
@@ -902,8 +904,13 @@ impl EditorView {
 
     /// Apply a structural command as one undo step and record its intent.
     fn apply_command(&mut self, cmd: Option<CommandEdit>, cx: &mut Context<Self>) {
+        self.apply_command_with(cmd, Vec::new(), cx);
+    }
+
+    /// `apply_command`, recording `more` intents besides the edit's own.
+    fn apply_command_with(&mut self, cmd: Option<CommandEdit>, more: Vec<(usize, String, nimt_store::Locate)>, cx: &mut Context<Self>) {
         let Some(e) = cmd else { return };
-        if let Some((off, kind, locate)) = e.intent.clone() {
+        for (off, kind, locate) in e.intent.clone().into_iter().chain(more) {
             let text = self.buffer.text();
             let recorded = self.history.update(cx, |p, _| p.record_intent(&text, off, &kind, locate));
             if std::env::var_os("NIMT_EDITOR_TRACE").is_some() {
@@ -932,10 +939,15 @@ impl EditorView {
     }
 
     fn start_rename(&mut self, _: &StartRename, _: &mut Window, cx: &mut Context<Self>) {
+        self.begin_rename(self.cursor, cx);
+    }
+
+    /// Start an F2-style rename session on the identifier at `offset`.
+    fn begin_rename(&mut self, offset: usize, cx: &mut Context<Self>) {
         let Some(lang) = self.lang else { return };
         let text = self.buffer.text();
-        let Some(r) = identifier_at(&text, lang, self.cursor) else { return };
-        let target = rename_target(&text, lang, self.cursor);
+        let Some(r) = identifier_at(&text, lang, offset) else { return };
+        let target = rename_target(&text, lang, offset);
         self.rename =
             Some(RenameSession { old_name: text[r.clone()].to_string(), start: r.start, end: r.end, target, old_text: text });
         self.set_selection(r, cx);
@@ -986,6 +998,56 @@ impl EditorView {
             Some(hits) => replace_ranges(&text, &hits, &new_name, self.cursor),
             None => rename_all(&text, lang, &s.old_name, &new_name, self.cursor),
         };
+        self.apply_command(cmd, cx);
+    }
+
+    fn extract_function(&mut self, _: &ExtractFunction, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        match refactor::extract_function(&self.buffer.text(), lang, self.selection()) {
+            Ok(x) => {
+                self.note = None;
+                self.apply_command_with(Some(x.edit), x.intents, cx);
+                self.begin_rename(x.rename_at, cx);
+            }
+            Err(m) => {
+                self.note = Some(m);
+                cx.notify();
+            }
+        }
+    }
+
+    fn swap_with(&mut self, dir: Direction, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        match refactor::swap_siblings(&self.buffer.text(), lang, self.cursor, dir) {
+            Ok(e) => {
+                self.note = None;
+                self.apply_command(Some(e), cx);
+            }
+            Err(m) => {
+                self.note = Some(m);
+                cx.notify();
+            }
+        }
+    }
+
+    fn swap_prev(&mut self, _: &SwapPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.swap_with(Direction::Up, cx);
+    }
+
+    fn swap_next(&mut self, _: &SwapNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.swap_with(Direction::Down, cx);
+    }
+
+    fn select_siblings(&mut self, _: &SelectSiblings, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        if let Some(r) = refactor::select_siblings(&self.buffer.text(), lang, self.selection()) {
+            self.set_selection(r, cx);
+        }
+    }
+
+    fn duplicate_statement(&mut self, _: &DuplicateStatement, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        let cmd = refactor::duplicate_statement(&self.buffer.text(), lang, self.selection(), self.cursor);
         self.apply_command(cmd, cx);
     }
 
@@ -2619,6 +2681,11 @@ impl EditorView {
             .on_action(cx.listener(Self::move_node_up))
             .on_action(cx.listener(Self::move_node_down))
             .on_action(cx.listener(Self::delete_node))
+            .on_action(cx.listener(Self::extract_function))
+            .on_action(cx.listener(Self::swap_prev))
+            .on_action(cx.listener(Self::swap_next))
+            .on_action(cx.listener(Self::select_siblings))
+            .on_action(cx.listener(Self::duplicate_statement))
             .on_action(cx.listener(Self::expand_selection))
             .on_action(cx.listener(Self::shrink_selection))
             .on_action(cx.listener(Self::left))

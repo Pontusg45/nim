@@ -14,6 +14,7 @@ pub mod status;
 pub mod settings;
 pub mod theme;
 pub mod commands;
+pub mod refactor;
 pub mod conflicts;
 pub mod diffview;
 pub mod diff_tab;
