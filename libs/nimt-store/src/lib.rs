@@ -8,6 +8,7 @@ pub mod intent;
 pub mod merge;
 pub mod object;
 pub mod repo;
+pub mod stats;
 pub mod store;
 
 pub use cst::{render_file, render_markers, render_view, store_cst, store_cst_anchors};
@@ -17,5 +18,6 @@ pub use history::{working_anchors_from, AnchorInfo, BlameLine, FileAnchors, Hist
 pub use intent::{Intent, Locate};
 pub use merge::MergeOutcome;
 pub use object::*;
-pub use repo::{AnchorLabel, FileDiff, FileStatus, Repo};
-pub use store::Store;
+pub use repo::{AnchorLabel, FileDiff, FileInput, FileStatus, InputFile, Repo};
+pub use stats::{Bucket, RepoStats};
+pub use store::{Store, StoreStats};

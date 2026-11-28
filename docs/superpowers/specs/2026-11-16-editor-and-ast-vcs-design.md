@@ -339,6 +339,21 @@ This proves the lossless CST, the store, gpui and the parser fit together.
 - **Structural selection and commands** (`select`, `commands`): grow/shrink selection by syntax node; move the anchor under the cursor past its sibling (swapping texts, separators stay in place); delete it (whole lines when alone on them); file-local rename by identifier text.
 - **Intent capture**: `.nimt/intents` holds `IntentLog { head, intents: Vec<Intent { path, id, kind, locate }> }`, `Locate::Name(new name)` for renames and `Locate::Shape(shape hash)` for moves (the planned content hash would change with the moved anchor's leading whitespace). Commit, after the matcher, pins the single anchor of that kind and name/shape in the file to the intent's id (`identity::apply_pins`); a log for another HEAD, an id unknown at the parent, or an ambiguous match is ignored. Commit, checkout and fast-forward clear the log. Nothing new is stored in changes.
 
+### Phase 5 as built (2026-11-28)
+- **Packs**: each commit, merge or imported git commit writes its new objects as one pack (`packs/pack-*.pack` + `.idx`, index `NIMTIDX2`), fsynced once each before HEAD moves; loose objects (format 2) are still read. Entries are grouped into ~256 KiB zstd blocks, so small CST node objects compress together; reads go through a 32-block cache. Opaque files are stored as zstd "patch-from" deltas against the previous version of the same path, and full identity checkpoints against the previous checkpoint (chains ≤ 50, used when < 80 % of compressing alone). Object hashes and encoding are unchanged. `nimt vcs gc` repacks everything into one pack (no pruning); imports merge small packs past 32. `.nimt/format` is 3.
+- **Commit path**: `Repo::commit_files` commits in-memory files (used by import). Files unchanged from the parent copy its identity entries without parsing; working-copy commits skip reading unchanged files via `.nimt/stat-cache` (mtime + size, 2 s racy window). Merge commits match still-new anchors against the second parent too.
+- **Git import**: `nimt vcs import <git-dir> [-b B]… [-n N]` replays history oldest first (tree diff against the first parent), maps parents, strips `Nimt-Change-Id` trailers, derives change ids from git oids, creates bookmarks, and resumes from `.nimt/git-import`. Symlinks and submodules are skipped. Import → export reproduces git tree ids.
+- **Benchmarks** (vpg-platform, oldest 1500 of 8790 commits, release build, M-series Mac; `nimt vcs stats`):
+
+  | | git | nimt |
+  |---|---|---|
+  | total on disk | 282 MiB (blobs 279, trees 1.8, commits 0.5) | 357 MiB |
+  | TS/TSX source | 5.1 MiB (blobs, 81.7 MiB raw) | 33 MiB nodes + 12 MiB identities + 3 MiB edits |
+  | other files | ~274 MiB | 297 MiB file objects (1.6 GiB raw, mostly a committed 60 MB binary and JSON) |
+  | import | — | 627 s; per commit median 180 ms, p95 0.9 s, max 11 s; 2.2 GB peak RSS |
+
+  Full identity checkpoints went from 44 MiB to 6 MiB once stored as deltas, so the checkpoint interval stays at 64. The CST representation of source is about 7× git's delta-compressed blobs; the next steps there are a token dictionary in `NodeObject` (kind strings are repeated per token) and deltas for node objects against the previous version of the same anchor.
+
 ### Remaining open questions
 - ~~Trivia attachment~~ **Resolved (Phase 1):** yes. A comment that starts its own line directly above a declaration anchor, with no blank line between, belongs to that declaration (`LanguageSpec.doc_comment_kinds`). It moves with it, and editing it is a trivia-only update. Other comments stay where they are.
-- Checkpoint interval for full identity maps (default 64): tune it in Phase 5 from real-repo numbers.
+- ~~Checkpoint interval~~ **Resolved (Phase 5):** stays 64; full checkpoints are pack deltas (44 → 6 MiB at 1500 commits of vpg-platform).

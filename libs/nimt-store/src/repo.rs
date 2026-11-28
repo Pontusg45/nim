@@ -19,12 +19,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const DIR: &str = ".nimt";
 /// Store layout version, kept in `.nimt/format`.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
+/// Oldest store layout this version still reads (loose objects only).
+pub const MIN_FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct Repo {
     root: PathBuf,
     store: Store,
+    /// Stats of the last snapshot, saved as the stat cache if it commits.
+    pending_stats: std::sync::Arc<std::sync::Mutex<Option<StatCache>>>,
+}
+
+/// `.nimt/stat-cache`: path → (mtime ns, size, file object) as of the last
+/// commit. Entries modified within 2 s of the cache write are not trusted.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+struct StatCache {
+    entries: HashMap<String, (i128, u64, Hash)>,
+    written_ns: i128,
+}
+
+fn file_stat(p: &Path) -> Option<(i128, u64)> {
+    let m = fs::metadata(p).ok()?;
+    let t = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos() as i128;
+    Some((t, m.len()))
 }
 
 /// Parsed anchors of a stored file and each anchor's object hash.
@@ -34,6 +52,20 @@ type CstAnchors = (AnchorTree, HashMap<u32, Hash>);
 pub(crate) struct SnapFile {
     pub(crate) hash: Hash,
     pub(crate) cst: Option<CstAnchors>,
+    /// `cst` was not computed (file taken from a cache): parse on demand.
+    pub(crate) lazy: bool,
+}
+
+/// A file for `Repo::commit_files`.
+pub struct InputFile {
+    pub input: FileInput,
+    pub exec: bool,
+}
+
+pub enum FileInput {
+    Bytes(Vec<u8>),
+    /// A `FileObject` already in the store (from an earlier `commit_files`).
+    Stored(Hash),
 }
 
 /// How a file changed between two versions.
@@ -81,7 +113,7 @@ impl Repo {
         fs::write(nimt.join("HEAD"), "")?;
         fs::write(nimt.join("format"), format!("{FORMAT_VERSION}\n"))?;
         let store = Store::open(&nimt)?;
-        Ok(Repo { root, store })
+        Ok(Repo { root, store, pending_stats: Default::default() })
     }
 
     pub fn open(start: &Path) -> Result<Repo> {
@@ -91,12 +123,13 @@ impl Repo {
             let nimt = dir.join(DIR);
             if nimt.is_dir() {
                 let found = fs::read_to_string(nimt.join("format")).unwrap_or_default();
-                if found.trim() != FORMAT_VERSION.to_string() {
+                let ok = found.trim().parse::<u32>().is_ok_and(|v| (MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&v));
+                if !ok {
                     let found = if found.trim().is_empty() { "1".to_string() } else { found.trim().to_string() };
                     return Err(Error::UnsupportedFormat { found, expected: FORMAT_VERSION });
                 }
                 let store = Store::open(&nimt)?;
-                return Ok(Repo { root: dir.to_path_buf(), store });
+                return Ok(Repo { root: dir.to_path_buf(), store, pending_stats: Default::default() });
             }
             cur = dir.parent();
         }
@@ -169,6 +202,15 @@ impl Repo {
     }
 
     pub fn commit(&self, message: &str, author: &str) -> Result<Hash> {
+        self.store.begin();
+        let r = self.commit_inner(message, author);
+        if r.is_err() {
+            self.store.abort();
+        }
+        r
+    }
+
+    fn commit_inner(&self, message: &str, author: &str) -> Result<Hash> {
         let head = self.head()?;
         let carried = match head {
             Some(h) => self.conflicted_files(&h)?,
@@ -195,30 +237,96 @@ impl Repo {
         message: &str,
         author: &str,
     ) -> Result<Hash> {
-        let head = parents.first().copied();
+        let h = self.write_change(parents, root_tree, files, preassigned, message, author, None, None)?;
+        // Objects reach disk (one pack, fsynced) before HEAD points at them.
+        self.store.finish()?;
+        self.advance_head(&h)?;
+        self.clear_intents()?;
+        self.save_stat_cache();
+        Ok(h)
+    }
+
+    /// Store a change (identities, edits, change object) without moving HEAD.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_change(
+        &self,
+        parents: Vec<Hash>,
+        root_tree: Hash,
+        files: &BTreeMap<String, SnapFile>,
+        preassigned: &HashMap<String, Vec<NodeId>>,
+        message: &str,
+        author: &str,
+        timestamp: Option<i64>,
+        change_id: Option<[u8; 16]>,
+    ) -> Result<Hash> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&now.as_nanos().to_le_bytes());
-        hasher.update(&std::process::id().to_le_bytes());
-        hasher.update(&root_tree.0);
-        let mut change_id = [0u8; 16];
-        change_id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-        let (identities, edits) = self.store_identities(head, files, preassigned, change_id)?;
+        let change_id = change_id.unwrap_or_else(|| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&now.as_nanos().to_le_bytes());
+            hasher.update(&std::process::id().to_le_bytes());
+            hasher.update(&root_tree.0);
+            let mut id = [0u8; 16];
+            id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+            id
+        });
+        let (identities, edits) =
+            self.store_identities(parents.first().copied(), parents.get(1).copied(), files, preassigned, change_id)?;
         let edits = self.store.put(&Object::Edits(edits))?;
         let change = ChangeObject {
             parents,
             root_tree,
             change_id,
             author: author.to_string(),
-            timestamp: now.as_secs() as i64,
+            timestamp: timestamp.unwrap_or(now.as_secs() as i64),
             message: message.to_string(),
             identities,
             edits,
         };
-        let h = self.store.put(&Object::Change(change))?;
-        self.advance_head(&h)?;
-        self.clear_intents()?;
-        Ok(h)
+        self.store.put(&Object::Change(change))
+    }
+
+    /// Commit in-memory files (no working copy, HEAD untouched): for imports.
+    /// Returns the change and every file's object hash (reusable as
+    /// `FileInput::Stored` in later calls).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_files(
+        &self,
+        parents: Vec<Hash>,
+        files: BTreeMap<String, InputFile>,
+        message: &str,
+        author: &str,
+        timestamp: i64,
+        change_id: [u8; 16],
+    ) -> Result<(Hash, BTreeMap<String, Hash>)> {
+        self.store.batch(|| {
+            let parent_files = match parents.first() {
+                Some(p) => self.file_hashes(p)?,
+                None => BTreeMap::new(),
+            };
+            let mut top = Dir::default();
+            let mut snap = BTreeMap::new();
+            for (path, f) in files {
+                let (hash, cst, lazy) = match f.input {
+                    FileInput::Bytes(b) => {
+                        let base = parent_files.get(&path).copied();
+                        let (h, c) = self.store_file_based(&path, &b, base)?;
+                        (h, c, false)
+                    }
+                    FileInput::Stored(h) => (h, None, true),
+                };
+                let comps: Vec<&str> = path.split('/').collect();
+                let (name, dirs) = comps.split_last().expect("non-empty path");
+                let mut d = &mut top;
+                for p in dirs {
+                    d = d.dirs.entry(p.to_string()).or_default();
+                }
+                d.files.insert(name.to_string(), (hash, f.exec));
+                snap.insert(path, SnapFile { hash, cst, lazy });
+            }
+            let root = self.store_dir(&top)?;
+            let h = self.write_change(parents, root, &snap, &HashMap::new(), message, author, Some(timestamp), Some(change_id))?;
+            Ok((h, snap.into_iter().map(|(p, f)| (p, f.hash)).collect()))
+        })
     }
 
     pub(crate) fn write_head(&self, h: &Hash) -> Result<()> {
@@ -238,6 +346,7 @@ impl Repo {
     fn store_identities(
         &self,
         parent: Option<Hash>,
+        second: Option<Hash>,
         files: &BTreeMap<String, SnapFile>,
         preassigned: &HashMap<String, Vec<NodeId>>,
         change_id: [u8; 16],
@@ -253,8 +362,31 @@ impl Repo {
         // (path, parent side, new side, preassigned ids)
         type Changed<'a> = (String, Option<(AnchorTree, Vec<NodeId>)>, Option<&'a CstAnchors>, Option<&'a Vec<NodeId>>);
         let mut changed: Vec<Changed> = Vec::new();
+        // Lazily taken files: unchanged ones copy the parent's entries; the
+        // others are parsed here.
+        let mut computed: HashMap<String, CstAnchors> = HashMap::new();
+        let mut copied: std::collections::HashSet<&str> = Default::default();
         for (path, f) in files {
-            let Some(cst) = &f.cst else { continue };
+            if !f.lazy || f.cst.is_some() {
+                continue;
+            }
+            if parent_files.get(path) == Some(&f.hash) {
+                if let Some(e) = parent_ids.get(path) {
+                    out.push(FileIdentities { path: path.clone(), anchors: e.clone() });
+                    copied.insert(path);
+                    continue;
+                }
+            }
+            let bytes = render_view(&self.store, &crate::cst::file_object(&self.store, &f.hash)?)?;
+            if let Ok(Some((_, c))) = self.try_cst(path, &bytes) {
+                computed.insert(path.clone(), c);
+            }
+        }
+        for (path, f) in files {
+            if copied.contains(path.as_str()) {
+                continue;
+            }
+            let Some(cst) = f.cst.as_ref().or_else(|| computed.get(path)) else { continue };
             let inherited = (parent_files.get(path) == Some(&f.hash))
                 .then(|| parent_ids.get(path))
                 .flatten()
@@ -268,7 +400,8 @@ impl Repo {
             }
         }
         for path in parent_ids.keys() {
-            if files.get(path).is_none_or(|f| f.cst.is_none()) {
+            let is_cst = |f: &SnapFile| f.cst.is_some() || computed.contains_key(path) || copied.contains(path.as_str());
+            if files.get(path).is_none_or(|f| !is_cst(f)) {
                 changed.push((path.clone(), None, None, None));
             }
         }
@@ -310,6 +443,33 @@ impl Repo {
             }
             apply_pins(&mut new_ids, &pins, &mut alloc);
         }
+        // Merges: anchors still new after matching the first parent may come
+        // from the second one (same path) and keep their ids from there.
+        if let (Some(p2), Some(_)) = (second, parent) {
+            let known: std::collections::HashSet<NodeId> = parent_ids.values().flatten().map(|e| e.id).collect();
+            let ids2 = self.identities(&p2)?;
+            let mut used: std::collections::HashSet<NodeId> = new_ids.iter().flatten().copied().collect();
+            used.extend(out.iter().flat_map(|f| f.anchors.iter().map(|e| e.id)));
+            for ((path, _, new, pre), ids) in changed.iter().zip(new_ids.iter_mut()) {
+                let (Some((tree, _)), None) = (new, pre) else { continue };
+                if ids.iter().all(|id| known.contains(id)) {
+                    continue;
+                }
+                let Some(e2) = ids2.get(path.as_str()) else { continue };
+                let Some((t2, i2)) = self.stored_anchors(&p2, path, e2)? else { continue };
+                let m = nimt_diff::anchor::match_trees(&t2, tree);
+                for (n, hit) in m.new_to_old.iter().enumerate() {
+                    if let Some((o, _)) = hit {
+                        let cand = i2[*o];
+                        if !known.contains(&ids[n]) && !used.contains(&cand) {
+                            used.remove(&ids[n]);
+                            ids[n] = cand;
+                            used.insert(cand);
+                        }
+                    }
+                }
+            }
+        }
         for ((path, _, new, _), ids) in changed.iter().zip(&new_ids) {
             if let Some((tree, objects)) = new {
                 out.push(FileIdentities { path: path.clone(), anchors: entries(tree, ids, objects) });
@@ -336,6 +496,9 @@ impl Repo {
             edits.files.sort_by(|a, b| a.path.cmp(&b.path));
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
+        // A full checkpoint is stored as a pack delta against the previous
+        // one (they differ little), keeping lookups bounded and packs small.
+        let mut pack_base = None;
         let obj = match parent {
             Some(p) => {
                 let base = self.change(&p)?.identities;
@@ -343,12 +506,17 @@ impl Repo {
                 if depth < CHECKPOINT_INTERVAL {
                     IdentityObject::Delta { base, depth, files: delta(&parent_ids, &out) }
                 } else {
+                    let mut cur = base;
+                    while let IdentityObject::Delta { base: b, .. } = self.identity_object(&cur)? {
+                        cur = b;
+                    }
+                    pack_base = Some(cur);
                     IdentityObject::Full { files: out }
                 }
             }
             None => IdentityObject::Full { files: out },
         };
-        Ok((self.store.put(&Object::Identities(obj))?, edits))
+        Ok((self.store.put_with_base(&Object::Identities(obj), pack_base)?, edits))
     }
 
     /// Anchor tree and stored ids of `path` at `rev`, if they still line up.
@@ -614,8 +782,31 @@ impl Repo {
     ) -> Result<(Hash, BTreeMap<String, SnapFile>)> {
         let mut top = Dir::default();
         let mut files = BTreeMap::new();
+        let cache = self.stat_cache();
+        let parent_files = match self.head()? {
+            Some(h) => self.file_hashes(&h)?,
+            None => BTreeMap::new(),
+        };
+        let mut seen = StatCache { entries: HashMap::new(), written_ns: 0 };
         for (comps, abs) in self.walk_files()? {
             let rel_str = comps.join("/");
+            let stat = file_stat(&abs);
+            // Unchanged since the last commit (and not racily so): reuse its
+            // file object without reading or parsing.
+            if let (Some(st), Some(&(m, n, h))) = (stat, cache.entries.get(&rel_str)) {
+                if st == (m, n) && m + 2_000_000_000 < cache.written_ns && self.store.has(&h) {
+                    let exec = is_executable(&abs);
+                    let (name, parents) = comps.split_last().expect("non-empty path");
+                    let mut dir = &mut top;
+                    for p in parents {
+                        dir = dir.dirs.entry(p.clone()).or_default();
+                    }
+                    dir.files.insert(name.clone(), (h, exec));
+                    seen.entries.insert(rel_str.clone(), (m, n, h));
+                    files.insert(rel_str, SnapFile { hash: h, cst: None, lazy: true });
+                    continue;
+                }
+            }
             let bytes = fs::read(&abs)?;
             let (fh, cst) = match carried.get(&rel_str) {
                 Some((marked, hash)) if *marked == bytes => {
@@ -624,7 +815,7 @@ impl Repo {
                     (*hash, cst)
                 }
                 Some(_) if has_conflict_markers(&bytes) => return Err(Error::UnresolvedConflicts(rel_str)),
-                _ => self.store_file(&rel_str, &bytes)?,
+                _ => self.store_file_based(&rel_str, &bytes, parent_files.get(&rel_str).copied())?,
             };
             let exec = is_executable(&abs);
             let (name, parents) = comps.split_last().expect("non-empty path");
@@ -633,9 +824,33 @@ impl Repo {
                 dir = dir.dirs.entry(p.clone()).or_default();
             }
             dir.files.insert(name.clone(), (fh, exec));
-            files.insert(rel_str, SnapFile { hash: fh, cst });
+            if let Some((m, n)) = stat {
+                seen.entries.insert(rel_str.clone(), (m, n, fh));
+            }
+            files.insert(rel_str, SnapFile { hash: fh, cst, lazy: false });
         }
+        *self.pending_stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen);
         Ok((self.store_dir(&top)?, files))
+    }
+
+    fn stat_cache(&self) -> StatCache {
+        fs::read(self.root.join(DIR).join("stat-cache"))
+            .ok()
+            .and_then(|b| bincode::deserialize(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// After a commit: remember the stats of the snapshot it was made from.
+    fn save_stat_cache(&self) {
+        let Some(mut c) = self.pending_stats.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        c.written_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
+        if let Ok(bytes) = bincode::serialize(&c) {
+            let p = self.root.join(DIR).join("stat-cache");
+            let tmp = p.with_file_name(format!("stat-cache.tmp-{}", std::process::id()));
+            if fs::write(&tmp, bytes).is_ok() {
+                let _ = fs::rename(&tmp, &p);
+            }
+        }
     }
 
     fn store_dir(&self, dir: &Dir) -> Result<Hash> {
@@ -661,6 +876,17 @@ impl Repo {
     }
 
     pub(crate) fn store_file(&self, rel: &str, bytes: &[u8]) -> Result<(Hash, Option<CstAnchors>)> {
+        self.store_file_based(rel, bytes, None)
+    }
+
+    /// `store_file`; a text or binary (opaque) file is delta-compressed
+    /// against `base` (the previous version of the same path) in packs.
+    pub(crate) fn store_file_based(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        base: Option<Hash>,
+    ) -> Result<(Hash, Option<CstAnchors>)> {
         let (file, cst) = match self.try_cst(rel, bytes) {
             Ok(Some((f, a))) => (f, Some(a)),
             Ok(None) => (FileObject::Opaque { bytes: bytes.to_vec() }, None),
@@ -669,7 +895,8 @@ impl Repo {
                 (FileObject::Opaque { bytes: bytes.to_vec() }, None)
             }
         };
-        Ok((self.store.put(&Object::File(file))?, cst))
+        let base = if matches!(file, FileObject::Opaque { .. }) { base } else { None };
+        Ok((self.store.put_with_base(&Object::File(file), base)?, cst))
     }
 
     /// `Ok(None)`: not eligible. `Err(reason)`: eligible but failed the round trip.

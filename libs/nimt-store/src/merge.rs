@@ -279,7 +279,7 @@ impl Repo {
     /// be clean.
     pub fn checkout(&self, rev: &str) -> Result<Hash> {
         let (target, name) = self.resolve_named(rev)?;
-        let head = self.ensure_clean()?;
+        let head = self.store().batch(|| self.ensure_clean())?;
         let from = match head {
             Some(h) => self.file_entries(&h)?,
             None => Entries::new(),
@@ -294,6 +294,14 @@ impl Repo {
     /// Merge `theirs` into HEAD. The working copy must be clean; it ends up
     /// holding the result.
     pub fn merge(&self, theirs: &Hash, message: &str, author: &str) -> Result<MergeOutcome> {
+        self.store().begin();
+        let r = self.merge_inner(theirs, message, author);
+        // A merge change was committed (its batch finished) or nothing was.
+        self.store().abort();
+        r
+    }
+
+    fn merge_inner(&self, theirs: &Hash, message: &str, author: &str) -> Result<MergeOutcome> {
         let head = self.ensure_clean()?.ok_or_else(|| Error::UnknownRevision("HEAD".into()))?;
         if self.is_ancestor(theirs, &head)? {
             return Ok(MergeOutcome::UpToDate);

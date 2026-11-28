@@ -1,23 +1,171 @@
 use crate::error::{Error, Result};
 use crate::hash::Hash;
 use crate::object::Object;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Pack index: magic, count (u32 LE), then per object (sorted by hash):
+/// hash (32), block offset (u64), block length (u32), offset in the
+/// uncompressed block (u32), entry length (u32).
+const IDX_MAGIC: &[u8; 8] = b"NIMTIDX2";
+const IDX_ENTRY: usize = 32 + 8 + 4 + 4 + 4;
+/// Entries are grouped into zstd blocks of about this many bytes, so small
+/// objects (CST nodes) compress together.
+const BLOCK_TARGET: usize = 256 * 1024;
+/// Decompressed blocks kept for reads.
+const BLOCK_CACHE: usize = 32;
+
+/// Entry kinds (uncompressed, inside a block): `[0] bincode…`, or
+/// `[1, depth, base hash (32), raw len (u32 LE)] patch…` where the patch is a
+/// zstd frame compressed with the base object's bytes as prefix.
+const ENTRY_PLAIN: u8 = 0;
+const ENTRY_DELTA: u8 = 1;
+const DELTA_HEADER: usize = 1 + 1 + 32 + 4;
+const MAX_DELTA_DEPTH: u8 = 50;
+
 /// Content-addressed object store rooted at a `.nimt` directory.
+///
+/// Outside a batch, `put` writes a loose file (`objects/ab/cdef…`, zstd,
+/// fsynced). Inside a batch (`begin` … `finish`) new objects are buffered and
+/// written as one pack (`packs/pack-*.pack` + `.idx`, fsynced once each),
+/// which is how commits write. Packs hold zstd blocks of many objects; a
+/// file object can be stored as a delta against an earlier version.
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
+    inner: Arc<Mutex<Inner>>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    packs: Vec<Pack>,
+    batch: Option<Batch>,
+    /// (pack id, block offset) → decompressed block.
+    cache: VecDeque<(BlockKey, Arc<Vec<u8>>)>,
+}
+
+/// (pack id, block offset).
+type BlockKey = (u64, u64);
+
+#[derive(Debug, Clone, Copy)]
+struct Loc {
+    block_off: u64,
+    block_len: u32,
+    inner_off: u32,
+    len: u32,
+}
+
+#[derive(Debug)]
+struct Pack {
+    id: u64,
+    file: fs::File,
+    /// Sorted by hash.
+    index: Vec<(Hash, Loc)>,
+    pack_path: PathBuf,
+    idx_path: PathBuf,
+}
+
+static PACK_IDS: AtomicU64 = AtomicU64::new(0);
+
+impl Pack {
+    fn find(&self, h: &Hash) -> Option<Loc> {
+        self.index.binary_search_by(|e| e.0 .0.cmp(&h.0)).ok().map(|i| self.index[i].1)
+    }
+}
+
+#[cfg(unix)]
+fn read_at(f: &fs::File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    f.read_exact_at(buf, off)
+}
+
+#[cfg(not(unix))]
+fn read_at(f: &fs::File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = f.try_clone()?;
+    f.seek(SeekFrom::Start(off))?;
+    f.read_exact(buf)
+}
+
+impl Inner {
+    /// Decompressed block at `loc` in pack `p`, via the cache.
+    fn block(&mut self, p: usize, loc: Loc) -> Result<Arc<Vec<u8>>> {
+        let key = (self.packs[p].id, loc.block_off);
+        if let Some((_, b)) = self.cache.iter().find(|(k, _)| *k == key) {
+            return Ok(b.clone());
+        }
+        let mut buf = vec![0u8; loc.block_len as usize];
+        read_at(&self.packs[p].file, &mut buf, loc.block_off)?;
+        let raw = zstd::decode_all(&buf[..]).map_err(|_| Error::Encode("corrupt pack block".into()))?;
+        let b = Arc::new(raw);
+        self.cache.push_front((key, b.clone()));
+        self.cache.truncate(BLOCK_CACHE);
+        Ok(b)
+    }
+
+    /// Entry bytes at `loc` in pack `p`.
+    fn read_entry(&mut self, p: usize, loc: Loc) -> Result<Vec<u8>> {
+        let block = self.block(p, loc)?;
+        let (s, e) = (loc.inner_off as usize, loc.inner_off as usize + loc.len as usize);
+        block.get(s..e).map(<[u8]>::to_vec).ok_or_else(|| Error::Encode("corrupt pack index".into()))
+    }
+
+    fn locate(&self, h: &Hash) -> Option<(usize, Loc)> {
+        self.packs.iter().enumerate().rev().find_map(|(i, p)| p.find(h).map(|l| (i, l)))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Batch {
+    depth: usize,
+    /// Uncompressed entries in insertion order.
+    objects: Vec<(Hash, Vec<u8>)>,
+    index: HashMap<Hash, usize>,
+}
+
+enum Entry {
+    /// A loose zstd file.
+    Loose(Vec<u8>),
+    /// An uncompressed pack entry.
+    Packed(Vec<u8>),
+}
+
+/// Object counts and on-disk bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreStats {
+    pub loose_objects: u64,
+    pub loose_bytes: u64,
+    pub packs: u64,
+    pub packed_objects: u64,
+    pub pack_bytes: u64,
 }
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Store> {
         fs::create_dir_all(dir.join("objects"))?;
-        Ok(Store { dir: dir.to_path_buf() })
+        let mut packs = Vec::new();
+        let pdir = dir.join("packs");
+        if pdir.is_dir() {
+            let mut names: Vec<PathBuf> = fs::read_dir(&pdir)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "idx"))
+                .collect();
+            names.sort();
+            for idx_path in names {
+                let pack_path = idx_path.with_extension("pack");
+                if let Some(p) = load_pack(&idx_path, &pack_path)? {
+                    packs.push(p);
+                }
+            }
+        }
+        let inner = Inner { packs, ..Default::default() };
+        Ok(Store { dir: dir.to_path_buf(), inner: Arc::new(Mutex::new(inner)) })
     }
 
     pub fn dir(&self) -> &Path {
@@ -29,9 +177,99 @@ impl Store {
         self.dir.join("objects").join(&hex[..2]).join(&hex[2..])
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Start (or nest into) a write batch.
+    pub fn begin(&self) {
+        self.lock().batch.get_or_insert_with(Batch::default).depth += 1;
+    }
+
+    /// End a batch level; the outermost one writes the pack.
+    pub fn finish(&self) -> Result<()> {
+        let mut inner = self.lock();
+        let Some(b) = inner.batch.as_mut() else { return Ok(()) };
+        b.depth -= 1;
+        if b.depth > 0 {
+            return Ok(());
+        }
+        let b = inner.batch.take().expect("batch");
+        if b.objects.is_empty() {
+            return Ok(());
+        }
+        let pack = write_pack(&self.dir, b.objects)?;
+        inner.packs.push(pack);
+        Ok(())
+    }
+
+    /// Drop the open batch and its objects (e.g. after an error).
+    pub fn abort(&self) {
+        self.lock().batch = None;
+    }
+
+    /// Run `f` in a batch: finish on success, abort on error.
+    pub fn batch<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.begin();
+        match f() {
+            Ok(v) => {
+                self.finish()?;
+                Ok(v)
+            }
+            Err(e) => {
+                self.abort();
+                Err(e)
+            }
+        }
+    }
+
     pub fn put(&self, obj: &Object) -> Result<Hash> {
+        self.put_with_base(obj, None)
+    }
+
+    /// `put`, and inside a batch store it as a delta against `base` (a
+    /// similar object, e.g. the previous version of the same file) when that
+    /// is clearly smaller.
+    pub fn put_with_base(&self, obj: &Object, base: Option<Hash>) -> Result<Hash> {
         let bytes = bincode::serialize(obj).map_err(|e| Error::Encode(e.to_string()))?;
         let h = Hash::of(&bytes);
+        let in_batch = {
+            let inner = self.lock();
+            let in_pack = inner.locate(&h).is_some();
+            match &inner.batch {
+                Some(b) => {
+                    if b.index.contains_key(&h) || in_pack {
+                        return Ok(h);
+                    }
+                    true
+                }
+                None if in_pack => return Ok(h),
+                None => false,
+            }
+        };
+        // An intact loose copy is enough; a corrupt one is replaced (in the pack).
+        if in_batch && self.path_for(&h).exists() && self.loose_ok(&h) {
+            return Ok(h);
+        }
+        if in_batch {
+            let entry = match base.filter(|b| *b != h) {
+                Some(base) => self.delta_entry(&bytes, &base)?,
+                None => None,
+            };
+            let entry = entry.unwrap_or_else(|| {
+                let mut e = Vec::with_capacity(bytes.len() + 1);
+                e.push(ENTRY_PLAIN);
+                e.extend_from_slice(&bytes);
+                e
+            });
+            let mut inner = self.lock();
+            let b = inner.batch.as_mut().expect("batch still open");
+            if !b.index.contains_key(&h) {
+                b.index.insert(h, b.objects.len());
+                b.objects.push((h, entry));
+            }
+            return Ok(h);
+        }
         let path = self.path_for(&h);
         // An existing file that fails to decode is treated as absent and rewritten.
         if path.exists() && self.get(&h).is_ok() {
@@ -40,38 +278,446 @@ impl Store {
         let parent = path.parent().expect("object path has parent");
         fs::create_dir_all(parent)?;
         let compressed = zstd::encode_all(&bytes[..], 3)?;
-        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".tmp-{}-{}", std::process::id(), n));
-        let write = || -> std::io::Result<()> {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&compressed)?;
-            f.sync_all()?;
-            fs::rename(&tmp, &path)
-        };
-        if let Err(e) = write() {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        write_synced(&path, &compressed)?;
         Ok(h)
     }
 
-    pub fn get(&self, h: &Hash) -> Result<Object> {
-        let path = self.path_for(h);
-        let compressed = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::MissingObject(*h))
+    fn loose_ok(&self, h: &Hash) -> bool {
+        fs::read(self.path_for(h)).is_ok_and(|b| zstd::decode_all(&b[..]).is_ok_and(|raw| Hash::of(&raw) == *h))
+    }
+
+    /// Load packs written by another process since this store was opened.
+    fn rescan(&self) -> Result<bool> {
+        let pdir = self.dir.join("packs");
+        if !pdir.is_dir() {
+            return Ok(false);
+        }
+        let mut inner = self.lock();
+        let known: std::collections::HashSet<PathBuf> = inner.packs.iter().map(|p| p.idx_path.clone()).collect();
+        let mut added = false;
+        for e in fs::read_dir(&pdir)? {
+            let idx_path = e?.path();
+            if idx_path.extension().is_some_and(|x| x == "idx") && !known.contains(&idx_path) {
+                if let Some(p) = load_pack(&idx_path, &idx_path.with_extension("pack"))? {
+                    inner.packs.push(p);
+                    added = true;
+                }
             }
-            Err(e) => return Err(e.into()),
+        }
+        Ok(added)
+    }
+
+    /// A delta entry for `bytes` against `base`, when much smaller than
+    /// compressing it alone and the chain stays short.
+    fn delta_entry(&self, bytes: &[u8], base: &Hash) -> Result<Option<Vec<u8>>> {
+        let depth = match self.entry(base) {
+            Ok(Entry::Loose(_)) => 0,
+            Ok(Entry::Packed(e)) if e.first() == Some(&ENTRY_DELTA) => e[1],
+            Ok(Entry::Packed(_)) => 0,
+            Err(Error::MissingObject(_)) => return Ok(None),
+            Err(e) => return Err(e),
         };
-        let bytes = zstd::decode_all(&compressed[..])?;
+        if depth >= MAX_DELTA_DEPTH {
+            return Ok(None);
+        }
+        let Ok(dict) = self.raw_bytes(base) else { return Ok(None) };
+        let Some(patch) = compress_with_prefix(&dict, bytes) else { return Ok(None) };
+        let alone = zstd::bulk::compress(bytes, 1)?.len();
+        if patch.len() + DELTA_HEADER >= alone * 8 / 10 {
+            return Ok(None);
+        }
+        let mut e = Vec::with_capacity(patch.len() + DELTA_HEADER);
+        e.push(ENTRY_DELTA);
+        e.push(depth + 1);
+        e.extend_from_slice(&base.0);
+        e.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        e.extend_from_slice(&patch);
+        Ok(Some(e))
+    }
+
+    /// Stored form of `h`: from the batch, a loose file, or a pack.
+    fn entry(&self, h: &Hash) -> Result<Entry> {
+        {
+            let inner = self.lock();
+            if let Some(b) = &inner.batch {
+                if let Some(&i) = b.index.get(h) {
+                    return Ok(Entry::Packed(b.objects[i].1.clone()));
+                }
+            }
+        }
+        // Packs before loose files: a pack copy was verified when written,
+        // and replaces a corrupt loose file.
+        {
+            let mut inner = self.lock();
+            if let Some((p, loc)) = inner.locate(h) {
+                return Ok(Entry::Packed(inner.read_entry(p, loc)?));
+            }
+        }
+        match fs::read(self.path_for(h)) {
+            Ok(b) => return Ok(Entry::Loose(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if self.rescan()? {
+            let mut inner = self.lock();
+            if let Some((p, loc)) = inner.locate(h) {
+                return Ok(Entry::Packed(inner.read_entry(p, loc)?));
+            }
+        }
+        Err(Error::MissingObject(*h))
+    }
+
+    /// Uncompressed (bincode) bytes of `h`, resolving delta chains.
+    fn raw_bytes(&self, h: &Hash) -> Result<Vec<u8>> {
+        let bytes = match self.entry(h)? {
+            Entry::Loose(b) => zstd::decode_all(&b[..]).map_err(|_| Error::CorruptObject(*h))?,
+            Entry::Packed(e) => self.decode_entry(h, &e)?,
+        };
         if Hash::of(&bytes) != *h {
             return Err(Error::CorruptObject(*h));
         }
+        Ok(bytes)
+    }
+
+    fn decode_entry(&self, h: &Hash, e: &[u8]) -> Result<Vec<u8>> {
+        let corrupt = || Error::CorruptObject(*h);
+        match e.first() {
+            Some(&ENTRY_PLAIN) => Ok(e[1..].to_vec()),
+            Some(&ENTRY_DELTA) if e.len() >= DELTA_HEADER => {
+                let mut b = [0u8; 32];
+                b.copy_from_slice(&e[2..34]);
+                let len = u32::from_le_bytes(e[34..38].try_into().expect("4 bytes")) as usize;
+                let dict = self.raw_bytes(&Hash(b))?;
+                decompress_with_prefix(&dict, &e[DELTA_HEADER..], len).ok_or_else(corrupt)
+            }
+            _ => Err(corrupt()),
+        }
+    }
+
+    pub fn get(&self, h: &Hash) -> Result<Object> {
+        let bytes = self.raw_bytes(h)?;
         bincode::deserialize(&bytes).map_err(|e| Error::Encode(e.to_string()))
     }
 
     pub fn has(&self, h: &Hash) -> bool {
-        self.path_for(h).exists()
+        let inner = self.lock();
+        inner.batch.as_ref().is_some_and(|b| b.index.contains_key(h))
+            || inner.locate(h).is_some()
+            || self.path_for(h).exists()
+    }
+
+    /// Hashes and paths of all loose objects.
+    fn loose(&self) -> Result<Vec<(Hash, PathBuf)>> {
+        let mut out = Vec::new();
+        for d in fs::read_dir(self.dir.join("objects"))? {
+            let d = d?;
+            if !d.file_type()?.is_dir() {
+                continue;
+            }
+            let prefix = d.file_name().to_string_lossy().to_string();
+            for f in fs::read_dir(d.path())? {
+                let f = f?;
+                let name = f.file_name().to_string_lossy().to_string();
+                if let Ok(h) = format!("{prefix}{name}").parse::<Hash>() {
+                    out.push((h, f.path()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every pack entry: (hash, uncompressed entry, approximate stored bytes).
+    fn pack_entries(&self) -> Result<Vec<(Hash, Vec<u8>, u64)>> {
+        let mut inner = self.lock();
+        let mut locs: Vec<(usize, Hash, Loc)> = Vec::new();
+        for (i, p) in inner.packs.iter().enumerate() {
+            locs.extend(p.index.iter().map(|(h, l)| (i, *h, *l)));
+        }
+        // Block order: each block is decompressed once.
+        locs.sort_by_key(|(i, _, l)| (*i, l.block_off, l.inner_off));
+        let mut out = Vec::with_capacity(locs.len());
+        for (i, h, l) in locs {
+            let block = inner.block(i, l)?;
+            let (s, e) = (l.inner_off as usize, l.inner_off as usize + l.len as usize);
+            let entry = block.get(s..e).ok_or_else(|| Error::Encode("corrupt pack index".into()))?.to_vec();
+            let stored = l.len as u64 * l.block_len as u64 / (block.len() as u64).max(1);
+            out.push((h, entry, stored));
+        }
+        Ok(out)
+    }
+
+    /// Call `f(hash, stored bytes (approximate for packed objects),
+    /// uncompressed bytes)` for every object, once per place it is stored.
+    pub fn for_each_object(&self, mut f: impl FnMut(&Hash, usize, &[u8])) -> Result<()> {
+        for (h, p) in self.loose()? {
+            let b = fs::read(p)?;
+            if let Ok(raw) = zstd::decode_all(&b[..]) {
+                f(&h, b.len(), &raw);
+            }
+        }
+        for (h, e, stored) in self.pack_entries()? {
+            if let Ok(raw) = self.decode_entry(&h, &e) {
+                f(&h, stored as usize, &raw);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<StoreStats> {
+        let mut s = StoreStats::default();
+        for (_, p) in self.loose()? {
+            s.loose_objects += 1;
+            s.loose_bytes += fs::metadata(p)?.len();
+        }
+        let inner = self.lock();
+        for p in &inner.packs {
+            s.packs += 1;
+            s.packed_objects += p.index.len() as u64;
+            let size = |q: &Path| fs::metadata(q).map_or(0, |m| m.len());
+            s.pack_bytes += size(&p.pack_path) + size(&p.idx_path);
+        }
+        Ok(s)
+    }
+
+    /// When there are more than `max_packs` packs, merge all but the largest
+    /// into one. Keeps lookups and open files bounded during long imports
+    /// without rewriting the biggest pack.
+    pub fn consolidate(&self, max_packs: usize) -> Result<bool> {
+        let mut inner = self.lock();
+        if inner.batch.is_some() || inner.packs.len() <= max_packs {
+            return Ok(false);
+        }
+        let largest = (0..inner.packs.len()).max_by_key(|&i| inner.packs[i].index.len()).expect("packs");
+        let mut objects = Vec::new();
+        let mut seen: HashMap<Hash, ()> = HashMap::new();
+        for i in 0..inner.packs.len() {
+            if i == largest {
+                continue;
+            }
+            let mut locs: Vec<(Hash, Loc)> = inner.packs[i].index.clone();
+            locs.sort_by_key(|(_, l)| (l.block_off, l.inner_off));
+            for (h, l) in locs {
+                if seen.insert(h, ()).is_none() {
+                    objects.push((h, inner.read_entry(i, l)?));
+                }
+            }
+        }
+        let pack = write_pack(&self.dir, objects)?;
+        let old: Vec<Pack> = inner.packs.drain(..).collect();
+        for (i, p) in old.into_iter().enumerate() {
+            if i == largest {
+                inner.packs.push(p);
+            } else if p.pack_path != pack.pack_path {
+                let _ = fs::remove_file(&p.idx_path);
+                let _ = fs::remove_file(&p.pack_path);
+            }
+        }
+        inner.packs.push(pack);
+        inner.cache.clear();
+        Ok(true)
+    }
+
+    /// Repack: every loose object and every pack go into one new pack; the
+    /// old files are removed. Nothing is pruned. Returns the object count.
+    pub fn gc(&self) -> Result<usize> {
+        if self.lock().batch.is_some() {
+            return Err(Error::Encode("gc during a write batch".into()));
+        }
+        self.rescan()?;
+        let included: Vec<PathBuf> = self.lock().packs.iter().map(|p| p.pack_path.clone()).collect();
+        let mut seen: HashMap<Hash, ()> = HashMap::new();
+        let mut objects: Vec<(Hash, Vec<u8>)> = Vec::new();
+        let mut loose = self.loose()?;
+        // Only intact objects move into the pack; corrupt loose files stay.
+        loose.retain(|(h, p)| {
+            let Ok(bytes) = fs::read(p) else { return false };
+            let Ok(raw) = zstd::decode_all(&bytes[..]) else { return false };
+            if Hash::of(&raw) != *h {
+                return false;
+            }
+            if seen.insert(*h, ()).is_none() {
+                let mut e = Vec::with_capacity(raw.len() + 1);
+                e.push(ENTRY_PLAIN);
+                e.extend_from_slice(&raw);
+                objects.push((*h, e));
+            }
+            true
+        });
+        for (h, e, _) in self.pack_entries()? {
+            if seen.insert(h, ()).is_none() {
+                objects.push((h, e));
+            }
+        }
+        let n = objects.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut inner = self.lock();
+        let pack = write_pack(&self.dir, objects)?;
+        // Only the packs read above are replaced; one written meanwhile stays.
+        let old: Vec<Pack> = inner.packs.drain(..).collect();
+        for p in old {
+            if p.pack_path == pack.pack_path {
+                continue;
+            }
+            if included.contains(&p.pack_path) {
+                let _ = fs::remove_file(&p.idx_path);
+                let _ = fs::remove_file(&p.pack_path);
+            } else {
+                inner.packs.push(p);
+            }
+        }
+        inner.packs.push(pack);
+        inner.cache.clear();
+        drop(inner);
+        for (_, p) in loose {
+            let _ = fs::remove_file(&p);
+            if let Some(d) = p.parent() {
+                let _ = fs::remove_dir(d);
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// zstd "patch-from": compress `data` referencing `prefix` (the base
+/// object's bytes) with a window covering both and long-distance matching.
+fn compress_with_prefix(prefix: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    use zstd::zstd_safe::{CCtx, CParameter};
+    let mut c = CCtx::create();
+    c.set_parameter(CParameter::CompressionLevel(3)).ok()?;
+    c.set_parameter(CParameter::WindowLog(window_log(prefix.len() + data.len()))).ok()?;
+    c.set_parameter(CParameter::EnableLongDistanceMatching(true)).ok()?;
+    c.ref_prefix(prefix).ok()?;
+    let mut out: Vec<u8> = Vec::with_capacity(zstd::zstd_safe::compress_bound(data.len()));
+    c.compress2(&mut out, data).ok()?;
+    Some(out)
+}
+
+fn decompress_with_prefix(prefix: &[u8], payload: &[u8], len: usize) -> Option<Vec<u8>> {
+    use zstd::zstd_safe::{DCtx, DParameter};
+    let mut d = DCtx::create();
+    d.set_parameter(DParameter::WindowLogMax(31)).ok()?;
+    d.ref_prefix(prefix).ok()?;
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    d.decompress(&mut out, payload).ok()?;
+    (out.len() == len).then_some(out)
+}
+
+/// zstd window large enough to reach back into the prefix.
+fn window_log(n: usize) -> u32 {
+    (usize::BITS - n.max(1 << 10).leading_zeros()).clamp(10, 31)
+}
+
+fn load_pack(idx_path: &Path, pack_path: &Path) -> Result<Option<Pack>> {
+    let Ok(idx) = fs::read(idx_path) else { return Ok(None) };
+    let Ok(file) = fs::File::open(pack_path) else { return Ok(None) };
+    if idx.len() < 12 || &idx[..8] != IDX_MAGIC {
+        return Ok(None);
+    }
+    let n = u32::from_le_bytes(idx[8..12].try_into().expect("4 bytes")) as usize;
+    if idx.len() != 12 + n * IDX_ENTRY {
+        return Ok(None);
+    }
+    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"));
+    let mut index = Vec::with_capacity(n);
+    for k in 0..n {
+        let e = &idx[12 + k * IDX_ENTRY..12 + (k + 1) * IDX_ENTRY];
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&e[..32]);
+        let loc = Loc {
+            block_off: u64::from_le_bytes(e[32..40].try_into().expect("8 bytes")),
+            block_len: u32_at(e, 40),
+            inner_off: u32_at(e, 44),
+            len: u32_at(e, 48),
+        };
+        index.push((Hash(h), loc));
+    }
+    index.sort_by_key(|a| a.0 .0);
+    let id = PACK_IDS.fetch_add(1, Ordering::Relaxed);
+    Ok(Some(Pack { id, file, index, pack_path: pack_path.to_path_buf(), idx_path: idx_path.to_path_buf() }))
+}
+
+/// Write `objects` (uncompressed entries) as zstd blocks + index. The index
+/// is written last, so a crash leaves at most an unreferenced pack file.
+fn write_pack(dir: &Path, objects: Vec<(Hash, Vec<u8>)>) -> Result<Pack> {
+    let pdir = dir.join("packs");
+    fs::create_dir_all(&pdir)?;
+    let mut data: Vec<u8> = Vec::new();
+    let mut index: Vec<(Hash, Loc)> = Vec::with_capacity(objects.len());
+    let mut namer = blake3::Hasher::new();
+    let mut block: Vec<u8> = Vec::new();
+    let mut members: Vec<(Hash, u32, u32)> = Vec::new();
+    fn flush(
+        block: &mut Vec<u8>,
+        members: &mut Vec<(Hash, u32, u32)>,
+        data: &mut Vec<u8>,
+        index: &mut Vec<(Hash, Loc)>,
+    ) -> Result<()> {
+        if members.is_empty() {
+            return Ok(());
+        }
+        let z = zstd::bulk::compress(block, 3)?;
+        let block_len = u32::try_from(z.len()).map_err(|_| Error::Encode("pack block over 4 GiB".into()))?;
+        let block_off = data.len() as u64;
+        data.extend_from_slice(&z);
+        for (h, off, len) in members.drain(..) {
+            index.push((h, Loc { block_off, block_len, inner_off: off, len }));
+        }
+        block.clear();
+        Ok(())
+    }
+    for (h, e) in &objects {
+        let len = u32::try_from(e.len()).map_err(|_| Error::Encode("object over 4 GiB".into()))?;
+        if !block.is_empty() && block.len() + e.len() > BLOCK_TARGET {
+            flush(&mut block, &mut members, &mut data, &mut index)?;
+        }
+        members.push((*h, block.len() as u32, len));
+        block.extend_from_slice(e);
+        namer.update(&h.0);
+    }
+    flush(&mut block, &mut members, &mut data, &mut index)?;
+    index.sort_by_key(|a| a.0 .0);
+    let name = namer.finalize().to_hex().to_string();
+    let pack_path = pdir.join(format!("pack-{name}.pack"));
+    let idx_path = pdir.join(format!("pack-{name}.idx"));
+    let mut idx = Vec::with_capacity(12 + index.len() * IDX_ENTRY);
+    idx.extend_from_slice(IDX_MAGIC);
+    idx.extend_from_slice(&(index.len() as u32).to_le_bytes());
+    for (h, l) in &index {
+        idx.extend_from_slice(&h.0);
+        idx.extend_from_slice(&l.block_off.to_le_bytes());
+        idx.extend_from_slice(&l.block_len.to_le_bytes());
+        idx.extend_from_slice(&l.inner_off.to_le_bytes());
+        idx.extend_from_slice(&l.len.to_le_bytes());
+    }
+    write_synced(&pack_path, &data)?;
+    write_synced(&idx_path, &idx)?;
+    mark_format_3(dir);
+    let file = fs::File::open(&pack_path)?;
+    let id = PACK_IDS.fetch_add(1, Ordering::Relaxed);
+    Ok(Pack { id, file, index, pack_path, idx_path })
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".tmp-{}-{}", std::process::id(), n));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(res?)
+}
+
+/// A repository with packs needs a reader that knows them.
+fn mark_format_3(dir: &Path) {
+    let f = dir.join("format");
+    if fs::read_to_string(&f).is_ok_and(|s| s.trim() == "2") {
+        let _ = fs::write(&f, "3\n");
     }
 }
