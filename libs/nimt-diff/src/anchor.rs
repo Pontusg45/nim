@@ -1,6 +1,6 @@
 //! Anchor matcher (spec §4.2), stable `NodeId`s and `Edit` v2 (spec §3.4).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use nimt_core::anchor::{Anchor, AnchorTree, OwnItem};
@@ -37,11 +37,26 @@ pub enum MatchKind {
 pub struct Matching {
     pub new_to_old: Vec<Option<(usize, MatchKind)>>,
     pub old_to_new: Vec<Option<usize>>,
+    /// Anchors already paired through another file pair of the same change;
+    /// the recursion must not pair them again. Empty = none blocked.
+    blocked_old: Vec<bool>,
+    blocked_new: Vec<bool>,
 }
 
 impl Matching {
     fn new(old: usize, new: usize) -> Self {
-        Matching { new_to_old: vec![None; new], old_to_new: vec![None; old] }
+        Matching {
+            new_to_old: vec![None; new],
+            old_to_new: vec![None; old],
+            blocked_old: Vec::new(),
+            blocked_new: Vec::new(),
+        }
+    }
+    fn old_free(&self, o: usize) -> bool {
+        self.old_to_new[o].is_none() && !self.blocked_old.get(o).copied().unwrap_or(false)
+    }
+    fn new_free(&self, n: usize) -> bool {
+        self.new_to_old[n].is_none() && !self.blocked_new.get(n).copied().unwrap_or(false)
     }
     fn pair(&mut self, o: usize, n: usize, kind: MatchKind) {
         self.new_to_old[n] = Some((o, kind));
@@ -102,7 +117,8 @@ pub fn match_change(files: &[(Option<&AnchorTree>, Option<&AnchorTree>)]) -> Cha
     let olds: Vec<&AnchorTree> = files.iter().map(|f| f.0.unwrap_or(&empty)).collect();
     let news: Vec<&AnchorTree> = files.iter().map(|f| f.1.unwrap_or(&empty)).collect();
     // Matchings keyed by (old file, new file).
-    let mut ms: HashMap<(usize, usize), Matching> = HashMap::new();
+    // BTreeMap: deterministic assembly order.
+    let mut ms: BTreeMap<(usize, usize), Matching> = BTreeMap::new();
     for (i, f) in files.iter().enumerate() {
         let mut m = Matching::new(olds[i].len(), news[i].len());
         if let (Some(o), Some(n)) = f {
@@ -130,16 +146,22 @@ pub fn match_change(files: &[(Option<&AnchorTree>, Option<&AnchorTree>)]) -> Cha
     }
 
     let pair_moved = |f: usize, o: usize, g: usize, n: usize, kind: MatchKind,
-                          ms: &mut HashMap<(usize, usize), Matching>,
+                          ms: &mut BTreeMap<(usize, usize), Matching>,
                           ot: &mut Vec<Vec<bool>>,
                           nt: &mut Vec<Vec<bool>>| {
         let m = ms.entry((f, g)).or_insert_with(|| Matching::new(olds[f].len(), news[g].len()));
+        m.blocked_old = ot[f].clone();
+        m.blocked_new = nt[g].clone();
+        m.blocked_old[o] = false;
+        m.blocked_new[n] = false;
         if kind == MatchKind::Exact {
             pair_exact(olds[f], news[g], o, n, m);
         } else {
             m.pair(o, n, kind);
             match_container(olds[f], news[g], Some(o), Some(n), m);
         }
+        m.blocked_old.clear();
+        m.blocked_new.clear();
         refresh(m, f, g, ot, nt);
     };
 
@@ -248,10 +270,10 @@ fn match_container(
     m: &mut Matching,
 ) {
     let free_old = |m: &Matching| -> Vec<usize> {
-        old.children_of(op).iter().copied().filter(|&o| m.old_to_new[o].is_none()).collect()
+        old.children_of(op).iter().copied().filter(|&o| m.old_free(o)).collect()
     };
     let free_new = |m: &Matching| -> Vec<usize> {
-        new.children_of(np).iter().copied().filter(|&n| m.new_to_old[n].is_none()).collect()
+        new.children_of(np).iter().copied().filter(|&n| m.new_free(n)).collect()
     };
     let mut recurse: Vec<(usize, usize)> = Vec::new();
 
@@ -312,7 +334,7 @@ fn match_container(
     }
     cands.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
     for (_, o, n) in cands {
-        if m.old_to_new[o].is_none() && m.new_to_old[n].is_none() {
+        if m.old_free(o) && m.new_free(n) {
             m.pair(o, n, MatchKind::Similar);
             recurse.push((o, n));
         }
@@ -348,7 +370,8 @@ fn pair_exact(old: &AnchorTree, new: &AnchorTree, o: usize, n: usize, m: &mut Ma
     let (oc, nc) = (&old.anchors[o].children, &new.anchors[n].children);
     let same_shape = oc.len() == nc.len()
         && oc.iter().zip(nc).all(|(&a, &b)| old.anchors[a].kind == new.anchors[b].kind);
-    if same_shape {
+    let all_free = oc.iter().all(|&a| m.old_free(a)) && nc.iter().all(|&b| m.new_free(b));
+    if same_shape && all_free {
         for (&a, &b) in oc.iter().zip(nc) {
             pair_exact(old, new, a, b, m);
         }

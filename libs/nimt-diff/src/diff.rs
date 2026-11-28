@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use nimt_core::format::AstFile;
+use nimt_core::format::{AstFile, FLAG_EXTRA};
+use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeRef {
@@ -88,16 +89,55 @@ pub fn diff(old: &AstFile, new: &AstFile) -> DiffResult {
         return DiffResult { edits };
     }
 
-    diff_nodes(old, 0, new, 0, &mut edits);
+    let (oh, nh) = (legacy_hashes(old), legacy_hashes(new));
+    diff_nodes(old, &oh, 0, new, &nh, 0, &mut edits);
     DiffResult { edits }
 }
 
-fn diff_nodes(old: &AstFile, old_idx: u32, new: &AstFile, new_idx: u32, edits: &mut Vec<Edit>) {
-    let (Some(old_node), Some(new_node)) = (old.node(old_idx), new.node(new_idx)) else {
-        return;
-    };
+/// Per-node hash for this named-node diff: `shape_hash` plus every child's
+/// hash *including* comments, so comment edits still show up here (and in
+/// the editor gutter) even though `shape_hash` ignores them.
+fn legacy_hashes(ast: &AstFile) -> Vec<u64> {
+    let mut out = vec![0; ast.nodes.len()];
+    if ast.nodes.is_empty() {
+        return out;
+    }
+    // Preorder via an explicit stack, then fold in reverse (children first).
+    let mut pre = Vec::with_capacity(ast.nodes.len());
+    let mut stack = vec![0u32];
+    while let Some(i) = stack.pop() {
+        pre.push(i);
+        stack.extend(ast.children(i));
+    }
+    for &idx in pre.iter().rev() {
+        let node = &ast.nodes[idx as usize];
+        let mut h = Xxh3::new();
+        h.update(&node.shape_hash.to_le_bytes());
+        if node.flags & FLAG_EXTRA != 0 {
+            h.update(ast.identity_str(node).unwrap_or("").as_bytes());
+        }
+        for c in ast.children(idx) {
+            h.update(&out[c as usize].to_le_bytes());
+        }
+        out[idx as usize] = h.digest();
+    }
+    out
+}
 
-    if old_node.shape_hash == new_node.shape_hash {
+fn diff_nodes(
+    old: &AstFile,
+    oh: &[u64],
+    old_idx: u32,
+    new: &AstFile,
+    nh: &[u64],
+    new_idx: u32,
+    edits: &mut Vec<Edit>,
+) {
+    if old.node(old_idx).is_none() || new.node(new_idx).is_none() {
+        return;
+    }
+
+    if oh[old_idx as usize] == nh[new_idx as usize] {
         return;
     }
 
@@ -128,16 +168,14 @@ fn diff_nodes(old: &AstFile, old_idx: u32, new: &AstFile, new_idx: u32, edits: &
             matched_new[j] = true;
             let new_child = new_children[j];
 
-            let old_child_node = old.node(old_child).unwrap();
-            let new_child_node = new.node(new_child).unwrap();
-            if old_child_node.shape_hash != new_child_node.shape_hash {
+            if oh[old_child as usize] != nh[new_child as usize] {
                 edits.push(Edit::Update {
                     node: node_ref(new, new_child),
                     old: old_ref,
                 });
             }
 
-            diff_nodes(old, old_child, new, new_child, edits);
+            diff_nodes(old, oh, old_child, new, nh, new_child, edits);
         } else {
             edits.push(Edit::Delete { node: old_ref });
         }

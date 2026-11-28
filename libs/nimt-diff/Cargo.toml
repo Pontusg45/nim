@@ -8,6 +8,7 @@ nimt-core.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 similar.workspace = true
+xxhash-rust.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

@@ -55,3 +55,9 @@ fn operator_change_marks_line() {
     let marks = gutter_marks(Some(head), cur, L);
     assert!(marks.contains(&m(1, MarkKind::Modified)), "{marks:?}");
 }
+
+#[test]
+fn added_comment_marks_line() {
+    let marks = gutter_marks(Some("const a = 1;\n"), "const a = 1;\n// note\n", L);
+    assert!(marks.contains(&m(1, MarkKind::Added)), "{marks:?}");
+}

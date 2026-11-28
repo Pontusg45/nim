@@ -26,9 +26,10 @@ pub struct Anchor {
     pub content_hash: [u8; 32],
     /// `Node.shape_hash` of the anchor node.
     pub shape_hash: u64,
-    /// BLAKE3 over own items (child anchors as placeholders).
+    /// BLAKE3 over own tokens (child anchors excluded, so adding or removing
+    /// a child does not change it).
     pub own_content: [u8; 32],
-    /// xxh3 over own non-trivia token texts and child placeholders.
+    /// xxh3 over own non-trivia token texts.
     pub own_shape: u64,
     pub own: Vec<OwnItem>,
     /// Sorted xxh3 hashes of every code (non-trivia) token text in the
@@ -201,10 +202,7 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
                         os.update(text.as_bytes());
                     }
                 }
-                OwnItem::Child(_) => {
-                    oc.update(b"C");
-                    os.update(&u32::MAX.to_le_bytes());
-                }
+                OwnItem::Child(_) => {}
             }
         }
         anchor.own_content = *oc.finalize().as_bytes();

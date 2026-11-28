@@ -202,3 +202,24 @@ fn removed_file_drops_from_map() {
     let map = repo.identities(&c2).unwrap();
     assert!(map.contains_key("a.ts") && !map.contains_key("b.ts"));
 }
+
+#[test]
+fn splices_round_trip_with_repeated_entries() {
+    use nimt_store::identity::{apply_splices, splices};
+    let entry = |v: u64| AnchorEntry { id: nimt_diff::anchor::NodeId(v), object: Hash([0; 32]), shape_hash: v, parent: None };
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = |m: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % m
+    };
+    for _ in 0..5000 {
+        let (la, lb) = (rnd(12) as usize, rnd(12) as usize);
+        let a: Vec<_> = (0..la).map(|_| entry(rnd(6))).collect();
+        let b: Vec<_> = (0..lb).map(|_| entry(rnd(6))).collect();
+        let mut x = a.clone();
+        apply_splices(&mut x, &splices(&a, &b));
+        assert_eq!(x, b, "a={a:?}");
+    }
+}

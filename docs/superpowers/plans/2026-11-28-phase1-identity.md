@@ -93,3 +93,9 @@ Slice notes (2026-11-28):
 
 Tasks 4–8 were done inline (5 tasks, under the subagent threshold), followed by one final branch review.
 Task 7's chain test uses 70 commits (one checkpoint at 64): each commit fsyncs every object, so 130 took about 7 s.
+
+## Final review (2026-11-28)
+
+Fixed: the move pass could hand one old anchor to two new ones and was order-nondeterministic (blocked flags + `BTreeMap`); adding/removing a child produced an empty `Update` (own hashes no longer include child placeholders); `splices` used `similar`'s op indices, wrong with repeated entries (running cursors); the legacy `diff()` and editor gutter missed comment edits once `shape_hash` dropped comments (own hash with extras).
+
+Known limitation: when a file turns from CST into opaque (e.g. non-UTF-8) while an anchor moves out of it, the id is carried correctly but `nimt vcs diff` shows the destination as an `Insert`, not a `Move`, since the opaque side has no anchors to delete.

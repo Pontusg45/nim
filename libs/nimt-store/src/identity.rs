@@ -77,15 +77,23 @@ pub type IdentityMap = BTreeMap<String, Vec<AnchorEntry>>;
 pub fn splices(old: &[AnchorEntry], new: &[AnchorEntry]) -> Vec<Splice> {
     use similar::{capture_diff_slices, Algorithm, DiffOp};
     let mut out: Vec<Splice> = Vec::new();
+    // Positions come from running cursors, not the ops' own indices, which
+    // are not reliable with repeated elements.
+    let (mut op_, mut np) = (0usize, 0usize);
     for op in capture_diff_slices(Algorithm::Myers, old, new) {
-        let (at, remove, ins) = match op {
-            DiffOp::Equal { .. } => continue,
-            DiffOp::Delete { old_index, old_len, .. } => (old_index, old_len, 0..0),
-            DiffOp::Insert { old_index, new_index, new_len } => (old_index, 0, new_index..new_index + new_len),
-            DiffOp::Replace { old_index, old_len, new_index, new_len } => {
-                (old_index, old_len, new_index..new_index + new_len)
+        let (old_len, new_len) = match op {
+            DiffOp::Equal { len, .. } => {
+                op_ += len;
+                np += len;
+                continue;
             }
+            DiffOp::Delete { old_len, .. } => (old_len, 0),
+            DiffOp::Insert { new_len, .. } => (0, new_len),
+            DiffOp::Replace { old_len, new_len, .. } => (old_len, new_len),
         };
+        let (at, remove, ins) = (op_, old_len, np..np + new_len);
+        op_ += old_len;
+        np += new_len;
         // Merge with a directly preceding splice (Delete followed by Insert).
         if let Some(last) = out.last_mut() {
             if (last.at + last.remove) as usize == at {

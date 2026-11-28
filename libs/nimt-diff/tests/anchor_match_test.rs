@@ -219,3 +219,51 @@ fn doc_comment_moves_with_function() {
     assert_eq!(tb.anchors[2].name.as_deref(), Some("f"));
     assert!(e.iter().all(|x| matches!(x, Edit::Move { .. } | Edit::Update { trivia_only: true, .. })), "{e:?}");
 }
+
+#[test]
+fn move_pass_never_reuses_an_old_anchor() {
+    let other_new = tree("class Other { foo() { return 1111 + 2222; } }\n");
+    let old_file = tree("class Old { foo() { return 1111 + 2222; } bar() { b(); } qux() { q(); } }\n");
+    let new_file = tree("class New { foo() { return 1111 + 2222; } bar() { b(); } qux() { q(); } extra() {} }\n");
+    let empty = tree("");
+    for _ in 0..5 {
+        let cm = match_change(&[(Some(&empty), Some(&other_new)), (Some(&old_file), None), (None, Some(&new_file))]);
+        let mut seen = std::collections::HashSet::new();
+        for (g, file) in cm.new_to_old.iter().enumerate() {
+            for (n, x) in file.iter().enumerate() {
+                if let Some((f, o, _)) = x {
+                    assert!(seen.insert((*f, *o)), "old ({f},{o}) reused by new ({g},{n}): {cm:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn change_matching_is_deterministic() {
+    let q = tree("function foo() { return 1; }\n");
+    let p = tree("function foo() { return 1; }\n");
+    let first = format!("{:?}", match_change(&[(Some(&q), None), (Some(&p), Some(&p))]).new_to_old);
+    for _ in 0..10 {
+        let again = format!("{:?}", match_change(&[(Some(&q), None), (Some(&p), Some(&p))]).new_to_old);
+        assert_eq!(first, again);
+    }
+    // The unchanged file keeps its own anchor.
+    assert!(first.contains("Some((1, 0, Exact))"), "{first}");
+}
+
+#[test]
+fn adding_a_child_does_not_update_parent() {
+    let (_, _, _, _, e) = run("class K { a() {} }\n", "class K { a() {} b() {} }\n");
+    assert!(matches!(e.as_slice(), [Edit::Insert { .. }]), "{e:?}");
+    let (_, _, _, _, e) = run("function f() { a(); b(); }\n", "function f() { a(); }\n");
+    assert!(matches!(e.as_slice(), [Edit::Delete { .. }]), "{e:?}");
+}
+
+#[test]
+fn legacy_diff_sees_comments() {
+    let a = parse("const a = 1;\n", Language::TypeScript).unwrap();
+    let b = parse("const a = 1;\n// new comment\n", Language::TypeScript).unwrap();
+    assert!(!nimt_diff::diff(&a, &b).edits.is_empty());
+    assert!(!nimt_diff::diff(&b, &a).edits.is_empty());
+}
