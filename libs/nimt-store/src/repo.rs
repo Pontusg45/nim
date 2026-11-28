@@ -496,6 +496,9 @@ impl Repo {
             edits.files.sort_by(|a, b| a.path.cmp(&b.path));
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
+        // A full checkpoint is stored as a pack delta against the previous
+        // one (they differ little), keeping lookups bounded and packs small.
+        let mut pack_base = None;
         let obj = match parent {
             Some(p) => {
                 let base = self.change(&p)?.identities;
@@ -503,12 +506,17 @@ impl Repo {
                 if depth < CHECKPOINT_INTERVAL {
                     IdentityObject::Delta { base, depth, files: delta(&parent_ids, &out) }
                 } else {
+                    let mut cur = base;
+                    while let IdentityObject::Delta { base: b, .. } = self.identity_object(&cur)? {
+                        cur = b;
+                    }
+                    pack_base = Some(cur);
                     IdentityObject::Full { files: out }
                 }
             }
             None => IdentityObject::Full { files: out },
         };
-        Ok((self.store.put(&Object::Identities(obj))?, edits))
+        Ok((self.store.put_with_base(&Object::Identities(obj), pack_base)?, edits))
     }
 
     /// Anchor tree and stored ids of `path` at `rev`, if they still line up.
