@@ -8,6 +8,7 @@ use gpui::{
     actions, div, prelude::*, px, rgb, rgba, Context, EventEmitter, FocusHandle, KeyDownEvent,
     MouseButton, ScrollHandle, SharedString, Task, Window,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -81,6 +82,9 @@ fn find_in_line(line: &str, needle: &str, case: bool) -> Option<usize> {
 fn make_hit(line_no: usize, line: &str, start: usize, end: usize) -> Hit {
     let col = line[..start].chars().count() + 1;
     let line = line.trim_end_matches(['\r', '\n']);
+    // The match may reach into the stripped line ending: clamp.
+    let start = start.min(line.len());
+    let end = end.clamp(start, line.len());
     // Drop leading whitespace, then elide a long prefix / suffix.
     let lead = line.len() - line.trim_start().len();
     let mut from = lead.min(start);
@@ -119,6 +123,21 @@ pub fn search_text(text: &str, needle: &str, case: bool, room: usize) -> (Vec<Hi
 /// `MAX_FILE_BYTES`; stops at `max` matches (setting `truncated`) or when
 /// `cancel` is set (returning what was found so far).
 pub fn search(root: &Path, needle: &str, case: bool, max: usize, cancel: &AtomicBool) -> SearchResults {
+    search_with(root, needle, case, max, cancel, &HashMap::new())
+}
+
+/// `search`, reading files found in `overlay` (absolute path -> text of an
+/// open buffer with unsaved edits) from there instead of from disk.
+pub fn search_with(
+    root: &Path,
+    needle: &str,
+    case: bool,
+    max: usize,
+    cancel: &AtomicBool,
+    overlay: &HashMap<PathBuf, String>,
+) -> SearchResults {
+    let needle = needle.trim_matches(['\r', '\n']).replace(['\r', '\n'], "");
+    let needle = needle.as_str();
     let mut out = SearchResults::default();
     if needle.is_empty() {
         return out;
@@ -129,15 +148,20 @@ pub fn search(root: &Path, needle: &str, case: bool, max: usize, cancel: &Atomic
             break;
         }
         let path = root.join(&rel);
-        match std::fs::metadata(&path) {
-            Ok(m) if m.len() <= MAX_FILE_BYTES => {}
-            _ => continue,
-        }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        if is_binary(&bytes) {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(bytes) else { continue };
+        let text = if let Some(t) = overlay.get(&path) {
+            t.clone()
+        } else {
+            match std::fs::metadata(&path) {
+                Ok(m) if m.len() <= MAX_FILE_BYTES => {}
+                _ => continue,
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            if is_binary(&bytes) {
+                continue;
+            }
+            let Ok(text) = String::from_utf8(bytes) else { continue };
+            text
+        };
         let (hits, more) = search_text(&text, needle, case, max - total);
         total += hits.len();
         if !hits.is_empty() {
@@ -161,6 +185,8 @@ pub struct ProjectSearch {
     searching: bool,
     cancel: Arc<AtomicBool>,
     task: Option<Task<()>>,
+    /// Open buffers with unsaved edits: absolute path -> text.
+    dirty: HashMap<PathBuf, String>,
     scroll: ScrollHandle,
     pub focus: FocusHandle,
 }
@@ -181,6 +207,7 @@ impl ProjectSearch {
             searching: false,
             cancel: Arc::new(AtomicBool::new(false)),
             task: None,
+            dirty: HashMap::new(),
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
         }
@@ -188,6 +215,20 @@ impl ProjectSearch {
 
     pub fn set_root(&mut self, root: PathBuf) {
         self.root = Some(root);
+    }
+
+    pub fn set_dirty(&mut self, dirty: HashMap<PathBuf, String>) {
+        self.dirty = dirty;
+    }
+
+    /// Cancel any running search and drop its results (panel closed).
+    pub fn reset(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.task = None;
+        self.searching = false;
+        self.results = SearchResults::default();
+        self.selected = 0;
+        self.dirty.clear();
     }
 
     fn run(&mut self, cx: &mut Context<Self>) {
@@ -205,10 +246,11 @@ impl ProjectSearch {
         self.cancel = cancel.clone();
         self.searching = true;
         let (q, case) = (self.query.clone(), self.case);
+        let dirty = self.dirty.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { search(&root, &q, case, MAX_RESULTS, &cancel) })
+                .spawn(async move { search_with(&root, &q, case, MAX_RESULTS, &cancel, &dirty) })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 s.results = res;
@@ -254,7 +296,7 @@ impl ProjectSearch {
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(ch) = typed_text(e) {
-            self.query.push_str(ch);
+            self.query.push_str(&ch.replace(['\r', '\n'], ""));
             self.run(cx);
         }
     }
@@ -264,7 +306,7 @@ impl ProjectSearch {
     }
     fn paste(&mut self, _: &SearchPaste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
-            self.query.push_str(&one_line(&t));
+            self.query.push_str(&one_line(&t).replace(['\r', '\n'], ""));
             self.run(cx);
         }
     }
@@ -286,7 +328,7 @@ impl ProjectSearch {
         self.open(self.selected, cx);
     }
     fn close(&mut self, _: &SearchClose, _: &mut Window, cx: &mut Context<Self>) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.reset();
         cx.emit(CloseSearch);
     }
 }
@@ -509,6 +551,31 @@ mod tests {
         std::fs::write(d.path().join("ok.txt"), "needle").unwrap();
         assert_eq!(run(d.path(), "needle", true, 10).files.len(), 1);
         assert_eq!(run(d.path(), "", true, 10).total(), 0);
+    }
+
+    #[test]
+    fn crlf_lines_and_crlf_query_do_not_panic() {
+        let (hits, _) = search_text("foo\r\nbar\r\n", "foo\r", true, 10);
+        assert!(hits.is_empty() || hits[0].text.starts_with("foo"));
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.txt"), "needle\r\nneedle").unwrap();
+        let r = search(d.path(), "needle\r\n", true, 10, &AtomicBool::new(false));
+        assert_eq!(r.total(), 2);
+        let hit = &search_text("x needle\r\n", "needle", true, 5).0[0];
+        assert_eq!(&hit.text[hit.m_start..hit.m_end], "needle");
+    }
+
+    #[test]
+    fn overlay_beats_disk_for_dirty_buffers() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.txt"), "old text\n").unwrap();
+        std::fs::write(d.path().join("b.txt"), "unsaved here\n").unwrap();
+        let mut ov = HashMap::new();
+        ov.insert(d.path().join("a.txt"), "brand new unsaved\n".to_string());
+        let c = AtomicBool::new(false);
+        assert_eq!(search_with(d.path(), "unsaved", true, 10, &c, &ov).total(), 2);
+        assert_eq!(search_with(d.path(), "old", true, 10, &c, &ov).total(), 0);
+        assert_eq!(search_with(d.path(), "old", true, 10, &c, &HashMap::new()).total(), 1);
     }
 
     #[test]

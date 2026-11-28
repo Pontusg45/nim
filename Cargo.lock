@@ -3762,9 +3762,11 @@ dependencies = [
 name = "nimt-editor"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "futures",
  "gpui",
  "ignore",
+ "libc",
  "nimt-core",
  "nimt-diff",
  "nimt-store",

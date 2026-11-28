@@ -1190,33 +1190,63 @@ impl EditorView {
         cx.notify();
     }
 
-    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_now(cx);
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_formatted(window, cx, |_, _, _, _| {});
     }
 
-    /// Run the language's format command over the buffer (settings). On any
-    /// failure the text is kept and the error goes to the status bar.
-    fn format_on_save(&mut self, cx: &mut Context<Self>) {
+    /// Format (on the background executor, when configured and the file
+    /// exists), then save, then call `done(saved, ..)`. The formatted text
+    /// is applied only if the buffer is unchanged meanwhile; otherwise the
+    /// buffer is saved as is and the status bar says so. Any formatter
+    /// failure keeps the text and goes to the status bar.
+    fn save_formatted(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         self.note = None;
-        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else { return };
-        let Some(cmd) = settings::format_command(&settings::current().format_on_save, &path) else { return };
+        let job = self
+            .buffer
+            .path()
+            .filter(|p| p.exists())
+            .map(|p| p.to_path_buf())
+            .and_then(|p| settings::format_command(&settings::current().format_on_save, &p).map(|c| (c, p)));
+        let Some((cmd, path)) = job else {
+            let ok = self.save_now(cx);
+            done(self, ok, window, cx);
+            return;
+        };
         let old = self.buffer.text();
-        match settings::run_format(&cmd, &old, settings::FORMAT_TIMEOUT) {
-            Ok(new) => {
-                if let Some((range, text)) = settings::minimal_edit(&old, &new) {
-                    let (cursor, anchor) = (self.cursor, self.anchor);
-                    self.buffer.break_undo_group();
-                    self.edit(range.clone(), &text, cx);
-                    self.buffer.break_undo_group();
-                    self.cursor = settings::map_offset(cursor, &range, text.len());
-                    self.anchor = settings::map_offset(anchor, &range, text.len());
+        let input = old.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { settings::run_format(&cmd, &input, settings::FORMAT_TIMEOUT, Some(&path)) })
+                .await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                match result {
+                    Ok(new) if v.buffer.text() == old => {
+                        if let Some((range, text)) = settings::minimal_edit(&old, &new) {
+                            let (cursor, anchor) = (v.cursor, v.anchor);
+                            v.buffer.break_undo_group();
+                            v.edit(range.clone(), &text, cx);
+                            v.buffer.break_undo_group();
+                            v.cursor = settings::map_offset(cursor, &range, text.len());
+                            v.anchor = settings::map_offset(anchor, &range, text.len());
+                        }
+                    }
+                    Ok(_) => v.note = Some("format skipped: buffer changed while formatting".into()),
+                    Err(e) => {
+                        eprintln!("nimt-editor: {e}");
+                        v.note = Some(e);
+                    }
                 }
-            }
-            Err(e) => {
-                eprintln!("nimt-editor: {e}");
-                self.note = Some(e);
-            }
-        }
+                let ok = v.save_now(cx);
+                done(v, ok, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Re-apply settings that live in the view (tab size).
@@ -1250,7 +1280,6 @@ impl EditorView {
                 return false;
             }
         }
-        self.format_on_save(cx);
         let ok = match self.buffer.save() {
             Ok(()) => {
                 self.recompute();
@@ -1293,6 +1322,18 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.request_close_then_or(then, |_, _| {}, window, cx)
+    }
+
+    /// Like `request_close_then`, with `cancel` run when the user answers
+    /// Cancel/Stay or the save fails.
+    pub fn request_close_then_or(
+        &mut self,
+        then: impl Fn(&mut Window, &mut App) + 'static,
+        cancel: impl Fn(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.buffer.is_dirty() {
             then(window, cx);
             return true;
@@ -1314,12 +1355,16 @@ impl EditorView {
             let _ = this.update_in(cx, |v, window, cx| {
                 v.prompting = false;
                 match answer.map_or(CloseAction::Stay, close_action) {
-                    CloseAction::Stay => {}
+                    CloseAction::Stay => cancel(window, cx),
                     CloseAction::Proceed => then(window, cx),
                     CloseAction::SaveThenProceed => {
-                        if v.save_now(cx) {
-                            then(window, cx);
-                        }
+                        v.save_formatted(window, cx, move |_, ok, window, cx| {
+                            if ok {
+                                then(window, cx);
+                            } else {
+                                cancel(window, cx);
+                            }
+                        });
                     }
                 }
             });
@@ -1334,6 +1379,11 @@ impl EditorView {
 
     pub fn is_dirty(&self) -> bool {
         self.buffer.is_dirty()
+    }
+
+    /// The buffer text (for project search over unsaved edits).
+    pub fn buffer_text(&self) -> String {
+        self.buffer.text()
     }
 
     pub fn name(&self) -> &str {

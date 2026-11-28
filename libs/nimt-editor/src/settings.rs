@@ -22,7 +22,7 @@ pub struct Settings {
     pub theme: ThemeKind,
     pub soft_wrap: bool,
     pub tab_size: Option<usize>,
-    /// extension -> shell command (stdin -> stdout); `{path}` is substituted.
+    /// extension -> shell command (stdin -> stdout); `{path}` is replaced by `"$NIMT_PATH"`.
     pub format_on_save: BTreeMap<String, String>,
     /// extension -> language server command.
     pub lsp: BTreeMap<String, String>,
@@ -128,18 +128,42 @@ pub fn load_from(path: &Path) -> (Settings, Option<String>) {
     }
 }
 
-/// Set `font_size` in the settings file, keeping every other key.
+/// Set `font_size` in the settings file, keeping every other key. An
+/// existing file that cannot be read or parsed is left untouched (error).
+/// The write is atomic (temp file + rename).
 pub fn save_font_size(path: &Path, size: f32) -> std::io::Result<()> {
-    let mut obj = match std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-        Some(Value::Object(o)) => o,
-        _ => Map::new(),
+    use std::io::{Error, ErrorKind};
+    let mut obj = match std::fs::read_to_string(path) {
+        Ok(t) => match serde_json::from_str::<Value>(&t) {
+            Ok(Value::Object(o)) => o,
+            _ => return Err(Error::new(ErrorKind::InvalidData, "existing settings.json is not a valid JSON object")),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => Map::new(),
+        Err(e) => return Err(e),
     };
-    obj.insert("font_size".into(), Value::from(size as f64));
+    // One decimal: 14.1f32 must not be stored as 14.100000190734863.
+    let rounded = (size as f64 * 10.0).round() / 10.0;
+    obj.insert("font_size".into(), Value::from(rounded));
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let text = serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default();
-    std::fs::write(path, text + "\n")
+    let text = serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default() + "\n";
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let res = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Persist `size`; returns whether the file's stamp before the write was
+/// the one we last loaded (so the post-write stamp may be adopted).
+pub fn write_back(path: &Path, size: f32, loaded: Option<FileStamp>) -> std::io::Result<bool> {
+    let matched = FileStamp::of(path) == loaded;
+    save_font_size(path, size)?;
+    Ok(matched)
 }
 
 // ---- process-wide current settings ----
@@ -207,8 +231,11 @@ pub fn adjust_font(delta: Option<f32>) {
         };
         g.settings.font_size = size;
         if let Some(path) = settings_path() {
-            match save_font_size(&path, size) {
-                Ok(()) => g.stamp = FileStamp::of(&path),
+            // save_font_size re-reads the file, so other keys are the latest.
+            match write_back(&path, size, g.stamp) {
+                Ok(true) => g.stamp = FileStamp::of(&path),
+                // The user edited the file meanwhile: pick up their edits.
+                Ok(false) => apply_file(g),
                 Err(e) => g.note = Some(format!("cannot save settings.json: {e}")),
             }
         }
@@ -217,57 +244,106 @@ pub fn adjust_font(delta: Option<f32>) {
 
 // ---- format on save ----
 
-/// The command for `path`'s extension, `{path}` replaced by the quoted path.
+/// The command for `path`'s extension. `{path}` becomes `"$NIMT_PATH"`
+/// (a double-quoted variable reference, safe inside user quotes too); the
+/// runner passes the real path in the `NIMT_PATH` environment variable.
 pub fn format_command(map: &BTreeMap<String, String>, path: &Path) -> Option<String> {
     let ext = path.extension()?.to_str()?;
     let cmd = map.get(ext)?.trim();
     if cmd.is_empty() {
         return None;
     }
-    let quoted = format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"));
-    Some(cmd.replace("{path}", &quoted))
+    Some(substitute_path(cmd))
 }
 
-/// Pipe `text` through `cmd` (run by `sh -c`): stdout on success; an error
-/// message on a non-zero exit, spawn failure or timeout.
-pub fn run_format(cmd: &str, text: &str, timeout: Duration) -> Result<String, String> {
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("format: cannot run `{cmd}`: {e}"))?;
+/// Replace each `{path}` with a reference to `$NIMT_PATH` that is safe in
+/// its quoting context: `"$NIMT_PATH"` bare, `$NIMT_PATH` inside user double
+/// quotes, `'"$NIMT_PATH"'` inside user single quotes.
+fn substitute_path(cmd: &str) -> String {
+    let (mut out, mut single, mut double) = (String::new(), false, false);
+    let mut rest = cmd;
+    while let Some(c) = rest.chars().next() {
+        if let Some(r) = rest.strip_prefix("{path}") {
+            out.push_str(if single {
+                "'\"$NIMT_PATH\"'"
+            } else if double {
+                "$NIMT_PATH"
+            } else {
+                "\"$NIMT_PATH\""
+            });
+            rest = r;
+            continue;
+        }
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '\\' if !single => {
+                out.push(c);
+                rest = &rest[1..];
+                if let Some(n) = rest.chars().next() {
+                    out.push(n);
+                    rest = &rest[n.len_utf8()..];
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// Pipe `text` through `cmd` (run by `sh -c` in its own process group, with
+/// `NIMT_PATH` set to `path`): stdout on success; an error message on a
+/// non-zero exit, spawn failure or timeout (the whole group is killed).
+pub fn run_format(cmd: &str, text: &str, timeout: Duration, path: Option<&Path>) -> Result<String, String> {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(cmd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(p) = path {
+        command.env("NIMT_PATH", p);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|e| format!("format: cannot run `{cmd}`: {e}"))?;
+    let pgid = child.id() as i32;
     let mut stdin = child.stdin.take();
     let input = text.to_string();
-    let writer = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         if let Some(si) = stdin.as_mut() {
             let _ = si.write_all(input.as_bytes());
         }
         drop(stdin);
     });
+    let (otx, orx) = std::sync::mpsc::channel();
+    let (etx, erx) = std::sync::mpsc::channel();
     let mut out = child.stdout.take();
     let mut err = child.stderr.take();
-    let reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut s = Vec::new();
         if let Some(o) = out.as_mut() {
             let _ = o.read_to_end(&mut s);
         }
-        s
+        let _ = otx.send(s);
     });
-    let ereader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut s = Vec::new();
         if let Some(o) = err.as_mut() {
             let _ = o.read_to_end(&mut s);
         }
-        s
+        let _ = etx.send(s);
     });
     let start = Instant::now();
+    let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
             Ok(None) if start.elapsed() >= timeout => {
+                timed_out = true;
+                kill_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(format!("format: `{cmd}` timed out after {}s", timeout.as_secs().max(1)));
@@ -276,9 +352,11 @@ pub fn run_format(cmd: &str, text: &str, timeout: Duration) -> Result<String, St
             Err(e) => break Err(format!("format: {e}")),
         }
     };
-    let _ = writer.join();
-    let stdout = reader.join().unwrap_or_default();
-    let stderr = ereader.join().unwrap_or_default();
+    // After a kill never wait long on the readers (an escaped grandchild may
+    // hold the pipes open); otherwise they finish as the process exits.
+    let wait = if timed_out { Duration::from_millis(200) } else { Duration::from_secs(5) };
+    let stdout = orx.recv_timeout(wait).unwrap_or_default();
+    let stderr = erx.recv_timeout(if timed_out { Duration::ZERO } else { wait }).unwrap_or_default();
     let st = status?;
     if !st.success() {
         let msg = String::from_utf8_lossy(&stderr);
@@ -287,6 +365,17 @@ pub fn run_format(cmd: &str, text: &str, timeout: Duration) -> Result<String, St
     }
     String::from_utf8(stdout).map_err(|_| format!("format: `{cmd}` produced non-UTF-8 output"))
 }
+
+#[cfg(unix)]
+fn kill_group(pgid: i32) {
+    // SAFETY: plain syscall; negative pid targets the process group.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pgid: i32) {}
 
 /// The smallest single replacement turning `old` into `new`
 /// (range in `old`, replacement text); None when equal.
@@ -396,26 +485,90 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert("rs".to_string(), "fmt --stdin-filepath {path}".to_string());
         let c = format_command(&m, Path::new("/a/it's.rs")).unwrap();
-        assert_eq!(c, r"fmt --stdin-filepath '/a/it'\''s.rs'");
+        assert_eq!(c, r#"fmt --stdin-filepath "$NIMT_PATH""#);
         assert!(format_command(&m, Path::new("/a/b.ts")).is_none());
         assert!(format_command(&m, Path::new("/a/Makefile")).is_none());
     }
 
     #[test]
     fn format_pipes_through_cat() {
-        assert_eq!(run_format("cat", "hello\nworld\n", FORMAT_TIMEOUT).unwrap(), "hello\nworld\n");
-        assert_eq!(run_format("tr a-z A-Z", "abc", FORMAT_TIMEOUT).unwrap(), "ABC");
+        assert_eq!(run_format("cat", "hello\nworld\n", FORMAT_TIMEOUT, None).unwrap(), "hello\nworld\n");
+        assert_eq!(run_format("tr a-z A-Z", "abc", FORMAT_TIMEOUT, None).unwrap(), "ABC");
     }
 
     #[test]
     fn format_failure_and_timeout() {
-        let e = run_format("echo boom >&2; exit 3", "x", FORMAT_TIMEOUT).unwrap_err();
+        let e = run_format("echo boom >&2; exit 3", "x", FORMAT_TIMEOUT, None).unwrap_err();
         assert!(e.contains("failed (3)") && e.contains("boom"), "{e}");
         let t = Instant::now();
-        let e = run_format("sleep 5", "x", Duration::from_millis(200)).unwrap_err();
+        let e = run_format("sleep 5", "x", Duration::from_millis(200), None).unwrap_err();
         assert!(e.contains("timed out"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(3));
-        assert!(run_format("definitely-not-a-command-xyz", "x", FORMAT_TIMEOUT).is_err());
+        assert!(run_format("definitely-not-a-command-xyz", "x", FORMAT_TIMEOUT, None).is_err());
+    }
+
+    #[test]
+    fn format_path_via_env_is_quote_safe() {
+        let mut m = BTreeMap::new();
+        m.insert("rs".to_string(), "echo {path} | tr -d '\\n'; cat >/dev/null".to_string());
+        let p = Path::new("/a/it's $x.rs");
+        let c = format_command(&m, p).unwrap();
+        assert_eq!(run_format(&c, "x", FORMAT_TIMEOUT, Some(p)).unwrap(), "/a/it's $x.rs");
+    }
+
+    #[test]
+    fn path_substitution_follows_quote_context() {
+        assert_eq!(substitute_path("f {path}"), r#"f "$NIMT_PATH""#);
+        assert_eq!(substitute_path(r#"f "{path}""#), r#"f "$NIMT_PATH""#);
+        assert_eq!(substitute_path("f '{path}'"), r#"f ''"$NIMT_PATH"''"#);
+        let p = Path::new("/a/it's $x \"q\".rs");
+        for (tpl, want) in [("echo '{path}'", 1), (r#"echo "{path}""#, 1), ("echo {path}", 1)] {
+            let mut m = BTreeMap::new();
+            m.insert("rs".to_string(), format!("{tpl} | tr -d '\\n'; cat >/dev/null"));
+            let c = format_command(&m, p).unwrap();
+            let out = run_format(&c, "x", FORMAT_TIMEOUT, Some(p)).unwrap();
+            assert!(out.contains("$x") || want == 0, "{tpl} -> {out}");
+        }
+    }
+
+    #[test]
+    fn timeout_kills_process_group() {
+        let d = tempfile::tempdir().unwrap();
+        let marker = d.path().join("m");
+        let cmd = format!("(sleep 1; touch '{}') & sleep 5", marker.display());
+        let t = Instant::now();
+        assert!(run_format(&cmd, "", Duration::from_millis(200), None).is_err());
+        assert!(t.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "grandchild survived the kill");
+    }
+
+    #[test]
+    fn save_font_size_refuses_bad_file_rounds_and_is_atomic() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, "{not json").unwrap();
+        assert!(save_font_size(&p, 15.0).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{not json");
+        std::fs::write(&p, "{}").unwrap();
+        save_font_size(&p, 14.1).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().contains("14.1\n") );
+        let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().collect();
+        assert_eq!(names.len(), 1, "temp file left behind");
+    }
+
+    #[test]
+    fn write_back_reports_stamp_match() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, r#"{"theme":"light"}"#).unwrap();
+        let stamp = FileStamp::of(&p);
+        assert!(write_back(&p, 16.0, stamp).unwrap());
+        // The file changed since `stamp`: not adoptable, other keys survive.
+        std::fs::write(&p, r#"{"theme":"dark","soft_wrap":true}"#).unwrap();
+        assert!(!write_back(&p, 17.0, stamp).unwrap());
+        let (s, _) = load_from(&p);
+        assert_eq!((s.font_size, s.theme, s.soft_wrap), (17.0, ThemeKind::Dark, true));
     }
 
     #[test]

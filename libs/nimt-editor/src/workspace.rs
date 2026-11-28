@@ -247,6 +247,7 @@ impl Workspace {
         for v in self.all_views() {
             v.update(cx, |v, cx| v.check_external(cx));
         }
+        self.tree.update(cx, |t, cx| t.refresh(cx));
     }
 
     /// Re-read the bookmark and HEAD hash (background) and the change list.
@@ -375,11 +376,13 @@ impl Workspace {
             let p = &mut self.panes[pi];
             p.active = ps.active.min(p.tabs.len().saturating_sub(1));
         }
+        let kept: Vec<bool> = self.panes.iter().map(|p| !p.tabs.is_empty()).collect();
+        let focused = session::map_active_pane(s.active_pane, &kept);
         self.panes.retain(|p| !p.tabs.is_empty());
         if self.panes.is_empty() {
             self.panes.push(Pane::default());
         }
-        self.focused = s.active_pane.min(self.panes.len() - 1);
+        self.focused = focused.min(self.panes.len() - 1);
         self.want_focus = FocusTarget::Content;
         cx.notify();
         true
@@ -627,12 +630,20 @@ impl Workspace {
         let view = self.panes[pi].tabs[ix].view.clone();
         let ws = cx.entity();
         let v2 = view.clone();
+        let ws2 = cx.entity();
         view.update(cx, |v, cx| {
-            v.request_close_then(
+            v.request_close_then_or(
                 move |window, cx| {
                     ws.update(cx, |ws, cx| {
                         ws.remove_tab(&v2, cx);
                         ws.request_quit(window, cx);
+                    })
+                },
+                // Cancel / Stay / failed save: the quit is off; resume session saves.
+                move |_, cx| {
+                    ws2.update(cx, |ws, cx| {
+                        ws.quitting = false;
+                        ws.save_session(cx);
                     })
                 },
                 window,
@@ -728,7 +739,20 @@ impl Workspace {
     fn open_search(&mut self, _: &FindInProject, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone().or_else(|| std::env::current_dir().ok()) else { return };
         self.switcher = None;
-        self.search.update(cx, |s, _| s.set_root(root));
+        // Unsaved buffers are searched by their text, not the disk's.
+        let mut dirty = std::collections::HashMap::new();
+        for p in &self.panes {
+            for t in &p.tabs {
+                let v = t.view.read(cx);
+                if v.is_dirty() {
+                    dirty.insert(t.path.clone(), v.buffer_text());
+                }
+            }
+        }
+        self.search.update(cx, |s, _| {
+            s.set_root(root);
+            s.set_dirty(dirty);
+        });
         self.search_open = true;
         window.focus(&self.search.read(cx).focus);
         cx.notify();
@@ -736,6 +760,7 @@ impl Workspace {
 
     fn close_search(&mut self, cx: &mut Context<Self>) {
         self.search_open = false;
+        self.search.update(cx, |s, _| s.reset());
         self.want_focus = FocusTarget::Content;
         cx.notify();
     }

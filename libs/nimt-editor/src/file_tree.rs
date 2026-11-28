@@ -35,22 +35,34 @@ pub fn sort_entries(v: &mut [Entry]) {
     });
 }
 
-/// Children of `dir`, respecting .gitignore; skips .git / .nimt / target / node_modules.
+/// Children of `dir`, respecting .gitignore; skips .git / .nimt / target /
+/// node_modules (never `dir` itself). Symlinks to directories count as
+/// directories, unless the link points back at `dir` or one of its ancestors.
 pub fn list_dir(dir: &Path) -> Vec<Entry> {
     let walker = ignore::WalkBuilder::new(dir)
         .require_git(false)
         .hidden(false)
         .max_depth(Some(1))
         .filter_entry(|e| {
-            !matches!(e.file_name().to_str(), Some(".git" | ".nimt" | "target" | "node_modules"))
+            e.depth() == 0 || !matches!(e.file_name().to_str(), Some(".git" | ".nimt" | "target" | "node_modules"))
         })
         .build();
+    let canon_dir = dir.canonicalize().ok();
     let mut out: Vec<Entry> = walker
         .flatten()
         .filter(|e| e.depth() == 1)
-        .map(|e| Entry {
-            name: e.file_name().to_string_lossy().into_owned(),
-            is_dir: e.file_type().is_some_and(|t| t.is_dir()),
+        .map(|e| {
+            let ft = e.file_type();
+            let is_dir = if ft.is_some_and(|t| t.is_symlink()) {
+                std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir())
+                    && match (e.path().canonicalize().ok(), &canon_dir) {
+                        (Some(target), Some(cd)) => !cd.starts_with(&target),
+                        _ => false,
+                    }
+            } else {
+                ft.is_some_and(|t| t.is_dir())
+            };
+            Entry { name: e.file_name().to_string_lossy().into_owned(), is_dir }
         })
         .collect();
     sort_entries(&mut out);
@@ -173,8 +185,27 @@ impl FileTree {
         cx.notify();
     }
 
+    /// Re-read the root and every expanded directory (timer / window
+    /// activation); notifies only when something changed.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        let dirs: Vec<PathBuf> = self.root.iter().cloned().chain(self.expanded.iter().cloned()).collect();
+        for d in dirs {
+            let fresh = list_dir(&d);
+            if self.children.get(&d) != Some(&fresh) {
+                self.children.insert(d, fresh);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     fn toggle(&mut self, dir: &Path, cx: &mut Context<Self>) {
         if !self.expanded.remove(dir) {
+            // Re-expanding shows the directory as it is now, not as cached.
+            self.children.remove(dir);
             self.load(dir);
             self.expanded.insert(dir.to_path_buf());
         }
@@ -273,6 +304,28 @@ mod tests {
         std::fs::write(p.join("src/main.rs"), "").unwrap();
         let got = list_dir(p);
         assert_eq!(got, vec![e("src", true), e(".gitignore", false), e("b.txt", false)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dirs_are_dirs_but_loops_are_not() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        std::fs::create_dir_all(p.join("real/inner")).unwrap();
+        std::os::unix::fs::symlink(p.join("real"), p.join("link")).unwrap();
+        std::os::unix::fs::symlink(p, p.join("real/inner/up")).unwrap();
+        let got = list_dir(p);
+        assert!(got.contains(&e("link", true)), "{got:?}");
+        let inner = list_dir(&p.join("real/inner"));
+        assert_eq!(inner, vec![e("up", false)]);
+    }
+
+    #[test]
+    fn root_is_not_filtered_by_skip_names() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("target");
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        assert_eq!(list_dir(&root), vec![e("x", true)]);
     }
 
     #[test]

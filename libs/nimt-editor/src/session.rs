@@ -2,8 +2,6 @@
 //! dirs) plus the pure pane-layout helpers.
 
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 /// The most panes shown side by side.
@@ -81,9 +79,31 @@ pub fn session_file(root: &Path, home: Option<&Path>) -> Option<PathBuf> {
     if root.join(".nimt").is_dir() {
         return Some(root.join(".nimt").join("editor-session.json"));
     }
-    let mut h = DefaultHasher::new();
-    root.hash(&mut h);
-    Some(home?.join(".config/nimt/sessions").join(format!("{:016x}.json", h.finish())))
+    // Stable across Rust versions and symlinked spellings of the root.
+    let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let digest = blake3::hash(canon.to_string_lossy().as_bytes());
+    let name: String = digest.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    Some(home?.join(".config/nimt/sessions").join(format!("{name}.json")))
+}
+
+/// New index of pane `active` after dropping the panes where `kept` is
+/// false: the same pane if kept, else the nearest kept one (earlier wins a tie).
+pub fn map_active_pane(active: usize, kept: &[bool]) -> usize {
+    let new_ix = |i: usize| kept[..i].iter().filter(|k| **k).count();
+    let n = kept.len();
+    if n == 0 {
+        return 0;
+    }
+    let active = active.min(n - 1);
+    for d in 0..n {
+        if active >= d && kept[active - d] {
+            return new_ix(active - d);
+        }
+        if active + d < n && kept[active + d] {
+            return new_ix(active + d);
+        }
+    }
+    0
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -193,6 +213,26 @@ mod tests {
         s.prune(|_| true);
         assert_eq!(s.panes.len(), MAX_PANES);
         assert_eq!(s.active_pane, MAX_PANES - 1);
+    }
+
+    #[test]
+    fn active_pane_maps_through_dropped_panes() {
+        assert_eq!(map_active_pane(2, &[true, false, true]), 1);
+        assert_eq!(map_active_pane(1, &[true, false, true]), 0); // dropped: nearest, earlier wins
+        assert_eq!(map_active_pane(0, &[false, false, true]), 0);
+        assert_eq!(map_active_pane(1, &[false, false, true]), 0);
+        assert_eq!(map_active_pane(5, &[true, true]), 1);
+        assert_eq!(map_active_pane(0, &[]), 0);
+    }
+
+    #[test]
+    fn session_file_name_is_stable_hash() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("h");
+        let f = session_file(Path::new("/no/such/root"), Some(&home)).unwrap();
+        let name = blake3::hash(b"/no/such/root");
+        let want: String = name.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(f.file_name().unwrap().to_string_lossy(), format!("{want}.json"));
     }
 
     #[test]
