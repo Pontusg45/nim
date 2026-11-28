@@ -99,7 +99,7 @@ struct Loc {
 #[derive(Debug)]
 struct Pack {
     id: u64,
-    file: fs::File,
+    file: Arc<fs::File>,
     /// Sorted by hash.
     index: Vec<(Hash, Loc)>,
     pack_path: PathBuf,
@@ -167,6 +167,23 @@ struct Batch {
     /// Packs already written by this batch (flushed early to bound memory);
     /// removed again if the batch aborts.
     flushed: Vec<(PathBuf, PathBuf)>,
+    /// Entries being written to a pack right now (outside the lock), still
+    /// visible to lookups until the pack is registered.
+    flushing: Option<(Arc<Vec<(Hash, Vec<u8>)>>, HashMap<Hash, usize>)>,
+}
+
+impl Batch {
+    fn get(&self, h: &Hash) -> Option<&[u8]> {
+        if let Some(&i) = self.index.get(h) {
+            return Some(&self.objects[i].1);
+        }
+        let (objs, idx) = self.flushing.as_ref()?;
+        idx.get(h).map(|&i| &objs[i].1[..])
+    }
+
+    fn contains(&self, h: &Hash) -> bool {
+        self.index.contains_key(h) || self.flushing.as_ref().is_some_and(|(_, i)| i.contains_key(h))
+    }
 }
 
 /// A batch buffering more than this writes its entries to a pack early.
@@ -255,7 +272,7 @@ impl Store {
         if b.objects.is_empty() {
             return Ok(());
         }
-        let pack = write_pack(&self.dir, b.objects)?;
+        let pack = write_pack(&self.dir, &b.objects)?;
         inner.packs.push(pack);
         Ok(())
     }
@@ -306,7 +323,7 @@ impl Store {
             let in_pack = inner.locate(&h).is_some();
             match &inner.batch {
                 Some(b) => {
-                    if b.index.contains_key(&h) || in_pack {
+                    if b.contains(&h) || in_pack {
                         return Ok(h);
                     }
                     true
@@ -342,14 +359,45 @@ impl Store {
                 b.index.insert(h, b.objects.len());
                 b.objects.push((h, entry));
             }
-            if b.buffered > flush_at {
-                let objects = std::mem::take(&mut b.objects);
-                b.index.clear();
+            if b.buffered > flush_at && b.flushing.is_none() {
+                // Write the pack outside the lock; the entries stay readable
+                // through `flushing` until it is registered.
+                let objects = Arc::new(std::mem::take(&mut b.objects));
+                let index = std::mem::take(&mut b.index);
                 b.buffered = 0;
-                let pack = write_pack(&self.dir, objects)?;
-                let b = inner.batch.as_mut().expect("batch still open");
-                b.flushed.push((pack.pack_path.clone(), pack.idx_path.clone()));
-                inner.packs.push(pack);
+                b.flushing = Some((objects.clone(), index));
+                drop(inner);
+                let written = write_pack(&self.dir, &objects);
+                let mut inner = self.lock();
+                let pack = match written {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // Put the entries back so the batch stays complete.
+                        if let Some(b) = inner.batch.as_mut() {
+                            if let Some((objs, _)) = b.flushing.take() {
+                                for (h, e) in objs.iter() {
+                                    if !b.index.contains_key(h) {
+                                        b.index.insert(*h, b.objects.len());
+                                        b.objects.push((*h, e.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
+                match inner.batch.as_mut() {
+                    Some(b) => {
+                        b.flushing = None;
+                        b.flushed.push((pack.pack_path.clone(), pack.idx_path.clone()));
+                        inner.packs.push(pack);
+                    }
+                    None => {
+                        // Aborted meanwhile: the pack belongs to nothing.
+                        let _ = fs::remove_file(&pack.idx_path);
+                        let _ = fs::remove_file(&pack.pack_path);
+                    }
+                }
             }
             return Ok(h);
         }
@@ -455,19 +503,14 @@ impl Store {
     fn entry(&self, h: &Hash) -> Result<Entry> {
         {
             let inner = self.lock();
-            if let Some(b) = &inner.batch {
-                if let Some(&i) = b.index.get(h) {
-                    return Ok(Entry::Packed(b.objects[i].1.clone()));
-                }
+            if let Some(e) = inner.batch.as_ref().and_then(|b| b.get(h)) {
+                return Ok(Entry::Packed(e.to_vec()));
             }
         }
         // Packs before loose files: a pack copy was verified when written,
         // and replaces a corrupt loose file.
-        {
-            let mut inner = self.lock();
-            if let Some((p, loc)) = inner.locate(h) {
-                return Ok(Entry::Packed(inner.read_entry(p, loc)?));
-            }
+        if let Some(e) = self.packed_entry(h)? {
+            return Ok(Entry::Packed(e));
         }
         if self.may_be_loose() {
             match fs::read(self.path_for(h)) {
@@ -483,6 +526,29 @@ impl Store {
             }
         }
         Err(Error::MissingObject(*h))
+    }
+
+    /// A pack entry, reading and decompressing its block outside the lock.
+    fn packed_entry(&self, h: &Hash) -> Result<Option<Vec<u8>>> {
+        let (key, file, loc) = {
+            let inner = self.lock();
+            let Some((p, loc)) = inner.locate(h) else { return Ok(None) };
+            let key = (inner.packs[p].id, loc.block_off);
+            if let Some((_, b)) = inner.cache.iter().find(|(k, _)| *k == key) {
+                return Ok(Some(slice_entry(b, loc)?));
+            }
+            (key, inner.packs[p].file.clone(), loc)
+        };
+        let mut buf = vec![0u8; loc.block_len as usize];
+        read_at(&file, &mut buf, loc.block_off)?;
+        let raw = Arc::new(zstd::decode_all(&buf[..]).map_err(|_| Error::Encode("corrupt pack block".into()))?);
+        let e = slice_entry(&raw, loc)?;
+        let mut inner = self.lock();
+        if !inner.cache.iter().any(|(k, _)| *k == key) {
+            inner.cache.push_front((key, raw));
+            inner.cache.truncate(BLOCK_CACHE);
+        }
+        Ok(Some(e))
     }
 
     /// Uncompressed (bincode) bytes of `h`, resolving delta chains.
@@ -530,7 +596,7 @@ impl Store {
 
     pub fn has(&self, h: &Hash) -> bool {
         let inner = self.lock();
-        inner.batch.as_ref().is_some_and(|b| b.index.contains_key(h))
+        inner.batch.as_ref().is_some_and(|b| b.contains(h))
             || inner.locate(h).is_some()
             || (self.may_be_loose() && self.path_for(h).exists())
     }
@@ -691,7 +757,7 @@ impl Store {
                 }
             }
         }
-        let pack = write_pack(&self.dir, objects)?;
+        let pack = write_pack(&self.dir, &objects)?;
         let old: Vec<Pack> = inner.packs.drain(..).collect();
         for (i, p) in old.into_iter().enumerate() {
             if !merge.contains(&i) {
@@ -780,7 +846,7 @@ impl Store {
             return Ok(0);
         }
         let mut inner = self.lock();
-        let pack = if objects.is_empty() { None } else { Some(write_pack(&self.dir, objects)?) };
+        let pack = if objects.is_empty() { None } else { Some(write_pack(&self.dir, &objects)?) };
         let new_path = pack.as_ref().map(|p| p.pack_path.clone());
         // Only the packs read above are replaced; one written meanwhile stays.
         let old: Vec<Pack> = inner.packs.drain(..).collect();
@@ -806,6 +872,11 @@ impl Store {
         }
         Ok(n)
     }
+}
+
+fn slice_entry(block: &[u8], loc: Loc) -> Result<Vec<u8>> {
+    let (s, e) = (loc.inner_off as usize, loc.inner_off as usize + loc.len as usize);
+    block.get(s..e).map(<[u8]>::to_vec).ok_or_else(|| Error::Encode("corrupt pack index".into()))
 }
 
 /// zstd "patch-from": compress `data` referencing `prefix` (the base
@@ -864,12 +935,12 @@ fn load_pack(idx_path: &Path, pack_path: &Path) -> Result<Option<Pack>> {
     }
     index.sort_by_key(|a| a.0 .0);
     let id = PACK_IDS.fetch_add(1, Ordering::Relaxed);
-    Ok(Some(Pack { id, file, index, pack_path: pack_path.to_path_buf(), idx_path: idx_path.to_path_buf() }))
+    Ok(Some(Pack { id, file: Arc::new(file), index, pack_path: pack_path.to_path_buf(), idx_path: idx_path.to_path_buf() }))
 }
 
 /// Write `objects` (uncompressed entries) as zstd blocks + index. The index
 /// is written last, so a crash leaves at most an unreferenced pack file.
-fn write_pack(dir: &Path, objects: Vec<(Hash, Vec<u8>)>) -> Result<Pack> {
+fn write_pack(dir: &Path, objects: &[(Hash, Vec<u8>)]) -> Result<Pack> {
     let pdir = dir.join("packs");
     fs::create_dir_all(&pdir)?;
     let mut data: Vec<u8> = Vec::new();
@@ -896,7 +967,7 @@ fn write_pack(dir: &Path, objects: Vec<(Hash, Vec<u8>)>) -> Result<Pack> {
         block.clear();
         Ok(())
     }
-    for (h, e) in &objects {
+    for (h, e) in objects {
         let len = u32::try_from(e.len()).map_err(|_| Error::Encode("object over 4 GiB".into()))?;
         if !block.is_empty() && block.len() + e.len() > BLOCK_TARGET {
             flush(&mut block, &mut members, &mut data, &mut index)?;
@@ -923,7 +994,7 @@ fn write_pack(dir: &Path, objects: Vec<(Hash, Vec<u8>)>) -> Result<Pack> {
     write_synced(&pack_path, &data)?;
     write_synced(&idx_path, &idx)?;
     mark_format_3(dir);
-    let file = fs::File::open(&pack_path)?;
+    let file = Arc::new(fs::File::open(&pack_path)?);
     let id = PACK_IDS.fetch_add(1, Ordering::Relaxed);
     Ok(Pack { id, file, index, pack_path, idx_path })
 }
