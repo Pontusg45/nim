@@ -4,11 +4,12 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
 use nimt_diff::anchor::{Edit, NodeId};
-use nimt_store::{FileDiff, FileStatus, Repo};
+use nimt_store::{FileDiff, FileStatus, Hash, HistoryOptions, Repo};
+use std::collections::HashMap;
 
 pub fn command() -> Command {
     Command::new("vcs")
-        .about("Version control: init, commit, log, cat, diff")
+        .about("Version control: init, commit, log, cat, diff, blame")
         .subcommand_required(true)
         .subcommand(Command::new("init").about("Create an empty nimt repository in the current directory"))
         .subcommand(
@@ -23,6 +24,18 @@ pub fn command() -> Command {
                 .about("Show structural changes between revisions (default: HEAD vs working copy)")
                 .arg(Arg::new("from").help("Old revision (default: HEAD)"))
                 .arg(Arg::new("to").help("New revision (default: working copy)")),
+        )
+        .subcommand(
+            Command::new("blame")
+                .about("Show the change that last touched each line, per statement/declaration")
+                .arg(Arg::new("path").required(true).help("File path relative to the current directory"))
+                .arg(Arg::new("rev").long("rev").help("Revision (default: HEAD)"))
+                .arg(
+                    Arg::new("ignore-format")
+                        .long("ignore-format")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Skip whitespace/comment-only changes"),
+                ),
         )
         .subcommand(
             Command::new("cat")
@@ -64,6 +77,33 @@ pub fn run(m: &ArgMatches) -> Result<()> {
             let mut out = std::io::stdout().lock();
             for fd in repo.diff(&from, to.as_ref())? {
                 write_file_diff(&mut out, &fd)?;
+            }
+            out.flush()?;
+        }
+        Some(("blame", sub)) => {
+            let repo = Repo::open(&cwd)?;
+            let path = sub.get_one::<String>("path").unwrap();
+            let rev = repo.resolve(sub.get_one::<String>("rev").map(String::as_str).unwrap_or("HEAD"))?;
+            let rel = repo.rel_path(Path::new(path))?;
+            let opts = HistoryOptions { ignore_format: sub.get_flag("ignore-format") };
+            let blame = repo.blame(&rev, &rel, opts)?;
+            let bytes = repo.read_file(Some(rev), &rel)?.unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes);
+            let mut authors: HashMap<Hash, String> = HashMap::new();
+            for b in &blame {
+                if let Some(h) = b.change {
+                    if let std::collections::hash_map::Entry::Vacant(e) = authors.entry(h) {
+                        e.insert(repo.change(&h)?.author);
+                    }
+                }
+            }
+            let width = authors.values().map(|a| a.chars().count()).max().unwrap_or(0);
+            let mut out = std::io::stdout().lock();
+            for (line, b) in text.lines().zip(&blame) {
+                match b.change {
+                    Some(h) => writeln!(out, "{} {:<width$} │ {line}", h.short(), authors[&h])?,
+                    None => writeln!(out, "{} {:<width$} │ {line}", "-".repeat(12), "")?,
+                }
             }
             out.flush()?;
         }

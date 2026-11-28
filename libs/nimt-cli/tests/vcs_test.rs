@@ -167,3 +167,59 @@ fn diff_without_changes_is_empty() {
     nimt(d.path()).args(["vcs", "commit", "-m", "one"]).assert().success();
     assert_eq!(stdout_of(nimt(d.path()).args(["vcs", "diff"])), "");
 }
+
+fn commit_as(dir: &Path, author: &str, msg: &str) -> String {
+    let out = stdout_of(nimt(dir).env("NIMT_AUTHOR", author).args(["vcs", "commit", "-m", msg]));
+    out.trim_start_matches('[').split(']').next().unwrap().to_string()
+}
+
+/// Authors of each blame line.
+fn blame_authors(dir: &Path, args: &[&str]) -> Vec<String> {
+    let mut a = vec!["vcs", "blame"];
+    a.extend_from_slice(args);
+    stdout_of(nimt(dir).args(&a))
+        .lines()
+        .map(|l| l.split_whitespace().nth(1).unwrap_or("").trim_end_matches('│').to_string())
+        .collect()
+}
+
+#[test]
+fn blame_follows_statements_formatting_and_moves() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    nimt(p).args(["vcs", "init"]).assert().success();
+    let f = "function f() {\n  let a = 1;\n  return a;\n}\n";
+    let g = "function g() {\n  return 2;\n}\n";
+    fs::write(p.join("a.ts"), f).unwrap();
+    commit_as(p, "ann", "one");
+    fs::write(p.join("a.ts"), format!("{f}\n{g}")).unwrap();
+    commit_as(p, "bob", "add g");
+    let f2 = f.replace("return a;", "return a + 1;");
+    fs::write(p.join("a.ts"), format!("{f2}\n{g}")).unwrap();
+    commit_as(p, "cy", "edit body");
+    let f3 = f2.replace("  let a = 1;", "    let a  =  1;");
+    fs::write(p.join("a.ts"), format!("{f3}\n{g}")).unwrap();
+    commit_as(p, "dee", "reformat");
+    fs::write(p.join("a.ts"), &f3).unwrap();
+    fs::write(p.join("b.ts"), g.replace("return 2;", "return 3;")).unwrap();
+    commit_as(p, "eve", "move g, edit it");
+
+    assert_eq!(blame_authors(p, &["a.ts"]), ["ann", "dee", "cy", "ann"]);
+    assert_eq!(blame_authors(p, &["--ignore-format", "a.ts"]), ["ann", "ann", "cy", "ann"]);
+    // g's header is unchanged by the move; its edited statement is eve's.
+    assert_eq!(blame_authors(p, &["b.ts"]), ["bob", "eve", "bob"]);
+    assert_eq!(blame_authors(p, &["--rev", "HEAD~1", "a.ts"])[4..], ["bob", "bob", "bob", "bob"]);
+}
+
+#[test]
+fn blame_rejects_text_files() {
+    let d = tempfile::tempdir().unwrap();
+    nimt(d.path()).args(["vcs", "init"]).assert().success();
+    fs::write(d.path().join("notes.txt"), "hi\n").unwrap();
+    commit_as(d.path(), "ann", "one");
+    nimt(d.path())
+        .args(["vcs", "blame", "notes.txt"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a structural"));
+}

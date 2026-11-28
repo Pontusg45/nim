@@ -27,6 +27,14 @@ pub enum Error {
     UnknownRevision(String),
     #[error("ambiguous revision: {0}")]
     AmbiguousRevision(String),
+    #[error("unsupported repository format {found} (expected {expected}); re-create it with `nimt vcs init`")]
+    UnsupportedFormat { found: String, expected: u32 },
+    #[error("path not found: {0}")]
+    PathNotFound(String),
+    #[error("{0} is not a structural (CST) file")]
+    NotStructural(String),
+    #[error("{0}: stored identities do not match the file")]
+    IdentityMismatch(String),
     #[error("object {hash} is not a {expected}")]
     WrongObjectType { hash: Hash, expected: &'static str },
 }

@@ -210,3 +210,89 @@ pub fn anchor_tree(ast: &AstFile) -> AnchorTree {
     }
     tree
 }
+
+/// Anchors that own each line of the source (0-based lines; a trailing
+/// newline does not start a line).
+///
+/// A line's owners are the innermost anchors of the tokens whose text lies on
+/// it. A line with no token text (blank) gets the anchor of the token whose
+/// leading trivia covers it. Lines outside every anchor are empty.
+pub fn line_owners(ast: &AstFile, tree: &AnchorTree) -> Vec<Vec<usize>> {
+    let n = ast.nodes.len();
+    let mut at: Vec<Option<usize>> = vec![None; n];
+    for (a, an) in tree.anchors.iter().enumerate() {
+        if let Some(slot) = at.get_mut(an.node as usize) {
+            *slot = Some(a);
+        }
+    }
+    // Innermost enclosing anchor (inclusive) per node, memoised.
+    let mut enc: Vec<Option<Option<usize>>> = vec![None; n];
+    let mut enclosing = |start: u32| -> Option<usize> {
+        let mut path = Vec::new();
+        let mut cur = Some(start);
+        let found = loop {
+            let Some(i) = cur else { break None };
+            let iu = i as usize;
+            if iu >= n {
+                break None;
+            }
+            if let Some(e) = enc[iu] {
+                break e;
+            }
+            if let Some(a) = at[iu] {
+                path.push(iu);
+                break Some(a);
+            }
+            path.push(iu);
+            cur = ast.nodes[iu].parent_idx();
+        };
+        for p in path {
+            enc[p] = Some(found);
+        }
+        found
+    };
+
+    let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut fallback: Vec<Option<usize>> = vec![None];
+    let mut ends_newline = false;
+    for t in &ast.tokens {
+        let owner = enclosing(t.owner);
+        let (leading, text) = (s(ast, t.leading), s(ast, t.text));
+        for _ in leading.matches('\n') {
+            lines.push(Vec::new());
+            fallback.push(owner);
+        }
+        if !text.is_empty() {
+            if let Some(o) = owner {
+                lines.last_mut().unwrap().push(o);
+            }
+            for _ in text.matches('\n') {
+                lines.push(owner.into_iter().collect());
+                fallback.push(owner);
+            }
+            ends_newline = text.ends_with('\n');
+        } else if !leading.is_empty() {
+            ends_newline = leading.ends_with('\n');
+        }
+    }
+    let trailing = ast.strings.get(ast.trailing).unwrap_or("");
+    for _ in trailing.matches('\n') {
+        lines.push(Vec::new());
+        fallback.push(None);
+    }
+    if !trailing.is_empty() {
+        ends_newline = trailing.ends_with('\n');
+    }
+    if ends_newline {
+        lines.pop();
+        fallback.pop();
+    }
+    for (l, f) in lines.iter_mut().zip(fallback) {
+        if l.is_empty() {
+            l.extend(f);
+        }
+        l.sort_unstable();
+        l.dedup();
+    }
+    lines
+}
