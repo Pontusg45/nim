@@ -75,7 +75,7 @@ impl Session {
             if m != "textDocument/publishDiagnostics" {
                 return None;
             }
-            let (u, ds) = diag::parse_publish(p)?;
+            let (u, _, ds) = diag::parse_publish(p)?;
             (u == uri && want(&ds)).then_some(ds)
         })
     }

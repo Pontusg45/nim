@@ -25,6 +25,8 @@ impl gpui::EventEmitter<OpenLocations> for EditorView {}
 pub(super) struct LspLink {
     mgr: Entity<LspManager>,
     path: PathBuf,
+    root: PathBuf,
+    lang: nimt_core::Language,
     pending: Vec<ChangeEvent>,
     /// Resend the whole text on the next flush (undo, reload).
     full: bool,
@@ -81,9 +83,9 @@ impl EditorView {
         let p2 = path.clone();
         let subs = vec![
             cx.subscribe(&mgr, |this: &mut Self, _, ev: &LspEvent, cx| this.on_lsp_event(ev, cx)),
-            cx.on_release(move |_, cx| mgr2.update(cx, |m, _| m.detach(&p2))),
+            cx.on_release(move |_, cx| mgr2.update(cx, |m, mcx| m.detach(&p2, id, mcx))),
         ];
-        self.lsp = Some(LspLink { mgr, path, pending: Vec::new(), full: false, seq: 0, _subs: subs });
+        self.lsp = Some(LspLink { mgr, path, root: root.to_path_buf(), lang, pending: Vec::new(), full: false, seq: 0, _subs: subs });
         self.lsp_refresh_marks(cx);
     }
 
@@ -91,6 +93,21 @@ impl EditorView {
         match ev {
             LspEvent::Diagnostics(p) if self.lsp.as_ref().is_some_and(|l| &l.path == p) => self.lsp_refresh_marks(cx),
             LspEvent::Status => cx.notify(),
+            // Ownership came to this view: the server has the old owner's text.
+            LspEvent::Resync(p) if self.lsp.as_ref().is_some_and(|l| &l.path == p && l.mgr.read(cx).is_owner(p, cx.entity_id())) => {
+                self.lsp_full(cx)
+            }
+            LspEvent::SettingsChanged => {
+                let Some(link) = &self.lsp else { return };
+                let (mgr, path, root, lang) = (link.mgr.clone(), link.path.clone(), link.root.clone(), link.lang);
+                let (id, text) = (cx.entity_id(), self.buffer.text());
+                mgr.update(cx, |m, mcx| m.attach(&path, lang, &root, id, text, mcx));
+                if let Some(l) = &mut self.lsp {
+                    l.pending.clear();
+                    l.full = false;
+                }
+                self.lsp_refresh_marks(cx);
+            }
             _ => {}
         }
     }

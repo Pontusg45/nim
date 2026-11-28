@@ -88,17 +88,40 @@ pub fn find_program(program: &str) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    // A login shell can hang on a broken profile: give it a few seconds.
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-    let out = Command::new(shell)
+    let mut child = Command::new(shell)
         .arg("-lc")
         .arg(format!("command -v {program}"))
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    let line = String::from_utf8_lossy(&out.stdout).lines().last()?.trim().to_string();
-    (out.status.success() && line.starts_with('/')).then(|| PathBuf::from(line))
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + LOOKUP_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let out = reader.join().ok()?;
+    let line = out.lines().last()?.trim().to_string();
+    (status.success() && line.starts_with('/')).then(|| PathBuf::from(line))
 }
+
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Client {
     /// Start `command` (program plus arguments, whitespace separated) in `cwd`.
@@ -200,6 +223,16 @@ impl Client {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+impl Client {
+    /// Kill the process now (no `shutdown` handshake).
+    pub fn kill(&self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 

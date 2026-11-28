@@ -38,8 +38,15 @@ fn pos_of(v: &Value) -> Option<(u32, u32)> {
     Some((v.get("line")?.as_u64()? as u32, v.get("character")?.as_u64()? as u32))
 }
 
-/// `(uri, diagnostics)` of a `textDocument/publishDiagnostics` notification.
-pub fn parse_publish(params: &Value) -> Option<(String, Vec<Diagnostic>)> {
+/// A publish computed for document version `published` is stale when the
+/// document has moved on (servers that send no version are never stale).
+pub fn is_stale(published: Option<i64>, current: i32) -> bool {
+    published.is_some_and(|v| v < i64::from(current))
+}
+
+/// `(uri, version, diagnostics)` of a `textDocument/publishDiagnostics`
+/// notification.
+pub fn parse_publish(params: &Value) -> Option<(String, Option<i64>, Vec<Diagnostic>)> {
     let uri = params.get("uri")?.as_str()?.to_string();
     let list = params.get("diagnostics")?.as_array()?;
     let diags = list
@@ -55,7 +62,8 @@ pub fn parse_publish(params: &Value) -> Option<(String, Vec<Diagnostic>)> {
             })
         })
         .collect();
-    Some((uri, diags))
+    let version = params.get("version").and_then(Value::as_i64);
+    Some((uri, version, diags))
 }
 
 /// A diagnostic placed on the buffer.
@@ -171,12 +179,22 @@ mod tests {
             {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": "bad"},
             {"nonsense": true}
         ]});
-        let (uri, ds) = parse_publish(&p).unwrap();
+        let (uri, version, ds) = parse_publish(&p).unwrap();
         assert_eq!(uri, "file:///a.rs");
+        assert_eq!(version, None);
         assert_eq!(ds.len(), 2);
         assert_eq!(ds[0].severity, Severity::Warning);
         assert_eq!(ds[0].source.as_deref(), Some("rustc"));
         assert_eq!(ds[1].severity, Severity::Error);
+    }
+
+    #[test]
+    fn publishes_for_older_versions_are_stale() {
+        let p = json!({"uri": "file:///a.rs", "version": 3, "diagnostics": []});
+        assert_eq!(parse_publish(&p).unwrap().1, Some(3));
+        assert!(is_stale(Some(3), 4));
+        assert!(!is_stale(Some(4), 4));
+        assert!(!is_stale(None, 9));
     }
 
     #[test]

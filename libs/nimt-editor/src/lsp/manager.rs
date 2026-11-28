@@ -2,7 +2,7 @@
 //! (workspace root, command), open documents, diagnostics.
 
 use super::client::{initialize_params, Client, Incoming, Reply, SpawnError};
-use super::diag::{parse_publish, Diagnostic};
+use super::diag::{is_stale, parse_publish, Diagnostic};
 use super::nav::{path_to_uri, uri_to_path};
 use super::pos::Encoding;
 use super::sync::{completion_triggers, full_params, incremental_params, ChangeEvent, SyncCaps, SyncKind};
@@ -12,7 +12,7 @@ use futures::StreamExt;
 use gpui::{App, AppContext, Context, Entity, EntityId, EventEmitter, Global};
 use nimt_core::Language;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +42,43 @@ impl LspStatus {
 pub enum LspEvent {
     Diagnostics(PathBuf),
     Status,
+    /// The document's owner view changed: the new owner resends the text.
+    Resync(PathBuf),
+    /// Server commands changed: every linked view attaches again.
+    SettingsChanged,
+}
+
+/// The views showing one document, in attach order; the first owns the
+/// server-side document (sends changes), the others only show diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owners<T: PartialEq + Copy> {
+    ids: Vec<T>,
+}
+
+impl<T: PartialEq + Copy> Owners<T> {
+    pub fn new(first: T) -> Self {
+        Owners { ids: vec![first] }
+    }
+    pub fn add(&mut self, id: T) {
+        if !self.ids.contains(&id) {
+            self.ids.push(id);
+        }
+    }
+    pub fn owner(&self) -> Option<T> {
+        self.ids.first().copied()
+    }
+    pub fn is_owner(&self, id: T) -> bool {
+        self.owner() == Some(id)
+    }
+    /// Remove `id`; true when the owner changed (and someone is left).
+    pub fn remove(&mut self, id: T) -> bool {
+        let was_owner = self.is_owner(id);
+        self.ids.retain(|x| *x != id);
+        was_owner && !self.ids.is_empty()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
 }
 
 /// (settings key, LSP languageId)
@@ -75,7 +112,8 @@ struct Ready {
 }
 
 enum State {
-    Starting,
+    /// The process, once spawned (so it can be killed while initializing).
+    Starting(Option<Arc<Client>>),
     Ready(Ready),
     Missing(String),
     Failed(String),
@@ -90,8 +128,7 @@ struct Doc {
     opened: bool,
     /// Latest text while the server is still starting.
     pending_text: Option<String>,
-    last_view: EntityId,
-    views: usize,
+    views: Owners<EntityId>,
 }
 
 #[derive(Default)]
@@ -120,9 +157,12 @@ pub fn manager(cx: &mut App) -> Entity<LspManager> {
 pub fn shutdown_all(cx: &mut App) {
     if let Some(g) = cx.try_global::<GlobalLsp>() {
         let e = g.0.clone();
-        e.update(cx, |m, _| m.shutdown());
+        e.update(cx, |m, _| m.shutdown(SHUTDOWN_BOUND));
     }
 }
+
+/// Overall time quit may wait for all servers together.
+const SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
 
 /// Canonical absolute path (the manager's document key).
 pub fn doc_key(path: &Path) -> PathBuf {
@@ -151,7 +191,7 @@ impl LspManager {
         let Some(command) = settings::current().lsp.get(label).cloned() else { return };
         let key = ServerKey { root: root.to_path_buf(), command };
         if let Some(d) = self.docs.get_mut(path) {
-            d.views += 1;
+            d.views.add(view);
             return;
         }
         let doc = Doc {
@@ -162,8 +202,7 @@ impl LspManager {
             version: 1,
             opened: false,
             pending_text: Some(text),
-            last_view: view,
-            views: 1,
+            views: Owners::new(view),
         };
         self.docs.insert(path.to_path_buf(), doc);
         if !self.servers.contains_key(&key) {
@@ -192,7 +231,7 @@ impl LspManager {
     }
 
     fn start(&mut self, key: ServerKey, cx: &mut Context<Self>) {
-        self.servers.insert(key.clone(), State::Starting);
+        self.servers.insert(key.clone(), State::Starting(None));
         let (command, root) = (key.command.clone(), key.root.clone());
         cx.spawn(async move |this, cx| {
             let (c2, r2) = (command.clone(), root.clone());
@@ -217,6 +256,20 @@ impl LspManager {
                 Ok((client, mut rx)) => {
                     eprintln!("nimt-editor: lsp: started `{command}` in {}", root.display());
                     let client = Arc::new(client);
+                    // Dropped meanwhile (settings change, quit): stop it.
+                    let wanted = this
+                        .update(cx, |m, _| match m.servers.get_mut(&key) {
+                            Some(State::Starting(slot)) => {
+                                *slot = Some(client.clone());
+                                true
+                            }
+                            _ => false,
+                        })
+                        .unwrap_or(false);
+                    if !wanted {
+                        client.kill();
+                        return;
+                    }
                     let init = client.request("initialize", initialize_params(&root));
                     let (key2, this2, client2) = (key.clone(), this.clone(), client.clone());
                     cx.spawn(async move |cx| {
@@ -239,6 +292,10 @@ impl LspManager {
                             };
                             client.notify("initialized", json!({}));
                             let _ = this.update(cx, |m, cx| {
+                                if !matches!(m.servers.get(&key), Some(State::Starting(_))) {
+                                    client.kill();
+                                    return;
+                                }
                                 eprintln!("nimt-editor: lsp: `{}` ready ({:?}, {:?})", key.command, ready.enc, ready.sync.kind);
                                 m.servers.insert(key.clone(), State::Ready(ready.clone()));
                                 let paths: Vec<PathBuf> =
@@ -256,7 +313,12 @@ impl LspManager {
                                 _ => "exited".to_string(),
                             };
                             eprintln!("nimt-editor: lsp: initialize failed: {why}");
-                            let _ = this.update(cx, fail(State::Failed(why)));
+                            client.kill();
+                            let _ = this.update(cx, |m, cx| {
+                                if matches!(m.servers.get(&key), Some(State::Starting(_))) {
+                                    fail(State::Failed(why))(m, cx);
+                                }
+                            });
                         }
                     }
                 }
@@ -269,9 +331,13 @@ impl LspManager {
         match msg {
             Incoming::Notification { method, params } => {
                 if method == "textDocument/publishDiagnostics" {
-                    let Some((uri, ds)) = parse_publish(&params) else { return };
+                    let Some((uri, version, ds)) = parse_publish(&params) else { return };
                     let Some(path) = uri_to_path(&uri) else { return };
                     let path = if self.docs.contains_key(&path) { path } else { doc_key(&path) };
+                    // Computed for an older text than the server has now.
+                    if self.docs.get(&path).is_some_and(|d| is_stale(version, d.version)) {
+                        return;
+                    }
                     if ds.is_empty() {
                         self.diags.remove(&path);
                     } else {
@@ -294,11 +360,18 @@ impl LspManager {
                 client.respond(id, result);
             }
             Incoming::Closed => {
-                if matches!(self.servers.get(key), Some(State::Ready(_)) | Some(State::Starting)) {
+                if matches!(self.servers.get(key), Some(State::Ready(_)) | Some(State::Starting(_))) {
                     eprintln!("nimt-editor: lsp: `{}` exited", key.command);
                     self.servers.insert(key.clone(), State::Failed("exited".into()));
-                    for d in self.docs.values_mut().filter(|d| &d.server == key) {
+                    let mut cleared = Vec::new();
+                    for (p, d) in self.docs.iter_mut().filter(|(_, d)| &d.server == key) {
                         d.opened = false;
+                        cleared.push(p.clone());
+                    }
+                    for p in cleared {
+                        if self.diags.remove(&p).is_some() {
+                            cx.emit(LspEvent::Diagnostics(p));
+                        }
                     }
                     cx.emit(LspEvent::Status);
                     cx.notify();
@@ -310,7 +383,7 @@ impl LspManager {
     pub fn status(&self, path: &Path) -> Option<(&'static str, LspStatus)> {
         let d = self.docs.get(path)?;
         let st = match self.servers.get(&d.server)? {
-            State::Starting => LspStatus::Starting,
+            State::Starting(_) => LspStatus::Starting,
             State::Ready(_) => LspStatus::Ready,
             State::Missing(m) => LspStatus::Missing(m.clone()),
             State::Failed(f) => LspStatus::Failed(f.clone()),
@@ -334,18 +407,20 @@ impl LspManager {
     /// needed (full sync, another view's edits, or while starting).
     pub fn change(&mut self, path: &Path, view: EntityId, edit: Edit, text: impl FnOnce() -> String) {
         let Some(doc) = self.docs.get_mut(path) else { return };
+        // Only the owner view's edits reach the server.
+        if !doc.views.is_owner(view) {
+            return;
+        }
         let ready = match self.servers.get(&doc.server) {
             Some(State::Ready(r)) if doc.opened => r.clone(),
-            Some(State::Starting) | Some(State::Ready(_)) => {
+            Some(State::Starting(_)) | Some(State::Ready(_)) => {
                 doc.pending_text = Some(text());
-                doc.last_view = view;
                 return;
             }
             _ => return,
         };
         doc.version += 1;
-        let resync = !matches!(edit, Edit::Incremental(_)) || doc.last_view != view;
-        doc.last_view = view;
+        let resync = !matches!(edit, Edit::Incremental(_));
         let changes = match (ready.sync.kind, edit) {
             (SyncKind::None, _) => return,
             (SyncKind::Incremental, Edit::Incremental(c)) if !resync => incremental_params(&c, ready.enc),
@@ -368,11 +443,19 @@ impl LspManager {
         );
     }
 
-    /// A view of `path` went away; the last one closes the document.
-    pub fn detach(&mut self, path: &Path) {
+    /// Does `view` own the server-side document of `path`?
+    pub fn is_owner(&self, path: &Path, view: EntityId) -> bool {
+        self.docs.get(path).is_some_and(|d| d.views.is_owner(view))
+    }
+
+    /// A view of `path` went away; the last one closes the document, and
+    /// when the owner left the next view takes over.
+    pub fn detach(&mut self, path: &Path, view: EntityId, cx: &mut Context<Self>) {
         let Some(d) = self.docs.get_mut(path) else { return };
-        d.views = d.views.saturating_sub(1);
-        if d.views > 0 {
+        if d.views.remove(view) {
+            cx.emit(LspEvent::Resync(path.to_path_buf()));
+        }
+        if !d.views.is_empty() {
             return;
         }
         let d = self.docs.remove(path).unwrap();
@@ -394,13 +477,110 @@ impl LspManager {
         self.docs.get(path).map(|d| d.uri.clone())
     }
 
-    pub fn shutdown(&mut self) {
-        for (key, state) in self.servers.drain() {
-            if let State::Ready(r) = state {
-                eprintln!("nimt-editor: lsp: shutting down `{}`", key.command);
-                r.client.shutdown_blocking(Duration::from_millis(1500));
+    /// Stop every server in parallel, waiting at most `bound` in total;
+    /// servers still starting are killed.
+    pub fn shutdown(&mut self, bound: Duration) {
+        let clients = self.drain_servers(|_| true);
+        self.docs.clear();
+        stop_all(clients, bound);
+    }
+
+    /// Remove the servers `pred` selects; the clients to stop.
+    fn drain_servers(&mut self, pred: impl Fn(&ServerKey) -> bool) -> Vec<(String, Arc<Client>, bool)> {
+        let keys: Vec<ServerKey> = self.servers.keys().filter(|k| pred(k)).cloned().collect();
+        let mut out = Vec::new();
+        for key in keys {
+            match self.servers.remove(&key) {
+                Some(State::Ready(r)) => out.push((key.command, r.client, true)),
+                Some(State::Starting(Some(c))) => out.push((key.command, c, false)),
+                _ => {}
             }
         }
-        self.docs.clear();
+        out
+    }
+
+    /// The settings changed: servers whose command is gone are stopped,
+    /// `Failed` / `Missing` ones are tried again, and every linked view
+    /// attaches its document again (to the new server where it changed).
+    pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        let lsp = settings::current().lsp;
+        let current = |label: &str, key: &ServerKey| lsp.get(label).is_some_and(|c| *c == key.command);
+        let mut drop_docs: Vec<PathBuf> = Vec::new();
+        let mut live: HashSet<ServerKey> = HashSet::new();
+        for (p, d) in &self.docs {
+            let healthy = matches!(self.servers.get(&d.server), Some(State::Ready(_)) | Some(State::Starting(_)));
+            if current(d.label, &d.server) && healthy {
+                live.insert(d.server.clone());
+            } else {
+                drop_docs.push(p.clone());
+            }
+        }
+        for p in drop_docs {
+            if let Some(d) = self.docs.remove(&p) {
+                if let Some(State::Ready(r)) = self.servers.get(&d.server) {
+                    if d.opened {
+                        r.client.notify("textDocument/didClose", json!({"textDocument": {"uri": d.uri}}));
+                    }
+                }
+            }
+            if self.diags.remove(&p).is_some() {
+                cx.emit(LspEvent::Diagnostics(p));
+            }
+        }
+        // Servers no document keeps alive: stop them (Failed / Missing are
+        // forgotten so the next attach tries again).
+        let stale: HashSet<ServerKey> = self.servers.keys().filter(|k| !live.contains(*k)).cloned().collect();
+        let clients = self.drain_servers(|k| stale.contains(k));
+        self.servers.retain(|k, _| !stale.contains(k));
+        std::thread::spawn(move || stop_all(clients, SHUTDOWN_BOUND));
+        cx.emit(LspEvent::SettingsChanged);
+        cx.emit(LspEvent::Status);
+        cx.notify();
+    }
+}
+
+/// `shutdown` / `exit` all `clients` at once (the kill-only ones, still
+/// starting, are killed right away); returns when all are done or `bound`
+/// has passed.
+fn stop_all(clients: Vec<(String, Arc<Client>, bool)>, bound: Duration) {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let n = clients.len();
+    for (command, client, ready) in clients {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            eprintln!("nimt-editor: lsp: shutting down `{command}`");
+            if ready {
+                client.shutdown_blocking(bound.saturating_sub(Duration::from_millis(500)));
+            } else {
+                client.kill();
+            }
+            let _ = tx.send(());
+        });
+    }
+    let deadline = std::time::Instant::now() + bound;
+    for _ in 0..n {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if rx.recv_timeout(left).is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_view_owns_and_ownership_moves_on_close() {
+        let mut o = Owners::new(1u32);
+        o.add(2);
+        o.add(2);
+        assert!(o.is_owner(1) && !o.is_owner(2));
+        assert!(!o.remove(2), "a non-owner leaving changes nothing");
+        o.add(3);
+        assert!(o.remove(1), "owner left: handed over");
+        assert!(o.is_owner(3));
+        assert!(!o.remove(3), "last view: nobody to hand to");
+        assert!(o.is_empty());
     }
 }

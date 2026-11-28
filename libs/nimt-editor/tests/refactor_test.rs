@@ -97,13 +97,13 @@ fn ts_extract_two_results_refused() {
     assert!(e.contains("several"), "{e}");
 }
 
-const RS: &str = "struct S;\nimpl S {\n    fn m(&mut self, a: u32, b: &str) -> u32 {\n        let x: u32 = 1;\n        self.n += a;\n        foo(b);\n        x\n    }\n}\nfn f(p: u32, q: u32) {\n    let mut y = p;\n    y = y + q;\n    println!(\"{}\", y);\n}\n";
+const RS: &str = "struct S;\nimpl S {\n    fn m(&mut self, a: u32, b: &str) -> u32 {\n        let x: u32 = 1;\n        self.n += a;\n        foo(b);\n        x\n    }\n}\nfn f(p: u32, q: u32) {\n    let mut y: u32 = p;\n    y = y + q;\n    println!(\"{}\", y);\n}\n";
 
 #[test]
 fn rust_extract_with_types_and_tail_return() {
-    let x = extract_function(RS, Rust, sel(RS, "let mut y = p;", "y = y + q;")).unwrap();
+    let x = extract_function(RS, Rust, sel(RS, "let mut y: u32 = p;", "y = y + q;")).unwrap();
     let out = apply(RS, &x.edit);
-    assert!(out.contains("fn extracted(p: u32, q: u32) -> /* type */ {\n    let mut y = p;\n    y = y + q;\n    y\n}\n\nfn f(p: u32, q: u32) {\n    let mut y = extracted(p, q);\n"), "{out}");
+    assert!(out.contains("fn extracted(p: u32, q: u32) -> u32 {\n    let mut y: u32 = p;\n    y = y + q;\n    y\n}\n\nfn f(p: u32, q: u32) {\n    let mut y = extracted(p, q);\n"), "{out}");
 }
 
 #[test]
@@ -192,4 +192,54 @@ fn duplicate_statement_and_selection() {
     let e = duplicate_statement(rs, Rust, at..at, at).unwrap();
     assert_eq!(apply(rs, &e), "fn f() {\n    let a = 1;\n    let a = 1;\n}\n");
     assert_eq!(e.cursor, rs.find("let").unwrap() + "let a = 1;\n    ".len());
+}
+
+#[test]
+fn ts_extract_loop_carried_assignment_is_returned() {
+    let src = "function f() {\n  let i = 0;\n  while (i < 5) {\n    work();\n    i++;\n  }\n}\n";
+    let x = extract_function(src, TypeScript, sel(src, "i++;", "i++;")).unwrap();
+    let out = apply(src, &x.edit);
+    assert!(out.contains("function extracted(i) {\n  i++;\n  return i;\n}"), "{out}");
+    assert!(out.contains("    i = extracted(i);\n"), "{out}");
+}
+
+#[test]
+fn rust_extract_loop_carried_assignment_is_returned() {
+    let src = "fn f() {\n    let mut n: u32 = 0;\n    loop {\n        if n > 3 {\n            break;\n        }\n        n += 1;\n    }\n}\n";
+    let x = extract_function(src, Rust, sel(src, "n += 1;", "n += 1;")).unwrap();
+    let out = apply(src, &x.edit);
+    assert!(out.contains("fn extracted(mut n: u32) -> u32 {\n    n += 1;\n    n\n}"), "{out}");
+    assert!(out.contains("        n = extracted(n);\n"), "{out}");
+}
+
+#[test]
+fn ts_extract_keeps_template_literal_lines() {
+    let src = "function f(a: number) {\n  if (a) {\n    const s = `x\n  keep ${a}\n y`;\n    log(s);\n  }\n}\n";
+    let x = extract_function(src, TypeScript, sel(src, "const s", "`;")).unwrap();
+    let out = apply(src, &x.edit);
+    assert!(out.contains("`x\n  keep ${a}\n y`;"), "{out}");
+}
+
+#[test]
+fn rust_extract_refuses_unknown_types_and_moves() {
+    let src = "fn f(v: Vec<u32>) {\n    v.push(1);\n    g();\n}\n";
+    let e = extract_function(src, Rust, sel(src, "v.push(1);", "v.push(1);")).unwrap_err();
+    assert!(e.contains("Copy"), "{e}");
+    let src = "fn f() {\n    let n = 1;\n    g(n);\n}\n";
+    let e = extract_function(src, Rust, sel(src, "g(n);", "g(n);")).unwrap_err();
+    assert!(e.contains("annotate `n`"), "{e}");
+    let src = "fn f() {\n    let n: u32 = 1;\n    let mut y = n;\n    y += 1;\n    g(y);\n}\n";
+    let e = extract_function(src, Rust, sel(src, "let mut y = n;", "y += 1;")).unwrap_err();
+    assert!(e.contains("annotate `y`"), "{e}");
+}
+
+#[test]
+fn rust_extract_carries_generics_and_where_clause() {
+    let src = "fn f<T>(x: T, n: u32) where T: Clone {\n    g(x);\n    h(n);\n}\n";
+    let x = extract_function(src, Rust, sel(src, "h(n);", "h(n);")).unwrap();
+    assert!(!apply(src, &x.edit).contains("<T>(n"), "unrelated generics not carried");
+    let src = "fn f<T>(x: &T, n: u32) where T: Clone {\n    g(x);\n    h(n);\n}\n";
+    let x = extract_function(src, Rust, sel(src, "g(x);", "g(x);")).unwrap();
+    let out = apply(src, &x.edit);
+    assert!(out.contains("fn extracted<T>(x: &T) where T: Clone {\n    g(x);\n}"), "{out}");
 }

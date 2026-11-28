@@ -5,9 +5,11 @@
 //! Extract to function: the selection must be one or more whole, adjacent
 //! statements inside a function. The new function takes the locals the
 //! selection reads from outside as parameters (in order of first use; TS
-//! and Rust types come from the definition's annotation when it has one, a
-//! Rust parameter without one gets a `/* type */` placeholder, a TS one is
-//! left untyped). One local assigned or declared in the selection and used
+//! and Rust types come from the definition's annotation when it has one; a
+//! TS parameter without one is left untyped, a Rust one is refused: annotate
+//! it first. Rust generics of the enclosing fn are carried along when the
+//! types mention them; a local mutated by method call or `&mut` that is not
+//! known to be Copy is refused, as it would be moved instead of mutated). One local assigned or declared in the selection and used
 //! afterwards is returned (`return x;` / tail expression) and assigned at the
 //! call site; several are refused. It is placed as a top-level function
 //! before the enclosing top-level declaration, except when the selection
@@ -130,6 +132,79 @@ fn type_text(text: &str, root: Node, def: &Range<usize>, lang: Language) -> Opti
     }
 }
 
+fn is_copy_type(ty: &str) -> bool {
+    const PRIMS: &[&str] = &[
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool",
+        "char",
+    ];
+    let ty = ty.trim();
+    PRIMS.contains(&ty) || ty.starts_with('&')
+}
+
+fn mentions(ty: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    ty.match_indices(name).any(|(i, m)| {
+        !ty[..i].chars().next_back().is_some_and(word) && !ty[i + m.len()..].chars().next().is_some_and(word)
+    })
+}
+
+/// Names declared by a `type_parameters` node (`T`, `'a`, `const N`).
+fn generic_names(tp: Node, text: &str) -> Vec<String> {
+    let mut c = tp.walk();
+    tp.named_children(&mut c)
+        .filter_map(|k| {
+            let t = text[k.start_byte()..k.end_byte()].trim_start();
+            let t = t.strip_prefix("const ").unwrap_or(t);
+            let n: String = t.chars().take_while(|&ch| ch.is_alphanumeric() || ch == '_' || ch == '\'').collect();
+            (!n.is_empty()).then_some(n)
+        })
+        .collect()
+}
+
+/// Does the selection use local `name` as a method receiver, `&mut` operand
+/// or call argument (a move)?
+fn moved_or_mutated(n: Node, r: &Range<usize>, text: &str, name: &str) -> bool {
+    if n.end_byte() <= r.start || n.start_byte() >= r.end {
+        return false;
+    }
+    if n.kind() == "identifier" && n.start_byte() >= r.start && n.end_byte() <= r.end && &text[n.start_byte()..n.end_byte()] == name {
+        if let Some(p) = n.parent() {
+            let is_val = |q: Node, f: &str| q.child_by_field_name(f).is_some_and(|v| v.id() == n.id());
+            match p.kind() {
+                "field_expression" if is_val(p, "value") => {
+                    if p.parent().is_some_and(|g| g.kind() == "call_expression" && g.child_by_field_name("function").is_some_and(|f| f.id() == p.id())) {
+                        return true;
+                    }
+                }
+                "reference_expression" if is_val(p, "value") => {
+                    let mut c = p.walk();
+                    let has_mut = p.children(&mut c).any(|k| k.kind() == "mutable_specifier");
+                    if has_mut {
+                        return true;
+                    }
+                }
+                "arguments" => return true,
+                _ => {}
+            }
+        }
+    }
+    let mut c = n.walk();
+    let kids: Vec<Node> = n.children(&mut c).collect();
+    kids.into_iter().any(|k| moved_or_mutated(k, r, text, name))
+}
+
+/// Is the line starting at `ls` inside a string / template / raw string?
+fn line_in_string(root: Node, ls: usize) -> bool {
+    let mut n = root.descendant_for_byte_range(ls, ls);
+    while let Some(x) = n {
+        if x.kind().contains("string") && x.start_byte() < ls && ls < x.end_byte() {
+            return true;
+        }
+        n = x.parent();
+    }
+    false
+}
+
 fn all_stmt_kind(k: &str) -> bool {
     k.ends_with("statement") || k.ends_with("declaration")
 }
@@ -233,15 +308,26 @@ pub fn extract_function(text: &str, lang: Language, sel: Range<usize>) -> Result
     // Parameters.
     let mut params: Vec<String> = Vec::new();
     let mut args: Vec<String> = Vec::new();
+    let mut ty_texts: Vec<String> = Vec::new();
     for v in &cap.free {
         let ty = type_text(text, root_node, &v.def, lang);
         args.push(v.name.clone());
-        params.push(match (rust, ty) {
-            (true, Some(ty)) => format!("{}{}: {ty}", if v.assigned { "mut " } else { "" }, v.name),
-            (true, None) => format!("{}{}: /* type */", if v.assigned { "mut " } else { "" }, v.name),
-            (false, Some(ty)) => format!("{}: {ty}", v.name),
-            (false, None) => v.name.clone(),
-        });
+        if rust {
+            let ty = ty.ok_or_else(|| format!("cannot extract: annotate `{}` with a type first", v.name))?;
+            if !is_copy_type(&ty) && moved_or_mutated(root_node, &r, text, &v.name) {
+                return Err(format!(
+                    "cannot extract: `{}` is mutated or moved and `{ty}` is not known to be Copy",
+                    v.name
+                ));
+            }
+            params.push(format!("{}{}: {ty}", if v.assigned { "mut " } else { "" }, v.name));
+            ty_texts.push(ty);
+        } else {
+            params.push(match ty {
+                Some(ty) => format!("{}: {ty}", v.name),
+                None => v.name.clone(),
+            });
+        }
     }
     if let Some(sp) = &self_param {
         params.insert(0, sp.clone());
@@ -263,11 +349,19 @@ pub fn extract_function(text: &str, lang: Language, sel: Range<usize>) -> Result
     };
     let pad = format!("{ind}{unit}");
     let mut body = String::new();
+    let mut line_start = r.start;
     for (i, line) in text[r.clone()].split('\n').enumerate() {
-        let line = if i == 0 { line } else { line.strip_prefix(base.as_str()).unwrap_or(line.trim_start()) };
+        let ls = line_start;
+        line_start += line.len() + 1;
         if i > 0 {
             body.push('\n');
+            // Lines inside a multi-line string / template are content.
+            if line_in_string(root_node, ls) {
+                body.push_str(line.trim_end_matches('\r'));
+                continue;
+            }
         }
+        let line = if i == 0 { line } else { line.strip_prefix(base.as_str()).unwrap_or(line.trim_start()) };
         if !line.trim().is_empty() {
             body.push_str(&pad);
             body.push_str(line.trim_end_matches('\r'));
@@ -279,15 +373,54 @@ pub fn extract_function(text: &str, lang: Language, sel: Range<usize>) -> Result
         body.push_str(&if rust { v.name.clone() } else { format!("return {};", v.name) });
     }
     let ret = match (rust, out_var) {
-        (true, Some(_)) => format!(" -> {}", out_ty.clone().unwrap_or_else(|| "/* type */".into())),
+        (true, Some(v)) => {
+            let ty = out_ty.clone().ok_or_else(|| format!("cannot extract: annotate `{}` with a type first", v.name))?;
+            ty_texts.push(ty.clone());
+            format!(" -> {ty}")
+        }
         _ => String::new(),
     };
+    // Generics of the enclosing fn the types use.
+    let mut generics = String::new();
+    let mut where_clause = String::new();
+    if rust {
+        let mut fnode = root_node.descendant_for_byte_range(f_span.start, f_span.start + 1);
+        while let Some(n) = fnode.filter(|n| n.kind() != "function_item") {
+            fnode = n.parent();
+        }
+        if let Some(fnode) = fnode {
+            if let Some(tp) = fnode.child_by_field_name("type_parameters") {
+                let used = generic_names(tp, text).iter().any(|g| ty_texts.iter().any(|t| mentions(t, g)));
+                if used {
+                    generics = text[tp.start_byte()..tp.end_byte()].to_string();
+                    let mut c = fnode.walk();
+                    let w = fnode.children(&mut c).find(|k| k.kind() == "where_clause");
+                    if let Some(w) = w {
+                        where_clause = format!(" {}", text[w.start_byte()..w.end_byte()].trim_end().trim_end_matches(','));
+                    }
+                }
+            }
+            if !as_method {
+                let mut up = fnode.parent();
+                while let Some(n) = up {
+                    if n.kind() == "impl_item" || n.kind() == "trait_item" {
+                        if let Some(tp) = n.child_by_field_name("type_parameters") {
+                            if let Some(g) = generic_names(tp, text).into_iter().find(|g| ty_texts.iter().any(|t| mentions(t, g))) {
+                                return Err(format!("cannot extract: a type uses the impl's generic parameter `{g}`"));
+                            }
+                        }
+                    }
+                    up = n.parent();
+                }
+            }
+        }
+    }
     let head = match (rust, as_method) {
-        (true, _) => format!("fn {name}"),
+        (true, _) => format!("fn {name}{generics}"),
         (false, true) => format!("{}{name}", if is_static { "static " } else { "" }),
         (false, false) => format!("function {name}"),
     };
-    let new_fn = format!("{ind}{head}({}){ret} {{\n{body}\n{ind}}}\n\n", params.join(", "));
+    let new_fn = format!("{ind}{head}({}){ret}{where_clause} {{\n{body}\n{ind}}}\n\n", params.join(", "));
 
     // Call site.
     let recv = match (as_method, rust) {
@@ -323,8 +456,7 @@ pub fn extract_function(text: &str, lang: Language, sel: Range<usize>) -> Result
 
     let mut after = text.to_string();
     after.replace_range(ins..r.end, &new_text);
-    // Type placeholders are not valid syntax: only check when there are none.
-    if !new_fn.contains("/* type */") && error_count(&after, lang) > error_count(text, lang) {
+    if error_count(&after, lang) > error_count(text, lang) {
         return Err("cannot extract: the result would not parse".into());
     }
     let intents = stmts

@@ -362,5 +362,45 @@ pub fn captures(text: &str, lang: Language, sel: Range<usize>) -> Option<Capture
             out.live_out.push(var_of(*d, was_assigned));
         }
     }
+    // Loop-carried: inside a loop, an outer variable the selection assigns is
+    // read again by the next iteration, so it counts as used after.
+    let loop_body = loop_body_around(tree.root_node(), &sel);
+    if let Some(body) = loop_body {
+        for (r, d) in bound.iter().filter(|(r, _)| inside(r) && assigned.contains(r)) {
+            let def = &an.defs[*d];
+            let outside_body = !(body.start <= def.range.start && def.range.end <= body.end);
+            if def.scope == 0 || inside(&def.range) || !outside_body || out.live_out.iter().any(|v| v.def == def.range) {
+                continue;
+            }
+            let _ = r;
+            out.live_out.push(var_of(*d, true));
+        }
+    }
     Some(out)
+}
+
+const LOOPS: &[&str] = &[
+    "for_statement", "for_in_statement", "while_statement", "do_statement", "for_expression", "while_expression",
+    "loop_expression",
+];
+const FNS: &[&str] = &[
+    "function_declaration", "generator_function_declaration", "function_expression", "generator_function",
+    "arrow_function", "method_definition", "function_item", "closure_expression",
+];
+
+/// Body range of the innermost loop (within the same function) around `sel`.
+fn loop_body_around(root: Node, sel: &Range<usize>) -> Option<Range<usize>> {
+    let mut n = root.descendant_for_byte_range(sel.start, sel.end.max(sel.start))?;
+    loop {
+        if FNS.contains(&n.kind()) {
+            return None;
+        }
+        if LOOPS.contains(&n.kind()) {
+            let b = n.child_by_field_name("body").unwrap_or(n);
+            if b.start_byte() <= sel.start && sel.end <= b.end_byte() {
+                return Some(b.start_byte()..b.end_byte());
+            }
+        }
+        n = n.parent()?;
+    }
 }

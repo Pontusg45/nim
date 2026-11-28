@@ -283,6 +283,8 @@ impl Workspace {
             for v in self.all_views() {
                 v.update(cx, |v, cx| v.apply_settings(cx));
             }
+            // Language servers: restart changed / failed ones, re-attach.
+            crate::lsp::manager(cx).update(cx, |m, mcx| m.settings_changed(mcx));
             cx.notify();
         }
         for v in self.all_views() {
@@ -410,7 +412,7 @@ impl Workspace {
                 self.panes.push(Pane::default());
             }
             for ts in &ps.tabs {
-                if let Some(ix) = self.push_tab(pi, &ts.path, false, cx) {
+                if let Some(ix) = self.push_tab(pi, &ts.path, false, false, cx) {
                     let view = self.panes[pi].tabs[ix].view.clone();
                     view.update(cx, |v, cx| v.restore_position(ts.cursor, ts.scroll_line, cx));
                 }
@@ -457,21 +459,30 @@ impl Workspace {
     /// Open a file as a tab in the focused pane (switching to it when
     /// already open there); a directory becomes the workspace root.
     pub fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.open_path_as(path, false, cx);
+    }
+
+    /// `open_path`; false when the file could not be opened.
+    fn open_path_as(&mut self, path: &Path, read_only: bool, cx: &mut Context<Self>) -> bool {
         if path.is_dir() {
             self.set_root(path.to_path_buf());
             cx.notify();
-            return;
+            return true;
         }
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(ix) = self.pane().tabs.iter().position(|t| t.path == key) {
             self.activate(ix, cx);
-            return;
+            return true;
         }
         if self.root.is_none() {
             self.set_root(root_for_file(path));
         }
-        if let Some(ix) = self.push_tab(self.focused, path, true, cx) {
-            self.activate(ix, cx);
+        match self.push_tab(self.focused, path, true, read_only, cx) {
+            Some(ix) => {
+                self.activate(ix, cx);
+                true
+            }
+            None => false,
         }
     }
 
@@ -503,7 +514,12 @@ impl Workspace {
     /// (pane, index) of the tab with `key`, in any pane.
     /// Go to a definition target in whichever file holds it.
     fn jump_to_location(&mut self, loc: &Location, enc: Encoding, cx: &mut Context<Self>) {
-        self.open_path(&loc.path, cx);
+        // Targets outside the workspace (std, node_modules deps) open read-only.
+        let outside = self.root.as_ref().is_some_and(|r| !loc.path.canonicalize().unwrap_or_else(|_| loc.path.clone()).starts_with(r));
+        if !self.open_path_as(&loc.path, outside, cx) {
+            self.set_note(format!("cannot open {}", loc.path.display()), cx);
+            return;
+        }
         let (line, character) = (loc.line, loc.character);
         self.with_active(cx, |v, cx| v.goto_lsp(line, character, enc, cx));
     }
@@ -670,7 +686,7 @@ impl Workspace {
     }
 
     /// Load `path` into a new tab at the end of pane `pi`; its index.
-    fn push_tab(&mut self, pi: usize, path: &Path, record: bool, cx: &mut Context<Self>) -> Option<usize> {
+    fn push_tab(&mut self, pi: usize, path: &Path, record: bool, read_only: bool, cx: &mut Context<Self>) -> Option<usize> {
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let (buffer, lang, head) = match load_file(path) {
             Ok(x) => x,
@@ -679,13 +695,16 @@ impl Workspace {
                 return None;
             }
         };
+        let buffer = if read_only { buffer.read_only() } else { buffer };
         let file = path.to_path_buf();
         let panel = self.changes.clone();
         let root = self.root.clone();
+        let key2 = key.clone();
         let view = cx.new(|cx| {
             let mut v = EditorView::new(buffer, file, lang, head, cx);
             v.set_changes(panel);
-            if let Some(root) = root {
+            // Files outside the workspace root have no server of ours.
+            if let Some(root) = root.filter(|r| key2.starts_with(r)) {
                 v.attach_lsp(&root, cx);
             }
             v
@@ -781,7 +800,7 @@ impl Workspace {
             (v.cursor(), v.scroll_line())
         };
         self.panes.insert(at, Pane::default());
-        match self.push_tab(at, &path, false, cx) {
+        match self.push_tab(at, &path, false, false, cx) {
             Some(ix) => {
                 let view = self.panes[at].tabs[ix].view.clone();
                 view.update(cx, |v, cx| v.restore_position(cursor, scroll, cx));
