@@ -72,7 +72,7 @@ fn ast_to_napi(ast: &AstFile, lang_str: &str) -> NapiAstResult {
                 child_indices,
                 span_start: node.span_start,
                 span_end: node.span_end,
-                subtree_hash: format!("{:016x}", node.subtree_hash),
+                subtree_hash: format!("{:016x}", node.shape_hash),
             }
         })
         .collect();

@@ -3714,6 +3714,7 @@ dependencies = [
 name = "nimt-core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "insta",
  "sha2 0.10.9",
  "thiserror 2.0.18",
@@ -3728,7 +3729,10 @@ version = "0.1.0"
 dependencies = [
  "insta",
  "nimt-core",
+ "serde",
+ "similar",
  "thiserror 2.0.18",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3767,7 +3771,9 @@ dependencies = [
  "blake3",
  "ignore",
  "nimt-core",
+ "nimt-diff",
  "serde",
+ "similar",
  "tempfile",
  "thiserror 2.0.18",
  "zstd",

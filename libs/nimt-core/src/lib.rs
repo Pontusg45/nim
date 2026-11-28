@@ -6,6 +6,8 @@ pub mod parser;
 pub mod render;
 pub mod search;
 pub mod source;
+pub mod spec;
+pub mod anchor;
 
 pub use error::Error;
 pub use language::Language;

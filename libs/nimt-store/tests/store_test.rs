@@ -31,6 +31,7 @@ fn samples() -> Vec<Object> {
             author: "me".into(),
             timestamp: 42,
             message: "msg".into(),
+            identities: h,
         }),
     ]
 }

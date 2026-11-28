@@ -9,6 +9,7 @@ xxhash-rust.workspace = true
 sha2.workspace = true
 tree-sitter.workspace = true
 tree-sitter-typescript.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

@@ -308,6 +308,13 @@ This proves the lossless CST, the store, gpui and the parser fit together.
 3. **Anchor granularity: declarations *and* statements inside bodies.** Identity maps are stored as deltas to keep them small (§3.3).
 4. **gpui: crates.io `gpui = "0.2.2"`.**
 
+### Phase 1 as built (2026-11-28)
+- `ChangeObject.identities` points to a separate `IdentityObject` (full or delta), not an inline `Vec<FileIdentities>`. Files are keyed by path; `PathId` and file-rename detection are deferred, though anchors in a renamed file keep their ids through the change-wide move pass.
+- `shape_hash` lives on every `AstFile` node; `content_hash` is computed per anchor (`nimt_core::anchor`) and is separate from the store object hash.
+- An extra flag, `FLAG_EXTRA`, marks comments: they are never anchors and never enter `shape_hash`.
+- Similarity (§4.2 step 4) is dice over the subtree's code-token multiset; nameless statements try similarity before position.
+- `Edit`s are not stored in Changes yet (Phase 2); `nimt vcs diff` derives them from the stored NodeIds.
+
 ### Remaining open questions
-- Trivia attachment: should a comment on its own line before a declaration belong to that declaration (so it moves with it) instead of being leading trivia of its first token? The proposal is yes for doc comments, via a `LanguageSpec` rule.
+- ~~Trivia attachment~~ **Resolved (Phase 1):** yes. A comment that starts its own line directly above a declaration anchor, with no blank line between, belongs to that declaration (`LanguageSpec.doc_comment_kinds`). It moves with it, and editing it is a trivia-only update. Other comments stay where they are.
 - Checkpoint interval for full identity maps (default 64): tune it in Phase 5 from real-repo numbers.

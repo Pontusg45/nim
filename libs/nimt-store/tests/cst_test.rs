@@ -61,3 +61,20 @@ fn not_lossless_errors() {
     ast.lossless = false;
     assert!(matches!(store_cst(&s, &ast), Err(Error::NotLossless)));
 }
+
+#[test]
+fn doc_comment_round_trip_and_object() {
+    let src = "a();\n/** Doc. */\nexport function f() {\n  return 1;\n}\n// tail\n";
+    rt(src, Language::TypeScript);
+    let d = tempdir().unwrap();
+    let s = Store::open(d.path()).unwrap();
+    let ast = parse(src, Language::TypeScript).unwrap();
+    let (_, anchors) = store_cst_anchors(&s, &ast).unwrap();
+    let export = ast.nodes.iter().position(|n| ast.kind_str(n) == Some("export_statement")).unwrap();
+    let Object::Node(obj) = s.get(&anchors[&(export as u32)]).unwrap() else { panic!() };
+    let first = obj.items.iter().find_map(|i| match i {
+        CstItem::Token { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(first.as_deref(), Some("/** Doc. */"));
+}

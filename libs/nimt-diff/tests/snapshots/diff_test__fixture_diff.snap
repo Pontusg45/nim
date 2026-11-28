@@ -142,13 +142,17 @@ expression: result.edits
     Update {
         node: NodeRef {
             kind: "pair",
-            identity: None,
+            identity: Some(
+                "email",
+            ),
             span_start: 185,
             span_end: 231,
         },
         old: NodeRef {
             kind: "pair",
-            identity: None,
+            identity: Some(
+                "email",
+            ),
             span_start: 146,
             span_end: 172,
         },
@@ -164,7 +168,9 @@ expression: result.edits
     Insert {
         parent: NodeRef {
             kind: "pair",
-            identity: None,
+            identity: Some(
+                "email",
+            ),
             span_start: 185,
             span_end: 231,
         },
@@ -184,7 +190,9 @@ expression: result.edits
         },
         node: NodeRef {
             kind: "pair",
-            identity: None,
+            identity: Some(
+                "role",
+            ),
             span_start: 237,
             span_end: 250,
         },
@@ -225,24 +233,6 @@ expression: result.edits
             identity: None,
             span_start: 275,
             span_end: 298,
-        },
-    },
-    Update {
-        node: NodeRef {
-            kind: "export_specifier",
-            identity: Some(
-                "getUser",
-            ),
-            span_start: 341,
-            span_end: 348,
-        },
-        old: NodeRef {
-            kind: "export_specifier",
-            identity: Some(
-                "getUser",
-            ),
-            span_start: 277,
-            span_end: 284,
         },
     },
     Delete {

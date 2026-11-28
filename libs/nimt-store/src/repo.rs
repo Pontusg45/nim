@@ -1,10 +1,16 @@
-use crate::cst::{render_file, store_cst};
+use crate::cst::{render_file, store_cst_anchors};
 use crate::error::{Error, Result};
 use crate::hash::Hash;
-use crate::object::{ChangeObject, EntryKind, FileObject, Object, TreeEntry, TreeObject};
+use crate::identity::{apply_delta, attach, carry_change, delta, entries, IdAlloc, IdentityMap};
+use crate::object::{
+    AnchorEntry, ChangeObject, EntryKind, CHECKPOINT_INTERVAL, FileIdentities, FileObject, IdentityObject, Object, TreeEntry,
+    TreeObject,
+};
 use crate::store::Store;
+use nimt_core::anchor::{anchor_tree, AnchorTree};
 use nimt_core::{parser, Language};
-use std::collections::BTreeMap;
+use nimt_diff::anchor::{edits, Edit, NodeId};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,6 +22,42 @@ const DIR: &str = ".nimt";
 pub struct Repo {
     root: PathBuf,
     store: Store,
+}
+
+/// Parsed anchors of a stored file and each anchor's object hash.
+type CstAnchors = (AnchorTree, HashMap<u32, Hash>);
+
+/// One working-copy file after snapshotting.
+struct SnapFile {
+    hash: Hash,
+    cst: Option<CstAnchors>,
+}
+
+/// How a file changed between two versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    Added,
+    Deleted,
+    Modified,
+}
+
+/// Kind and name of an anchor, for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorLabel {
+    pub kind: String,
+    pub name: Option<String>,
+}
+
+/// Structural diff of one file.
+#[derive(Debug, Clone)]
+pub struct FileDiff {
+    pub path: String,
+    pub status: FileStatus,
+    /// False when either side is not a parseable CST file (text/binary change).
+    pub structural: bool,
+    pub edits: Vec<Edit>,
+    /// Labels for every NodeId in `edits` (new side preferred).
+    pub labels: HashMap<NodeId, AnchorLabel>,
 }
 
 /// In-memory directory tree built from the working copy.
@@ -119,7 +161,7 @@ impl Repo {
 
     pub fn commit(&self, message: &str, author: &str) -> Result<Hash> {
         let head = self.head()?;
-        let root_tree = self.snapshot()?;
+        let (root_tree, files) = self.snapshot()?;
         if let Some(h) = head {
             if self.change(&h)?.root_tree == root_tree {
                 return Err(Error::NothingToCommit);
@@ -132,6 +174,7 @@ impl Repo {
         hasher.update(&root_tree.0);
         let mut change_id = [0u8; 16];
         change_id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+        let identities = self.store_identities(head, &files, change_id)?;
         let change = ChangeObject {
             parents: head.into_iter().collect(),
             root_tree,
@@ -139,6 +182,7 @@ impl Repo {
             author: author.to_string(),
             timestamp: now.as_secs() as i64,
             message: message.to_string(),
+            identities,
         };
         let h = self.store.put(&Object::Change(change))?;
         self.write_head(&h)?;
@@ -157,8 +201,248 @@ impl Repo {
         Ok(())
     }
 
-    /// Snapshot the working copy and return the root tree hash.
-    fn snapshot(&self) -> Result<Hash> {
+    /// Assign NodeIds to every CST file of a snapshot and store the map.
+    fn store_identities(
+        &self,
+        parent: Option<Hash>,
+        files: &BTreeMap<String, SnapFile>,
+        change_id: [u8; 16],
+    ) -> Result<Hash> {
+        let (parent_files, parent_ids) = match parent {
+            Some(p) => (self.file_hashes(&p)?, self.identities(&p)?),
+            None => (BTreeMap::new(), BTreeMap::new()),
+        };
+        let mut alloc = IdAlloc::new(change_id);
+        let mut out: Vec<FileIdentities> = Vec::new();
+        // Changed files go through the change-wide matcher together, so
+        // anchors moved between files keep their ids.
+        type Changed<'a> = (String, Option<(AnchorTree, Vec<NodeId>)>, Option<&'a CstAnchors>);
+        let mut changed: Vec<Changed> = Vec::new();
+        for (path, f) in files {
+            let Some(cst) = &f.cst else { continue };
+            let inherited = (parent_files.get(path) == Some(&f.hash))
+                .then(|| parent_ids.get(path))
+                .flatten()
+                .and_then(|e| attach(&cst.0, e));
+            match inherited {
+                Some(ids) => out.push(FileIdentities { path: path.clone(), anchors: entries(&cst.0, &ids, &cst.1) }),
+                None => changed.push((path.clone(), None, Some(cst))),
+            }
+        }
+        for path in parent_ids.keys() {
+            if files.get(path).is_none_or(|f| f.cst.is_none()) {
+                changed.push((path.clone(), None, None));
+            }
+        }
+        if let Some(p) = parent {
+            for (path, old, _) in &mut changed {
+                if let Some(e) = parent_ids.get(path.as_str()) {
+                    *old = self.stored_anchors(&p, path, e)?;
+                }
+            }
+        }
+        let pairs: Vec<_> = changed
+            .iter()
+            .map(|(_, o, n)| (o.as_ref().map(|(t, i)| (t, i.as_slice())), n.map(|c| &c.0)))
+            .collect();
+        let new_ids = carry_change(&pairs, &mut alloc);
+        for ((path, _, new), ids) in changed.iter().zip(new_ids) {
+            if let Some((tree, objects)) = new {
+                out.push(FileIdentities { path: path.clone(), anchors: entries(tree, &ids, objects) });
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        let obj = match parent {
+            Some(p) => {
+                let base = self.change(&p)?.identities;
+                let depth = self.identity_object(&base)?.depth() + 1;
+                if depth < CHECKPOINT_INTERVAL {
+                    IdentityObject::Delta { base, depth, files: delta(&parent_ids, &out) }
+                } else {
+                    IdentityObject::Full { files: out }
+                }
+            }
+            None => IdentityObject::Full { files: out },
+        };
+        self.store.put(&Object::Identities(obj))
+    }
+
+    /// Anchor tree and stored ids of `path` at `rev`, if they still line up.
+    fn stored_anchors(
+        &self,
+        rev: &Hash,
+        path: &str,
+        entries: &[AnchorEntry],
+    ) -> Result<Option<(AnchorTree, Vec<NodeId>)>> {
+        let Some(bytes) = self.read_file(Some(*rev), path)? else { return Ok(None) };
+        let Some(tree) = parse_anchors(path, &bytes) else { return Ok(None) };
+        match attach(&tree, entries) {
+            Some(ids) => Ok(Some((tree, ids))),
+            None => {
+                eprintln!("warning: {path}: stored identities do not match; assigning new ids");
+                Ok(None)
+            }
+        }
+    }
+
+    /// The `IdentityObject` stored at `h`.
+    pub fn identity_object(&self, h: &Hash) -> Result<IdentityObject> {
+        match self.store.get(h)? {
+            Object::Identities(i) => Ok(i),
+            _ => Err(Error::WrongObjectType { hash: *h, expected: "identities" }),
+        }
+    }
+
+    /// Identity map of `rev`: path → anchors in document order, folded from
+    /// the last full checkpoint.
+    pub fn identities(&self, rev: &Hash) -> Result<IdentityMap> {
+        let mut cur = self.change(rev)?.identities;
+        let mut deltas = Vec::new();
+        let mut map = loop {
+            match self.identity_object(&cur)? {
+                IdentityObject::Full { files } => {
+                    break files.into_iter().map(|f| (f.path, f.anchors)).collect::<IdentityMap>();
+                }
+                IdentityObject::Delta { base, files, .. } => {
+                    if deltas.len() >= CHECKPOINT_INTERVAL as usize {
+                        return Err(Error::CorruptObject(cur));
+                    }
+                    deltas.push(files);
+                    cur = base;
+                }
+            }
+        };
+        for files in deltas.iter().rev() {
+            apply_delta(&mut map, files);
+        }
+        Ok(map)
+    }
+
+    /// Every file of `rev`: path → `FileObject` hash.
+    pub fn file_hashes(&self, rev: &Hash) -> Result<BTreeMap<String, Hash>> {
+        let mut out = BTreeMap::new();
+        self.collect_files(&self.change(rev)?.root_tree, "", &mut out)?;
+        Ok(out)
+    }
+
+    fn collect_files(&self, tree: &Hash, prefix: &str, out: &mut BTreeMap<String, Hash>) -> Result<()> {
+        let Object::Tree(t) = self.store.get(tree)? else {
+            return Err(Error::WrongObjectType { hash: *tree, expected: "tree" });
+        };
+        for e in t.entries {
+            let path = if prefix.is_empty() { e.name.clone() } else { format!("{prefix}/{}", e.name) };
+            match e.kind {
+                EntryKind::File => {
+                    out.insert(path, e.hash);
+                }
+                EntryKind::Tree => self.collect_files(&e.hash, &path, out)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Structural diff from `from` to `to` (`None` = working copy).
+    pub fn diff(&self, from: &Hash, to: Option<&Hash>) -> Result<Vec<FileDiff>> {
+        let old_files = self.file_hashes(from)?;
+        let old_ids = self.identities(from)?;
+        let (new_files, new_ids) = match to {
+            Some(t) => (Some(self.file_hashes(t)?), self.identities(t)?),
+            None => (None, BTreeMap::new()),
+        };
+        let mut new_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        if new_files.is_none() {
+            for (comps, abs) in self.walk_files()? {
+                new_bytes.insert(comps.join("/"), fs::read(abs)?);
+            }
+        }
+        let paths: BTreeSet<String> = match &new_files {
+            Some(nf) => old_files.keys().chain(nf.keys()).cloned().collect(),
+            None => old_files.keys().chain(new_bytes.keys()).cloned().collect(),
+        };
+        struct Side {
+            bytes: Option<Vec<u8>>,
+            tree: Option<AnchorTree>,
+            ids: Option<Vec<NodeId>>,
+        }
+        let side = |path: &str, bytes: Option<Vec<u8>>, ids: &BTreeMap<String, Vec<AnchorEntry>>| {
+            let tree = bytes.as_ref().and_then(|b| parse_anchors(path, b));
+            let ids = tree.as_ref().and_then(|t| ids.get(path).and_then(|e| attach(t, e)));
+            Side { bytes, tree, ids }
+        };
+        let mut alloc = IdAlloc::new([0xff; 16]);
+        let mut changed: Vec<(String, Side, Side)> = Vec::new();
+        for path in paths {
+            let old_hash = old_files.get(&path);
+            if let (Some(nf), Some(oh)) = (&new_files, old_hash) {
+                if nf.get(&path) == Some(oh) {
+                    continue;
+                }
+            }
+            let old = match old_hash {
+                Some(_) => self.read_file(Some(*from), &path)?,
+                None => None,
+            };
+            let new = match (to, &new_files) {
+                (Some(t), Some(nf)) if nf.contains_key(&path) => self.read_file(Some(*t), &path)?,
+                (None, _) => new_bytes.remove(&path),
+                _ => None,
+            };
+            if old == new {
+                continue;
+            }
+            let mut o = side(&path, old, &old_ids);
+            if let (Some(t), None) = (&o.tree, &o.ids) {
+                o.ids = Some((0..t.len()).map(|_| alloc.alloc()).collect());
+            }
+            let n = side(&path, new, &new_ids);
+            changed.push((path, o, n));
+        }
+
+        // New sides without stored ids (working copy) are matched change-wide.
+        if changed.iter().any(|(_, _, n)| n.tree.is_some() && n.ids.is_none()) {
+            let pairs: Vec<_> = changed
+                .iter()
+                .map(|(_, o, n)| {
+                    (o.tree.as_ref().zip(o.ids.as_deref()), n.tree.as_ref().filter(|_| n.ids.is_none()))
+                })
+                .collect();
+            let carried = carry_change(&pairs, &mut alloc);
+            for ((_, _, n), ids) in changed.iter_mut().zip(carried) {
+                if n.tree.is_some() && n.ids.is_none() {
+                    n.ids = Some(ids);
+                }
+            }
+        }
+
+        let empty = AnchorTree::default();
+        let mut out = Vec::new();
+        for (path, o, n) in changed {
+            let status = match (&o.bytes, &n.bytes) {
+                (None, Some(_)) => FileStatus::Added,
+                (Some(_), None) => FileStatus::Deleted,
+                _ => FileStatus::Modified,
+            };
+            let structural =
+                (o.bytes.is_none() || o.tree.is_some()) && (n.bytes.is_none() || n.tree.is_some());
+            let ot = o.tree.as_ref().unwrap_or(&empty);
+            let nt = n.tree.as_ref().unwrap_or(&empty);
+            let oi = o.ids.unwrap_or_default();
+            let ni = n.ids.unwrap_or_default();
+            let mut labels = HashMap::new();
+            for (t, ids) in [(ot, &oi), (nt, &ni)] {
+                for (a, id) in t.anchors.iter().zip(ids.iter()) {
+                    labels.insert(*id, AnchorLabel { kind: a.kind.clone(), name: a.name.clone() });
+                }
+            }
+            let edits = if structural { edits(ot, &oi, nt, &ni) } else { Vec::new() };
+            out.push(FileDiff { path, status, structural, edits, labels });
+        }
+        fold_cross_file_moves(&mut out);
+        Ok(out)
+    }
+
+    /// Repo-relative files of the working copy (path components, absolute path).
+    fn walk_files(&self) -> Result<Vec<(Vec<String>, PathBuf)>> {
         let walker = ignore::WalkBuilder::new(&self.root)
             .hidden(false)
             .git_ignore(true)
@@ -172,7 +456,7 @@ impl Repo {
                 n != ".git" && n != ".nimt"
             })
             .build();
-        let mut top = Dir::default();
+        let mut out = Vec::new();
         for entry in walker {
             let entry = entry.map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
             let Some(ft) = entry.file_type() else { continue };
@@ -189,18 +473,29 @@ impl Repo {
                         .ok_or_else(|| Error::NonUtf8Path(rel.to_path_buf()))
                 })
                 .collect::<Result<_>>()?;
+            out.push((comps, entry.path().to_path_buf()));
+        }
+        Ok(out)
+    }
+
+    /// Snapshot the working copy: root tree hash and every stored file.
+    fn snapshot(&self) -> Result<(Hash, BTreeMap<String, SnapFile>)> {
+        let mut top = Dir::default();
+        let mut files = BTreeMap::new();
+        for (comps, abs) in self.walk_files()? {
             let rel_str = comps.join("/");
-            let bytes = fs::read(entry.path())?;
-            let fh = self.store_file(&rel_str, &bytes)?;
-            let exec = is_executable(entry.path());
+            let bytes = fs::read(&abs)?;
+            let (fh, cst) = self.store_file(&rel_str, &bytes)?;
+            let exec = is_executable(&abs);
             let (name, parents) = comps.split_last().expect("non-empty path");
             let mut dir = &mut top;
             for p in parents {
                 dir = dir.dirs.entry(p.clone()).or_default();
             }
             dir.files.insert(name.clone(), (fh, exec));
+            files.insert(rel_str, SnapFile { hash: fh, cst });
         }
-        self.store_dir(&top)
+        Ok((self.store_dir(&top)?, files))
     }
 
     fn store_dir(&self, dir: &Dir) -> Result<Hash> {
@@ -225,29 +520,33 @@ impl Repo {
         self.store.put(&Object::Tree(TreeObject { entries }))
     }
 
-    fn store_file(&self, rel: &str, bytes: &[u8]) -> Result<Hash> {
-        let file = match self.try_cst(rel, bytes) {
-            Ok(Some(f)) => f,
-            Ok(None) => FileObject::Opaque { bytes: bytes.to_vec() },
+    fn store_file(&self, rel: &str, bytes: &[u8]) -> Result<(Hash, Option<CstAnchors>)> {
+        let (file, cst) = match self.try_cst(rel, bytes) {
+            Ok(Some((f, a))) => (f, Some(a)),
+            Ok(None) => (FileObject::Opaque { bytes: bytes.to_vec() }, None),
             Err(reason) => {
                 eprintln!("warning: {rel}: {reason}; storing as opaque");
-                FileObject::Opaque { bytes: bytes.to_vec() }
+                (FileObject::Opaque { bytes: bytes.to_vec() }, None)
             }
         };
-        self.store.put(&Object::File(file))
+        Ok((self.store.put(&Object::File(file))?, cst))
     }
 
     /// `Ok(None)`: not eligible. `Err(reason)`: eligible but failed the round trip.
-    fn try_cst(&self, rel: &str, bytes: &[u8]) -> std::result::Result<Option<FileObject>, String> {
+    fn try_cst(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<Option<(FileObject, CstAnchors)>, String> {
         let Some(lang) = Language::detect(Path::new(rel)) else { return Ok(None) };
         let Ok(text) = std::str::from_utf8(bytes) else { return Ok(None) };
         let Ok(ast) = parser::parse(text, lang) else { return Ok(None) };
         if !ast.lossless {
             return Ok(None);
         }
-        let file = store_cst(&self.store, &ast).map_err(|e| e.to_string())?;
+        let (file, objects) = store_cst_anchors(&self.store, &ast).map_err(|e| e.to_string())?;
         match render_file(&self.store, &file) {
-            Ok(out) if out == bytes => Ok(Some(file)),
+            Ok(out) if out == bytes => Ok(Some((file, (anchor_tree(&ast), objects)))),
             Ok(_) => Err("render check failed".into()),
             Err(e) => Err(format!("render check failed: {e}")),
         }
@@ -264,8 +563,17 @@ impl Repo {
         Ok(out)
     }
 
+    /// Resolve `HEAD`, a hex prefix, or either followed by `~N` (N-th first parent).
     pub fn resolve(&self, rev: &str) -> Result<Hash> {
         let unknown = || Error::UnknownRevision(rev.to_string());
+        if let Some((base, n)) = rev.rsplit_once('~') {
+            let n: usize = if n.is_empty() { 1 } else { n.parse().map_err(|_| unknown())? };
+            let mut h = self.resolve(base)?;
+            for _ in 0..n {
+                h = self.change(&h)?.parents.first().copied().ok_or_else(unknown)?;
+            }
+            return Ok(h);
+        }
         if rev == "HEAD" {
             return self.head()?.ok_or_else(unknown);
         }
@@ -349,4 +657,40 @@ fn is_executable(p: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(_: &Path) -> bool {
     false
+}
+
+/// Anchor tree of a file, when its language is known and it parses losslessly.
+fn parse_anchors(path: &str, bytes: &[u8]) -> Option<AnchorTree> {
+    let lang = Language::detect(Path::new(path))?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    let ast = parser::parse(text, lang).ok()?;
+    ast.lossless.then(|| anchor_tree(&ast))
+}
+
+/// An anchor deleted from one file and inserted into another becomes a
+/// `Move` with `new_path` in the destination file.
+fn fold_cross_file_moves(files: &mut [FileDiff]) {
+    let mut deleted: HashMap<NodeId, usize> = HashMap::new();
+    for (i, f) in files.iter().enumerate() {
+        for e in &f.edits {
+            if let Edit::Delete { id } = e {
+                deleted.insert(*id, i);
+            }
+        }
+    }
+    let mut moved: BTreeSet<NodeId> = BTreeSet::new();
+    for (i, file) in files.iter_mut().enumerate() {
+        let path = file.path.clone();
+        for e in file.edits.iter_mut() {
+            if let Edit::Insert { id, parent, after } = *e {
+                if deleted.get(&id).is_some_and(|&src| src != i) {
+                    moved.insert(id);
+                    *e = Edit::Move { id, new_parent: parent, after, new_path: Some(path.clone()) };
+                }
+            }
+        }
+    }
+    for f in files.iter_mut() {
+        f.edits.retain(|e| !matches!(e, Edit::Delete { id } if moved.contains(id)));
+    }
 }

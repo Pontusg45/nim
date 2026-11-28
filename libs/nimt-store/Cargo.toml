@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 nimt-core.workspace = true
+nimt-diff.workspace = true
+similar.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 blake3.workspace = true

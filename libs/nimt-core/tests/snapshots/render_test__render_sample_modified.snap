@@ -39,18 +39,18 @@ program
       return_statement
         object
           shorthand_property_identifier: id
-          pair
+          pair: name
             property_identifier: name
             string
               string_fragment: Alice
-          pair
+          pair: email
             property_identifier: email
             ternary_expression
               identifier: includeEmail
               string
                 string_fragment: alice@example.com
               string: ""
-          pair
+          pair: role
             property_identifier: role
             string
               string_fragment: admin

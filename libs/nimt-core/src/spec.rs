@@ -1,0 +1,136 @@
+//! Per-language anchor rules (spec §5).
+
+use std::path::Path;
+
+use crate::Language;
+
+/// Static description of a language: grammar, file extensions and which
+/// node kinds are anchors.
+pub struct LanguageSpec {
+    pub id: u16,
+    pub name: &'static str,
+    pub ts_language: fn() -> tree_sitter::Language,
+    pub extensions: &'static [&'static str],
+    /// Declaration kinds: always anchors, wherever they appear.
+    pub decl_anchor_kinds: &'static [&'static str],
+    /// Every non-extra named child of these kinds is a statement anchor.
+    pub stmt_container_kinds: &'static [&'static str],
+    /// Default field holding a node's name.
+    pub name_field: &'static str,
+    /// `(kind, field)` pairs whose name lives in another field.
+    pub name_field_overrides: &'static [(&'static str, &'static str)],
+    /// Nameless wrappers that take the name of their first named child
+    /// (`export function f`, `const x = …`).
+    pub name_via_child_kinds: &'static [&'static str],
+    /// Extras that attach to the following declaration when directly above it.
+    pub doc_comment_kinds: &'static [&'static str],
+}
+
+impl LanguageSpec {
+    pub fn is_decl(&self, kind: &str) -> bool {
+        self.decl_anchor_kinds.contains(&kind)
+    }
+    pub fn is_container(&self, kind: &str) -> bool {
+        self.stmt_container_kinds.contains(&kind)
+    }
+    pub fn names_via_child(&self, kind: &str) -> bool {
+        self.name_via_child_kinds.contains(&kind)
+    }
+    pub fn name_field_for(&self, kind: &str) -> &'static str {
+        self.name_field_overrides
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, f)| *f)
+            .unwrap_or(self.name_field)
+    }
+}
+
+const TS_DECLS: &[&str] = &[
+    "function_declaration",
+    "generator_function_declaration",
+    "function_signature",
+    "class_declaration",
+    "abstract_class_declaration",
+    "method_definition",
+    "method_signature",
+    "abstract_method_signature",
+    "public_field_definition",
+    "property_signature",
+    "interface_declaration",
+    "type_alias_declaration",
+    "enum_declaration",
+    "module",
+    "internal_module",
+    "import_statement",
+    "export_statement",
+    "lexical_declaration",
+    "variable_declaration",
+    "pair",
+];
+
+const TS_CONTAINERS: &[&str] = &[
+    "program",
+    "statement_block",
+    "class_body",
+    "interface_body",
+    "switch_case",
+    "switch_default",
+];
+
+const TS_NAME_OVERRIDES: &[(&str, &str)] = &[("pair", "key")];
+const TS_NAME_VIA_CHILD: &[&str] = &["export_statement", "lexical_declaration", "variable_declaration"];
+
+fn ts_language() -> tree_sitter::Language {
+    tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+}
+
+fn tsx_language() -> tree_sitter::Language {
+    tree_sitter_typescript::LANGUAGE_TSX.into()
+}
+
+pub static TYPESCRIPT: LanguageSpec = LanguageSpec {
+    id: 1,
+    name: "ts",
+    ts_language,
+    extensions: &["ts", "mts", "cts"],
+    decl_anchor_kinds: TS_DECLS,
+    stmt_container_kinds: TS_CONTAINERS,
+    name_field: "name",
+    name_field_overrides: TS_NAME_OVERRIDES,
+    name_via_child_kinds: TS_NAME_VIA_CHILD,
+    doc_comment_kinds: &["comment"],
+};
+
+pub static TSX: LanguageSpec = LanguageSpec {
+    id: 2,
+    name: "tsx",
+    ts_language: tsx_language,
+    extensions: &["tsx"],
+    decl_anchor_kinds: TS_DECLS,
+    stmt_container_kinds: TS_CONTAINERS,
+    name_field: "name",
+    name_field_overrides: TS_NAME_OVERRIDES,
+    name_via_child_kinds: TS_NAME_VIA_CHILD,
+    doc_comment_kinds: &["comment"],
+};
+
+/// All registered languages.
+pub static REGISTRY: &[&LanguageSpec] = &[&TYPESCRIPT, &TSX];
+
+pub fn by_id(id: u16) -> Option<&'static LanguageSpec> {
+    REGISTRY.iter().copied().find(|s| s.id == id)
+}
+
+pub fn detect(path: &Path) -> Option<&'static LanguageSpec> {
+    let ext = path.extension()?.to_str()?;
+    REGISTRY.iter().copied().find(|s| s.extensions.contains(&ext))
+}
+
+impl Language {
+    pub fn spec(self) -> &'static LanguageSpec {
+        match self {
+            Language::TypeScript => &TYPESCRIPT,
+            Language::Tsx => &TSX,
+        }
+    }
+}
