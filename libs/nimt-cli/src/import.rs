@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use git2::{Delta, ObjectType, Oid, Repository, Sort, TreeWalkMode, TreeWalkResult};
+use nimt_core::Language;
 use nimt_store::{FileInput, Hash, InputFile, Repo};
 
 /// Summary of one import run.
@@ -66,8 +67,9 @@ pub fn import(repo: &Repo, src: &Path, branches: &[String], max_count: Option<us
 
     // Recent commits' file lists (history is mostly linear).
     let mut recent: VecDeque<(Oid, Files)> = VecDeque::new();
-    // Blob oid → file object, for this run.
-    let mut blobs: HashMap<Oid, Hash> = HashMap::new();
+    // (blob oid, language of the path) → file object, for this run: the
+    // same bytes are a CST file at `x.rs` but opaque at `x.txt`.
+    let mut blobs: HashMap<(Oid, Option<Language>), Hash> = HashMap::new();
     let mut report = ImportReport { imported: 0, skipped: 0, bookmarks: Vec::new(), timings_us: Vec::new() };
     let mut new_lines: Vec<String> = Vec::new();
     for oid in order {
@@ -91,7 +93,7 @@ pub fn import(repo: &Repo, src: &Path, branches: &[String], max_count: Option<us
                    id: Oid,
                    exec: bool|
          -> Result<()> {
-            let input = match blobs.get(&id) {
+            let input = match blobs.get(&(id, Language::detect(Path::new(&path)))) {
                 Some(h) => FileInput::Stored(*h),
                 None => FileInput::Bytes(git.find_blob(id)?.content().to_vec()),
             };
@@ -153,7 +155,7 @@ pub fn import(repo: &Repo, src: &Path, branches: &[String], max_count: Option<us
         let (h, hashes) = repo.commit_files(nimt_parents, inputs, &message, &name, commit.time().seconds(), cid)?;
         for (path, fh) in &hashes {
             if let Some(b) = blob_of.get(path) {
-                blobs.insert(*b, *fh);
+                blobs.insert((*b, Language::detect(Path::new(path))), *fh);
             }
         }
         let files: Files = hashes.into_iter().map(|(p, fh)| { let e = execs[&p]; (p, (fh, e)) }).collect();

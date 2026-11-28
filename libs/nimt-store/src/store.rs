@@ -47,8 +47,11 @@ struct Inner {
     packs: Vec<Pack>,
     batch: Option<Batch>,
     /// (pack id, block offset) → decompressed block.
-    cache: VecDeque<((u64, u64), Arc<Vec<u8>>)>,
+    cache: VecDeque<(BlockKey, Arc<Vec<u8>>)>,
 }
+
+/// (pack id, block offset).
+type BlockKey = (u64, u64);
 
 #[derive(Debug, Clone, Copy)]
 struct Loc {
@@ -235,7 +238,7 @@ impl Store {
             let in_pack = inner.locate(&h).is_some();
             match &inner.batch {
                 Some(b) => {
-                    if b.index.contains_key(&h) || in_pack || self.path_for(&h).exists() {
+                    if b.index.contains_key(&h) || in_pack {
                         return Ok(h);
                     }
                     true
@@ -244,6 +247,10 @@ impl Store {
                 None => false,
             }
         };
+        // An intact loose copy is enough; a corrupt one is replaced (in the pack).
+        if in_batch && self.path_for(&h).exists() && self.loose_ok(&h) {
+            return Ok(h);
+        }
         if in_batch {
             let entry = match base.filter(|b| *b != h) {
                 Some(base) => self.delta_entry(&bytes, &base)?,
@@ -273,6 +280,31 @@ impl Store {
         let compressed = zstd::encode_all(&bytes[..], 3)?;
         write_synced(&path, &compressed)?;
         Ok(h)
+    }
+
+    fn loose_ok(&self, h: &Hash) -> bool {
+        fs::read(self.path_for(h)).is_ok_and(|b| zstd::decode_all(&b[..]).is_ok_and(|raw| Hash::of(&raw) == *h))
+    }
+
+    /// Load packs written by another process since this store was opened.
+    fn rescan(&self) -> Result<bool> {
+        let pdir = self.dir.join("packs");
+        if !pdir.is_dir() {
+            return Ok(false);
+        }
+        let mut inner = self.lock();
+        let known: std::collections::HashSet<PathBuf> = inner.packs.iter().map(|p| p.idx_path.clone()).collect();
+        let mut added = false;
+        for e in fs::read_dir(&pdir)? {
+            let idx_path = e?.path();
+            if idx_path.extension().is_some_and(|x| x == "idx") && !known.contains(&idx_path) {
+                if let Some(p) = load_pack(&idx_path, &idx_path.with_extension("pack"))? {
+                    inner.packs.push(p);
+                    added = true;
+                }
+            }
+        }
+        Ok(added)
     }
 
     /// A delta entry for `bytes` against `base`, when much smaller than
@@ -313,16 +345,26 @@ impl Store {
                 }
             }
         }
+        // Packs before loose files: a pack copy was verified when written,
+        // and replaces a corrupt loose file.
+        {
+            let mut inner = self.lock();
+            if let Some((p, loc)) = inner.locate(h) {
+                return Ok(Entry::Packed(inner.read_entry(p, loc)?));
+            }
+        }
         match fs::read(self.path_for(h)) {
             Ok(b) => return Ok(Entry::Loose(b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let mut inner = self.lock();
-        match inner.locate(h) {
-            Some((p, loc)) => Ok(Entry::Packed(inner.read_entry(p, loc)?)),
-            None => Err(Error::MissingObject(*h)),
+        if self.rescan()? {
+            let mut inner = self.lock();
+            if let Some((p, loc)) = inner.locate(h) {
+                return Ok(Entry::Packed(inner.read_entry(p, loc)?));
+            }
         }
+        Err(Error::MissingObject(*h))
     }
 
     /// Uncompressed (bincode) bytes of `h`, resolving delta chains.
@@ -431,7 +473,8 @@ impl Store {
         for p in &inner.packs {
             s.packs += 1;
             s.packed_objects += p.index.len() as u64;
-            s.pack_bytes += fs::metadata(&p.pack_path)?.len() + fs::metadata(&p.idx_path)?.len();
+            let size = |q: &Path| fs::metadata(q).map_or(0, |m| m.len());
+            s.pack_bytes += size(&p.pack_path) + size(&p.idx_path);
         }
         Ok(s)
     }
@@ -480,21 +523,26 @@ impl Store {
         if self.lock().batch.is_some() {
             return Err(Error::Encode("gc during a write batch".into()));
         }
+        self.rescan()?;
+        let included: Vec<PathBuf> = self.lock().packs.iter().map(|p| p.pack_path.clone()).collect();
         let mut seen: HashMap<Hash, ()> = HashMap::new();
         let mut objects: Vec<(Hash, Vec<u8>)> = Vec::new();
-        let loose = self.loose()?;
-        for (h, p) in &loose {
-            let bytes = fs::read(p)?;
-            // Only intact objects move into the pack.
-            if let Ok(raw) = zstd::decode_all(&bytes[..]) {
-                if Hash::of(&raw) == *h && seen.insert(*h, ()).is_none() {
-                    let mut e = Vec::with_capacity(raw.len() + 1);
-                    e.push(ENTRY_PLAIN);
-                    e.extend_from_slice(&raw);
-                    objects.push((*h, e));
-                }
+        let mut loose = self.loose()?;
+        // Only intact objects move into the pack; corrupt loose files stay.
+        loose.retain(|(h, p)| {
+            let Ok(bytes) = fs::read(p) else { return false };
+            let Ok(raw) = zstd::decode_all(&bytes[..]) else { return false };
+            if Hash::of(&raw) != *h {
+                return false;
             }
-        }
+            if seen.insert(*h, ()).is_none() {
+                let mut e = Vec::with_capacity(raw.len() + 1);
+                e.push(ENTRY_PLAIN);
+                e.extend_from_slice(&raw);
+                objects.push((*h, e));
+            }
+            true
+        });
         for (h, e, _) in self.pack_entries()? {
             if seen.insert(h, ()).is_none() {
                 objects.push((h, e));
@@ -506,10 +554,17 @@ impl Store {
         }
         let mut inner = self.lock();
         let pack = write_pack(&self.dir, objects)?;
-        for p in inner.packs.drain(..) {
-            if p.pack_path != pack.pack_path {
+        // Only the packs read above are replaced; one written meanwhile stays.
+        let old: Vec<Pack> = inner.packs.drain(..).collect();
+        for p in old {
+            if p.pack_path == pack.pack_path {
+                continue;
+            }
+            if included.contains(&p.pack_path) {
                 let _ = fs::remove_file(&p.idx_path);
                 let _ = fs::remove_file(&p.pack_path);
+            } else {
+                inner.packs.push(p);
             }
         }
         inner.packs.push(pack);
@@ -578,7 +633,7 @@ fn load_pack(idx_path: &Path, pack_path: &Path) -> Result<Option<Pack>> {
         };
         index.push((Hash(h), loc));
     }
-    index.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+    index.sort_by_key(|a| a.0 .0);
     let id = PACK_IDS.fetch_add(1, Ordering::Relaxed);
     Ok(Some(Pack { id, file, index, pack_path: pack_path.to_path_buf(), idx_path: idx_path.to_path_buf() }))
 }
@@ -622,7 +677,7 @@ fn write_pack(dir: &Path, objects: Vec<(Hash, Vec<u8>)>) -> Result<Pack> {
         namer.update(&h.0);
     }
     flush(&mut block, &mut members, &mut data, &mut index)?;
-    index.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+    index.sort_by_key(|a| a.0 .0);
     let name = namer.finalize().to_hex().to_string();
     let pack_path = pdir.join(format!("pack-{name}.pack"));
     let idx_path = pdir.join(format!("pack-{name}.idx"));

@@ -78,6 +78,11 @@ Branch: `t3/scale-phase-5`. Data model approved 2026-11-28. Benchmark repo:
   deltas against the previous checkpoint (44 → 6 MiB at 1500 commits), so
   `CHECKPOINT_INTERVAL` stays 64. Numbers in spec §10 "Phase 5 as built".
 - Slice 5 done: docs.
+- Final review fixes: reads try packs before loose files (a corrupt loose
+  copy no longer shadows a good packed one) and rescan `packs/` on a miss
+  (packs written by another process); a batch replaces a corrupt loose object
+  instead of skipping it; `gc` keeps corrupt loose files and only replaces the
+  packs it read; the import blob cache is keyed by (blob, path language).
 
 ## Known limitations
 - Full vpg-platform history (8790 commits) not imported: ~1 h extrapolated;
@@ -87,3 +92,6 @@ Branch: `t3/scale-phase-5`. Data model approved 2026-11-28. Benchmark repo:
 - Import peak memory ~2.2 GB (a commit's objects are buffered until its pack).
 - `gc` does not prune unreachable objects; stats counts every stored object.
 - With `-n`, a branch tip outside the range gets no bookmark.
+- Import skips non-UTF-8 paths.
+- A long-lived `Store` does not notice packs another process's `gc` deleted
+  until reopened (open file handles keep reading them).

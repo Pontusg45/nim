@@ -136,3 +136,25 @@ fn consolidate_bounds_pack_count() {
         assert!(s2.get(h).is_ok());
     }
 }
+
+#[test]
+fn another_process_pack_is_found_and_gc_keeps_corrupt_loose() {
+    let d = TempDir::new().unwrap();
+    let a = Store::open(d.path()).unwrap();
+    let b = Store::open(d.path()).unwrap();
+    b.begin();
+    let h = b.put(&sample(7)).unwrap();
+    b.finish().unwrap();
+    assert_eq!(a.get(&h).unwrap(), sample(7), "rescan on miss");
+    // A corrupt loose file is not deleted by gc, and a batch replaces it.
+    let bad = a.put(&sample(8)).unwrap();
+    let hex = bad.to_string();
+    let p = d.path().join("objects").join(&hex[..2]).join(&hex[2..]);
+    fs::write(&p, b"junk").unwrap();
+    a.gc().unwrap();
+    assert!(p.exists());
+    a.begin();
+    a.put(&sample(8)).unwrap();
+    a.finish().unwrap();
+    assert_eq!(Store::open(d.path()).unwrap().get(&bad).unwrap(), sample(8));
+}
