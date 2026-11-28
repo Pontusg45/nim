@@ -29,8 +29,15 @@ by file mtime. Output caps (`max_lines`, `max_results`) everywhere.
    tool); README section.
 Review after slice 4 (one fix round), then final verification.
 
-## Status
-(updated per slice)
-- Slice 2 done: `nimt-code::tools` (outline, symbol, find_symbol, context, references), `nimt mcp`, `nimt code`.
-- Slice 3 done: `nimt-code::edit` (replace_symbol, insert, delete_symbol, rename, move_symbol, extract_function), shared diff formatter `nimt_store::fmt`, MCP + `nimt code` wiring.
-- Slice 4 done: `nimt-code::history` (history, blame, changes), `.mcp.json`, `docs/agents/nimt-tools.md`, README section.
+## Status (2026-11-29)
+All 4 slices done + one review/fix round. 14 MCP tools (outline, symbol,
+find_symbol, context, references, replace_symbol, insert, delete_symbol, rename,
+move_symbol, extract_function, history, blame, changes); same via `nimt code`.
+Protocol 2024-11-05 (no batches). find_symbol index built in parallel, warmed on
+initialize: first call 0.74 s on this repo (release). Output capped (2000
+results/lines, 200 history entries, ~200 KB).
+
+Limitations: TS/TSX/Rust only; cross-file references are textual; moves don't
+update imports; `insert after|before` needs a named declaration; structural
+diff in responses is vs HEAD (includes earlier uncommitted changes);
+`.mcp.json` needs the installed `nimt` on PATH.
