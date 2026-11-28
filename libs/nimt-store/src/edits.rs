@@ -59,7 +59,10 @@ pub fn change_edits(files: &[(&str, Side, Side)], all_inserts: bool) -> Vec<Vec<
                 // Arrived from another file. The top of an arriving subtree
                 // is a Move; every arriving anchor gets its content edits.
                 Some(&(of, oa)) => {
-                    let top = !parent.is_some_and(|p| arrived(&p));
+                    let (ot, oids) = files[of].1.expect("old side present");
+                    // Top: not carried along by its old parent.
+                    let old_parent = ot.anchors[oa].parent.map(|p| oids[p]);
+                    let top = !parent.is_some_and(|p| arrived(&p)) || old_parent != parent;
                     if top {
                         let mv = Edit::Move { id, new_parent: parent, after, new_path: Some(path.to_string()) };
                         match out[f].iter_mut().find(|e| matches!(e, Edit::Insert { id: x, .. } if *x == id)) {
@@ -68,10 +71,13 @@ pub fn change_edits(files: &[(&str, Side, Side)], all_inserts: bool) -> Vec<Vec<
                         }
                         moved_away.insert(id);
                     }
-                    let (ot, _) = files[of].1.expect("old side present");
                     extra.extend(pair_edits(id, &ot.anchors[oa], nt, idx, top));
                 }
-                None if all_inserts && !inserted.contains(&id) => extra.push(Edit::Insert { id, parent, after }),
+                // New. `edits()` misses the top of a subtree inserted under an
+                // anchor that arrived from another file.
+                None if !inserted.contains(&id) && (all_inserts || parent.is_some_and(|p| arrived(&p))) => {
+                    extra.push(Edit::Insert { id, parent, after })
+                }
                 None => {}
             }
         }

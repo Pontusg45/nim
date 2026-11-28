@@ -32,6 +32,11 @@ fn history_for_anchor_under_cursor() {
         HistoryState::Anchor { rows, .. } => assert_eq!(rows.len(), 2, "f's history includes its body"),
         other => panic!("{other:?}"),
     }
+    // Right after f's closing brace still points at f.
+    match src.at(text.rfind('}').unwrap() + 1, opts) {
+        HistoryState::Anchor { label, .. } => assert!(label.starts_with("function_declaration"), "{label}"),
+        other => panic!("{other:?}"),
+    }
     assert_eq!(src.at(text.len(), opts), HistoryState::NoAnchor);
 }
 

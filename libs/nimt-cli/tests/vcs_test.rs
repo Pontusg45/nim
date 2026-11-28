@@ -266,3 +266,51 @@ fn history_of_method_covers_body_deletes_and_moves() {
     assert!(out.contains("in b.ts"), "{out}");
     nimt(p).args(["vcs", "history", "a.ts", "A.nope"]).assert().failure().stderr(predicate::str::contains("no anchor named"));
 }
+
+#[test]
+fn history_includes_children_of_moved_in_subtree() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    nimt(p).args(["vcs", "init"]).assert().success();
+    fs::write(p.join("a.ts"), "function outer() {\n  return 0;\n}\nfunction inner() {\n  const q = 1;\n  return q;\n}\n").unwrap();
+    commit_as(p, "ann", "one");
+    fs::write(p.join("a.ts"), "function outer() {\n  function inner() {\n    const q = 1;\n    return q;\n  }\n  return 0;\n}\n").unwrap();
+    commit_as(p, "bob", "nest inner");
+    fs::write(p.join("a.ts"), "function outer() {\n  function inner() {\n    const q = 2;\n    return q;\n  }\n  return 0;\n}\n").unwrap();
+    commit_as(p, "cy", "edit q");
+    assert_eq!(history_messages(p, &["a.ts", "outer"]), ["edit q", "nest inner", "one"]);
+    // Same-name nesting is addressable.
+    assert_eq!(history_messages(p, &["a.ts", "outer.inner"]), ["edit q", "nest inner", "one"]);
+}
+
+#[test]
+fn nested_same_name_and_export_wrapper() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    nimt(p).args(["vcs", "init"]).assert().success();
+    fs::write(p.join("a.ts"), "export function f() {\n  function f() {\n    return 1;\n  }\n  return f();\n}\n").unwrap();
+    commit_as(p, "ann", "one");
+    fs::write(p.join("a.ts"), "export function f() {\n  function f() {\n    return 2;\n  }\n  return f();\n}\n").unwrap();
+    commit_as(p, "bob", "inner");
+    assert_eq!(history_messages(p, &["a.ts", "f"]), ["inner", "one"]);
+    assert_eq!(history_messages(p, &["a.ts", "f.f"]), ["inner", "one"]);
+}
+
+#[test]
+fn move_into_new_file_with_new_child_and_reparent() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    nimt(p).args(["vcs", "init"]).assert().success();
+    let body = "  log(1);\n  log(2);\n  log(3);\n  return 1;\n";
+    fs::write(p.join("a.ts"), format!("function mv() {{\n{body}}}\nfunction keep() {{\n  let c = 3;\n}}\n")).unwrap();
+    commit_as(p, "ann", "one");
+    // `mv` moves to b.ts and gains `z`; `c` moves out of `keep` into `mv`.
+    fs::write(p.join("a.ts"), "function keep() {\n}\n").unwrap();
+    fs::write(p.join("b.ts"), format!("function mv() {{\n  const z = 5;\n  let c = 3;\n{body}}}\n")).unwrap();
+    let diff = stdout_of(nimt(p).args(["vcs", "diff"]));
+    assert!(diff.contains("+ lexical_declaration"), "new child of a moved anchor: {diff}");
+    assert!(!diff.contains("- lexical_declaration"), "c is moved, not deleted: {diff}");
+    assert_eq!(diff.matches("> ").count(), 2, "{diff}");
+    commit_as(p, "bob", "move");
+    assert_eq!(blame_authors(p, &["b.ts"]), ["ann", "bob", "ann", "ann", "ann", "ann", "ann", "ann"]);
+}

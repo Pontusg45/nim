@@ -28,6 +28,8 @@ pub struct AnchorInfo {
     pub parent: Option<usize>,
     /// Byte range in the file.
     pub span: (u32, u32),
+    /// The name is borrowed from a child (a wrapper like `export function f`).
+    pub borrowed_name: bool,
 }
 
 /// Anchors of a file version with their NodeIds, and per-line owners.
@@ -200,38 +202,43 @@ pub fn working_anchors_from(
 
 impl FileAnchors {
     fn new(ast: &AstFile, tree: AnchorTree, ids: Vec<NodeId>) -> FileAnchors {
+        let spec = nimt_core::spec::by_id(ast.language);
         let anchors = tree
             .anchors
             .iter()
             .zip(ids)
-            .map(|(a, id)| AnchorInfo { id, kind: a.kind.clone(), name: a.name.clone(), parent: a.parent, span: a.span })
+            .map(|(a, id)| AnchorInfo {
+                id,
+                kind: a.kind.clone(),
+                name: a.name.clone(),
+                parent: a.parent,
+                span: a.span,
+                borrowed_name: a.name.is_some() && spec.is_some_and(|sp| sp.names_via_child(&a.kind)),
+            })
             .collect();
         let lines = line_owners(ast, &tree);
         FileAnchors { anchors, lines, tree }
     }
 
-    /// Innermost anchor whose span contains byte `offset`.
+    /// Innermost anchor whose span contains byte `offset` (or ends at it).
     pub fn at_offset(&self, offset: usize) -> Option<usize> {
         let o = offset as u32;
-        (0..self.anchors.len())
-            .filter(|&i| {
-                let (s, e) = self.anchors[i].span;
-                s <= o && o < e
-            })
-            .max_by_key(|&i| (self.depth(i), i))
+        let innermost = |hit: &dyn Fn((u32, u32)) -> bool| {
+            (0..self.anchors.len()).filter(|&i| hit(self.anchors[i].span)).max_by_key(|&i| (self.depth(i), i))
+        };
+        // A cursor right after an anchor's last character still points at it.
+        innermost(&|(s, e)| s <= o && o < e).or_else(|| innermost(&|(_, e)| e == o))
     }
 
-    /// Dotted name of anchor `i`: the names of its named ancestors and itself,
-    /// with a wrapper's borrowed name (`export function f`) counted once.
+    /// Dotted name of anchor `i`: the names of its named ancestors and itself.
+    /// A wrapper's borrowed name (`export function f`) is skipped, so the
+    /// wrapper and the declaration share one name.
     pub fn qualified_name(&self, i: usize) -> Option<String> {
-        self.anchors[i].name.as_ref()?;
-        let mut parts: Vec<&str> = Vec::new();
-        let mut cur = Some(i);
+        let mut parts: Vec<&str> = vec![self.anchors[i].name.as_deref()?];
+        let mut cur = self.anchors[i].parent;
         while let Some(a) = cur {
-            if let Some(n) = &self.anchors[a].name {
-                if parts.last() != Some(&n.as_str()) {
-                    parts.push(n);
-                }
+            if let (Some(n), false) = (&self.anchors[a].name, self.anchors[a].borrowed_name) {
+                parts.push(n);
             }
             cur = self.anchors[a].parent;
         }
@@ -306,26 +313,7 @@ impl Repo {
         // Members: the anchor and its descendants, each with its parent.
         let mut members: HashMap<NodeId, Option<NodeId>> = HashMap::from([(id, None)]);
         if created_at_root {
-            let root = chain[0].0;
-            let map = self.identities(&root)?;
-            let mut parent_of: HashMap<NodeId, NodeId> = HashMap::new();
-            for entries in map.values() {
-                for e in entries {
-                    if let Some(p) = e.parent {
-                        parent_of.insert(e.id, p);
-                    }
-                }
-            }
-            for &x in parent_of.keys() {
-                let mut a = x;
-                while let Some(&p) = parent_of.get(&a) {
-                    if p == id {
-                        members.insert(x, parent_of.get(&x).copied());
-                        break;
-                    }
-                    a = p;
-                }
-            }
+            members.extend(self.descendants(&chain[0].0, id)?);
         }
 
         let mut out = Vec::new();
@@ -348,9 +336,15 @@ impl Repo {
                         _ => continue,
                     };
                     if x != id && members.contains_key(&p) && members.get(&x) != Some(&Some(p)) {
+                        let was_member = members.contains_key(&x);
                         members.insert(x, Some(p));
-                        if matches!(e, Edit::Insert { .. }) {
-                            inserted_here.insert(x);
+                        match e {
+                            Edit::Insert { .. } => {
+                                inserted_here.insert(x);
+                            }
+                            // A moved-in subtree brings its descendants, which have no edits of their own.
+                            _ if !was_member => members.extend(self.descendants(hash, x)?),
+                            _ => {}
                         }
                         grew = true;
                     }
@@ -398,6 +392,27 @@ impl Repo {
             }
         }
         out.reverse();
+        Ok(out)
+    }
+}
+
+impl Repo {
+    /// Descendants of anchor `x` at `rev`, each with its parent.
+    fn descendants(&self, rev: &Hash, x: NodeId) -> Result<Vec<(NodeId, Option<NodeId>)>> {
+        let map = self.identities(rev)?;
+        let parent_of: HashMap<NodeId, NodeId> =
+            map.values().flatten().filter_map(|e| e.parent.map(|p| (e.id, p))).collect();
+        let mut out = Vec::new();
+        for (&d, &p) in &parent_of {
+            let mut a = d;
+            while let Some(&up) = parent_of.get(&a) {
+                if up == x {
+                    out.push((d, Some(p)));
+                    break;
+                }
+                a = up;
+            }
+        }
         Ok(out)
     }
 }

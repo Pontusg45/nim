@@ -23,7 +23,9 @@ pub fn outline(text: &str, lang: Language) -> Vec<OutlineItem> {
     let a = &tree.anchors;
     let listed = |i: usize| {
         let Some(name) = &a[i].name else { return false };
-        spec.is_decl(&a[i].kind) && !a[i].children.iter().any(|&c| a[c].name.as_ref() == Some(name))
+        let wrapper =
+            spec.names_via_child(&a[i].kind) && a[i].children.iter().any(|&c| a[c].name.as_ref() == Some(name));
+        spec.is_decl(&a[i].kind) && !wrapper
     };
     (0..a.len())
         .filter(|&i| listed(i))

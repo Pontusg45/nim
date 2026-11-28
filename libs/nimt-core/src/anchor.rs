@@ -266,8 +266,9 @@ pub fn line_owners(ast: &AstFile, tree: &AnchorTree) -> Vec<Vec<usize>> {
             if let Some(o) = owner {
                 lines.last_mut().unwrap().push(o);
             }
-            for _ in text.matches('\n') {
-                lines.push(owner.into_iter().collect());
+            for rest in text.split('\n').skip(1) {
+                // Only lines that hold some of this token's text.
+                lines.push(if rest.is_empty() { Vec::new() } else { owner.into_iter().collect() });
                 fallback.push(owner);
             }
             ends_newline = text.ends_with('\n');
