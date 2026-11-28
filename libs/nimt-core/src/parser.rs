@@ -15,7 +15,12 @@ pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| crate::Error::Parse("tree-sitter parse returned None".into()))?;
+    Ok(ast_from_tree(&tree, source, language))
+}
 
+/// Build the `AstFile` of `source` from its tree-sitter tree.
+pub fn ast_from_tree(tree: &tree_sitter::Tree, source: &str, language: Language) -> AstFile {
+    let spec = language.spec();
     let source_hash = format::compute_source_hash(source.as_bytes());
     let mut ast = AstFile::new(language.id(), source_hash);
 
@@ -37,8 +42,7 @@ pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
         ast.lossless = true;
     }
     compute_hashes(&mut ast);
-
-    Ok(ast)
+    ast
 }
 
 fn extract_identity(

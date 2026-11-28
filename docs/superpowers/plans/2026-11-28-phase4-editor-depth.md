@@ -54,3 +54,11 @@ enum Locate { Name(String), Content([u8; 32]) }
   `#[...]` attributes attach to the following item like doc comments and stop
   being anchors. Every `.rs` file in the repo round-trips (CST render and
   anchor own-item render). Editor highlights Rust with the grammar's query.
+- Slice 2 done: `nimt_core::incremental::IncrementalParser` (`edit`, `reparse`,
+  `reset`, `ast`; `parser::ast_from_tree`), tested against full parses.
+  Editor: highlighting from the edited tree on every keystroke (undo/redo reset
+  it); gutter + panels run 150 ms after the last edit, the gutter diff on the
+  background executor, stale generations dropped. Outline/History/Conflicts
+  work stays on the main thread after the debounce (HistorySource owns the
+  repo and caches). The debounce path is not exercised by tests (no gpui
+  test-support); startup verified in the app on a Rust file.

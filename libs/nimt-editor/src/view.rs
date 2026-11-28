@@ -6,6 +6,8 @@ use gpui::{
     UniformListScrollHandle, Window,
 };
 use crate::conflicts::{conflict_blocks, resolution};
+use nimt_core::incremental::IncrementalParser;
+use std::time::Duration;
 use crate::panels::{ConflictPanel, HistoryPanel, JumpTo, OutlinePanel, Resolve};
 use nimt_core::Language;
 use crate::buffer::Buffer;
@@ -49,6 +51,11 @@ pub struct EditorView {
     outline: Entity<OutlinePanel>,
     history: Entity<HistoryPanel>,
     conflicts: Entity<ConflictPanel>,
+    /// Tree kept across edits: highlighting and structural selection.
+    syntax: Option<IncrementalParser>,
+    /// Bumped on every edit; a debounced anchor update only applies if current.
+    generation: u64,
+    anchor_task: Option<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -112,9 +119,13 @@ impl EditorView {
             outline,
             history,
             conflicts,
+            syntax: lang.map(IncrementalParser::new),
+            generation: 0,
+            anchor_task: None,
             _subscriptions: subs,
         };
         v.recompute();
+        v.marks = v.compute_marks(&v.buffer.text());
         v.text_changed(cx);
         v
     }
@@ -164,16 +175,57 @@ impl EditorView {
         self.history.update(cx, |p, cx| p.set_cursor(cursor, cx));
     }
 
+    /// Re-highlight from the incrementally parsed tree (every keystroke).
     fn recompute(&mut self) {
-        let (Some(lang), Some(h)) = (self.lang, self.highlighter.as_ref()) else {
+        let (Some(h), Some(syntax)) = (self.highlighter.as_ref(), self.syntax.as_mut()) else {
             return;
         };
         let text = self.buffer.text();
-        self.spans = h.highlight(&text);
-        self.marks = match &self.head {
-            Some(head) => gutter_marks(head.as_deref(), &text, lang),
+        self.spans = match syntax.reparse(&text) {
+            Some(tree) => h.highlight_tree(tree, &text),
             None => Vec::new(),
         };
+    }
+
+    fn compute_marks(&self, text: &str) -> Vec<GutterMark> {
+        match (&self.head, self.lang) {
+            (Some(head), Some(lang)) => gutter_marks(head.as_deref(), text, lang),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Gutter and side panels need a full parse and match: run them once
+    /// typing pauses, the gutter diff on a background thread.
+    fn schedule_anchors(&mut self, cx: &mut Context<Self>) {
+        const DEBOUNCE: Duration = Duration::from_millis(150);
+        self.generation += 1;
+        let generation = self.generation;
+        let head = self.head.clone();
+        let lang = self.lang;
+        self.anchor_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DEBOUNCE).await;
+            let Ok(text) = this.update(cx, |v, _| (v.generation == generation).then(|| v.buffer.text())) else {
+                return;
+            };
+            let Some(text) = text else { return };
+            let marks = cx
+                .background_executor()
+                .spawn(async move {
+                    match (head, lang) {
+                        (Some(head), Some(lang)) => gutter_marks(head.as_deref(), &text, lang),
+                        _ => Vec::new(),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.generation != generation {
+                    return;
+                }
+                v.marks = marks;
+                v.text_changed(cx);
+                cx.notify();
+            });
+        }));
     }
 
     fn selection(&self) -> Range<usize> {
@@ -210,13 +262,16 @@ impl EditorView {
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        if let Some(syntax) = &mut self.syntax {
+            syntax.edit(&self.buffer.text(), range.clone(), text);
+        }
         self.buffer.replace(range.clone(), text);
         self.cursor = range.start + text.len();
         self.anchor = self.cursor;
         self.goal_col = None;
         self.recompute();
         self.reveal();
-        self.text_changed(cx);
+        self.schedule_anchors(cx);
         cx.notify();
     }
 
@@ -339,9 +394,13 @@ impl EditorView {
         self.cursor = off.min(self.buffer.len());
         self.anchor = self.cursor;
         self.goal_col = None;
+        // Undo/redo ranges are not tracked: parse from scratch.
+        if let Some(syntax) = &mut self.syntax {
+            syntax.reset();
+        }
         self.recompute();
         self.reveal();
-        self.text_changed(cx);
+        self.schedule_anchors(cx);
         cx.notify();
     }
 

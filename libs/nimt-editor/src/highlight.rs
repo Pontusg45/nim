@@ -82,6 +82,11 @@ impl Highlighter {
         let Some(tree) = parser.parse(source, None) else {
             return Vec::new();
         };
+        self.highlight_tree(&tree, source)
+    }
+
+    /// Highlight `source` from an existing (e.g. incrementally edited) tree.
+    pub fn highlight_tree(&self, tree: &tree_sitter::Tree, source: &str) -> Vec<HighlightSpan> {
 
         // (start, end, pattern_index, class)
         let mut raw: Vec<(usize, usize, usize, HighlightClass)> = Vec::new();
