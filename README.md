@@ -115,6 +115,21 @@ M a.ts
 `R` rename, `~` update (token changes, or `(format)` for whitespace/comment-only),
 `+`/`-` insert/delete, `>` move, `?` change inside a syntax error.
 
+Each change stores its structural edits, so blame and history never re-diff:
+
+```bash
+nimt vcs blame src/a.ts                    # per line: change that last touched its statement
+nimt vcs blame --ignore-format src/a.ts    # skip whitespace/comment-only changes
+nimt vcs history src/a.ts User.save        # changes to a declaration and everything inside it
+nimt vcs history src/a.ts :42              # ... or to the statement on line 42
+```
+
+Blame follows statements across moves (also between files); moving code does not count as changing it.
+Repositories made before stored edits (no `.nimt/format`) must be re-created with `nimt vcs init`.
+
+The editor (`cargo run -p nimt-editor -- <file>`) has an Outline panel (click to jump) and a History
+panel for the statement or declaration under the cursor, with an "ignore format" toggle.
+
 ## Web UI
 
 A React frontend for visualizing AST trees and structural diffs, backed by an Elysia REST API.

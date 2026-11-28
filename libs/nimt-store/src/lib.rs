@@ -11,7 +11,7 @@ pub mod store;
 pub use cst::{render_file, store_cst, store_cst_anchors};
 pub use error::{Error, Result};
 pub use hash::Hash;
-pub use history::{AnchorInfo, BlameLine, FileAnchors, HistoryEntry, HistoryOptions};
+pub use history::{working_anchors_from, AnchorInfo, BlameLine, FileAnchors, HistoryEntry, HistoryOptions};
 pub use object::*;
 pub use repo::{AnchorLabel, FileDiff, FileStatus, Repo};
 pub use store::Store;

@@ -315,6 +315,15 @@ This proves the lossless CST, the store, gpui and the parser fit together.
 - Similarity (§4.2 step 4) is dice over the subtree's code-token multiset; nameless statements try similarity before position.
 - `Edit`s are not stored in Changes yet (Phase 2); `nimt vcs diff` derives them from the stored NodeIds.
 
+### Phase 2 as built (2026-11-28)
+- `ChangeObject.edits` points to a separate `EditsObject { files: Vec<FileEdits { path, edits }> }` (changed CST files only), edits vs the first parent. A root change stores none: ids unresolved there are blamed on it. `.nimt/format` (version 2) guards the bincode layout; older repos must be re-created.
+- Stored edits give every new anchor its own `Insert` (also inside an inserted subtree), so each NodeId has a creating change. `nimt vcs diff` still derives edits and shows only subtree tops.
+- Cross-file moves: the top of each subtree arriving from another file is a `Move { new_path }` (also into a new file), and arriving anchors get their Rename/Update edits against the old version (`nimt_diff::anchor::pair_edits`).
+- Blame: a line's owners are the innermost anchors of the tokens on it (blank lines: the next token's anchor, `nimt_core::anchor::line_owners`); the line shows the newest change among them. `Insert`/`Update`/`Rename`/`Opaque` count, `Move` does not; `--ignore-format` also skips trivia-only updates.
+- History covers the anchor and its descendants, tracked forward from its creation (Insert/Move in adds, Move out/Delete removes), so deleted child statements appear. A statement's history does not include moves of its enclosing declaration. Symbols are dotted declaration names (`A.run`; a wrapper such as `export` counts once) or `:LINE`.
+- Merge commits: first parent only (Phase 3).
+- Editor: `OutlinePanel` and `HistoryPanel` entities in a right sidebar. The History panel carries HEAD's ids onto the buffer with the matcher on every edit (`working_anchors_from`, HEAD anchors cached until save). New anchors show "not committed yet".
+
 ### Remaining open questions
 - ~~Trivia attachment~~ **Resolved (Phase 1):** yes. A comment that starts its own line directly above a declaration anchor, with no blank line between, belongs to that declaration (`LanguageSpec.doc_comment_kinds`). It moves with it, and editing it is a trivia-only update. Other comments stay where they are.
 - Checkpoint interval for full identity maps (default 64): tune it in Phase 5 from real-repo numbers.

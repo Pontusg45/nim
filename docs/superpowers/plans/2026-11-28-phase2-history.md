@@ -65,6 +65,16 @@ struct FileEdits  { path: String, edits: Vec<nimt_diff::anchor::Edit> }
 10. `HistoryPanel` for the anchor under the cursor, ignore-format toggle.
 11. Docs: spec §10 "Phase 2 as built", README.
 
+## Status (2026-11-28)
+Slices 1–3 done. Editor verification: lib logic is tested (`outline_test`,
+`history_panel_test`); in the running app the History panel loads the right
+history at startup (`NIMT_EDITOR_TRACE=1`). Screenshots and synthetic
+keystrokes are blocked for the agent (macOS permissions), so layout and
+click/cursor interaction need a manual check. gpui's `test-support` feature
+can't be used: its `git2` conflicts with nimt-cli's.
+
 ## Known limitations (carried)
 - CST→opaque with a moved-out anchor shows as Insert, not Move.
 - Commit fsyncs every object.
+- History panel re-parses and re-matches the buffer on every keystroke (same
+  as the gutter; incremental parse is Phase 4).

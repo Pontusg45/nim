@@ -2,13 +2,14 @@
 
 use crate::error::{Error, Result};
 use crate::hash::Hash;
-use crate::identity::attach;
+use crate::identity::{attach, carry_change, IdAlloc};
 use crate::object::{EditsObject, Object};
 use crate::repo::Repo;
 use nimt_core::anchor::{anchor_tree, line_owners, AnchorTree};
+use nimt_core::format::AstFile;
 use nimt_core::{parser, Language};
 use nimt_diff::anchor::{Edit, NodeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -71,25 +72,30 @@ impl Repo {
     /// Anchors of `path` at `rev`, with their stored NodeIds.
     pub fn anchors(&self, rev: &Hash, path: &str) -> Result<FileAnchors> {
         let bytes = self.read_file(Some(*rev), path)?.ok_or_else(|| Error::PathNotFound(path.to_string()))?;
-        let not_cst = || Error::NotStructural(path.to_string());
-        let lang = Language::detect(Path::new(path)).ok_or_else(not_cst)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| not_cst())?;
-        let ast = parser::parse(text, lang).map_err(|_| not_cst())?;
-        if !ast.lossless {
-            return Err(not_cst());
-        }
-        let tree = anchor_tree(&ast);
+        let (ast, tree) = parse_cst(path, &bytes)?;
         let map = self.identities(rev)?;
-        let entries = map.get(path).ok_or_else(not_cst)?;
+        let entries = map.get(path).ok_or_else(|| Error::NotStructural(path.to_string()))?;
         let ids = attach(&tree, entries).ok_or_else(|| Error::IdentityMismatch(path.to_string()))?;
-        let anchors = tree
-            .anchors
-            .iter()
-            .zip(ids)
-            .map(|(a, id)| AnchorInfo { id, kind: a.kind.clone(), name: a.name.clone(), parent: a.parent, span: a.span })
-            .collect();
-        let lines = line_owners(&ast, &tree);
-        Ok(FileAnchors { anchors, lines, tree })
+        Ok(FileAnchors::new(&ast, tree, ids))
+    }
+
+    /// Anchors of unsaved/working-copy `bytes` for `path`, with HEAD's
+    /// NodeIds carried over by the matcher. Also returns the ids that exist
+    /// at HEAD (the others are uncommitted).
+    pub fn working_anchors(&self, path: &str, bytes: &[u8]) -> Result<(FileAnchors, HashSet<NodeId>)> {
+        let head = self.head_anchors(path)?;
+        working_anchors_from(path, bytes, head.as_ref())
+    }
+
+    /// `path`'s anchors and bytes at HEAD; `None` when there is no HEAD or
+    /// the file is absent or not structural there.
+    pub fn head_anchors(&self, path: &str) -> Result<Option<(FileAnchors, Vec<u8>)>> {
+        let Some(h) = self.head()? else { return Ok(None) };
+        match self.anchors(&h, path) {
+            Ok(fa) => Ok(self.read_file(Some(h), path)?.map(|b| (fa, b))),
+            Err(Error::PathNotFound(_) | Error::NotStructural(_) | Error::IdentityMismatch(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// For each id, the newest change at or before `rev` (first parents) that
@@ -101,7 +107,7 @@ impl Repo {
         ids: impl IntoIterator<Item = NodeId>,
         opts: HistoryOptions,
     ) -> Result<HashMap<NodeId, (usize, Hash)>> {
-        let mut pending: std::collections::HashSet<NodeId> = ids.into_iter().collect();
+        let mut pending: HashSet<NodeId> = ids.into_iter().collect();
         let mut out = HashMap::new();
         let mut cur = *rev;
         let mut step = 0;
@@ -153,7 +159,68 @@ pub struct HistoryEntry {
     pub edits: Vec<(String, Edit)>,
 }
 
+/// Parse `bytes` as a lossless CST file.
+fn parse_cst(path: &str, bytes: &[u8]) -> Result<(AstFile, AnchorTree)> {
+    let not_cst = || Error::NotStructural(path.to_string());
+    let lang = Language::detect(Path::new(path)).ok_or_else(not_cst)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| not_cst())?;
+    let ast = parser::parse(text, lang).map_err(|_| not_cst())?;
+    if !ast.lossless {
+        return Err(not_cst());
+    }
+    let tree = anchor_tree(&ast);
+    Ok((ast, tree))
+}
+
+/// `Repo::working_anchors` with HEAD's anchors (`Repo::head_anchors`) given.
+pub fn working_anchors_from(
+    path: &str,
+    bytes: &[u8],
+    head: Option<&(FileAnchors, Vec<u8>)>,
+) -> Result<(FileAnchors, HashSet<NodeId>)> {
+    let (ast, tree) = parse_cst(path, bytes)?;
+    let mut alloc = IdAlloc::new([0xee; 16]);
+    let (ids, committed) = match head {
+        Some((fa, head_bytes)) => {
+            let old_ids: Vec<NodeId> = fa.anchors.iter().map(|a| a.id).collect();
+            let committed: HashSet<NodeId> = old_ids.iter().copied().collect();
+            let ids = if head_bytes.as_slice() == bytes {
+                old_ids
+            } else {
+                carry_change(&[(Some((&fa.tree, old_ids.as_slice())), Some(&tree))], &mut alloc)
+                    .pop()
+                    .unwrap_or_default()
+            };
+            (ids, committed)
+        }
+        None => ((0..tree.len()).map(|_| alloc.alloc()).collect(), HashSet::new()),
+    };
+    Ok((FileAnchors::new(&ast, tree, ids), committed))
+}
+
 impl FileAnchors {
+    fn new(ast: &AstFile, tree: AnchorTree, ids: Vec<NodeId>) -> FileAnchors {
+        let anchors = tree
+            .anchors
+            .iter()
+            .zip(ids)
+            .map(|(a, id)| AnchorInfo { id, kind: a.kind.clone(), name: a.name.clone(), parent: a.parent, span: a.span })
+            .collect();
+        let lines = line_owners(ast, &tree);
+        FileAnchors { anchors, lines, tree }
+    }
+
+    /// Innermost anchor whose span contains byte `offset`.
+    pub fn at_offset(&self, offset: usize) -> Option<usize> {
+        let o = offset as u32;
+        (0..self.anchors.len())
+            .filter(|&i| {
+                let (s, e) = self.anchors[i].span;
+                s <= o && o < e
+            })
+            .max_by_key(|&i| (self.depth(i), i))
+    }
+
     /// Dotted name of anchor `i`: the names of its named ancestors and itself,
     /// with a wrapper's borrowed name (`export function f`) counted once.
     pub fn qualified_name(&self, i: usize) -> Option<String> {
@@ -271,7 +338,7 @@ impl Repo {
             let all: Vec<(&str, &Edit)> =
                 edits.files.iter().flat_map(|f| f.edits.iter().map(move |e| (f.path.as_str(), e))).collect();
             // Arrivals, to a fixpoint (a child's Insert may follow its parent's).
-            let mut inserted_here: std::collections::HashSet<NodeId> = Default::default();
+            let mut inserted_here: HashSet<NodeId> = Default::default();
             loop {
                 let mut grew = false;
                 for (_, e) in &all {
