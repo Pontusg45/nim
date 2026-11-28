@@ -187,7 +187,8 @@ pub fn match_change(files: &[(Option<&AnchorTree>, Option<&AnchorTree>)]) -> Cha
     // Similarity, same kind.
     let (fo, fnw) = (free_old(&old_taken), free_new(&new_taken));
     if fo.len().saturating_mul(fnw.len()) <= MAX_SIMILARITY_PAIRS {
-        let mut cands: Vec<(f64, (usize, usize), (usize, usize))> = Vec::new();
+        type Slot = (usize, usize);
+        let mut cands: Vec<(f64, Slot, Slot)> = Vec::new();
         for &(f, o) in &fo {
             for &(g, n) in &fnw {
                 let (a, b) = (&olds[f].anchors[o], &news[g].anchors[n]);
@@ -603,7 +604,7 @@ pub fn edits(old: &AnchorTree, old_ids: &[NodeId], new: &AnchorTree, new_ids: &[
                 } else if !moved.contains(&id) {
                     out.push(Edit::Update { id, tokens: Vec::new(), trivia_only });
                 }
-            } else if !rename_only && !(trivia_only && moved.contains(&id)) {
+            } else if !(rename_only || trivia_only && moved.contains(&id)) {
                 out.push(Edit::Update { id, tokens, trivia_only });
             }
         }

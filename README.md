@@ -89,6 +89,32 @@ nimt diff old.ts new.ts
   + function_declaration getUserById
 ```
 
+### `nimt vcs`
+
+An AST-native version control store in `.nimt/` (see the [design](docs/superpowers/specs/2026-11-16-editor-and-ast-vcs-design.md)).
+Every declaration and statement gets a stable id that survives renames, reformatting and moves, also between files.
+
+```bash
+nimt vcs init
+nimt vcs commit -m "first"
+nimt vcs log
+nimt vcs cat src/a.ts --rev HEAD~1
+nimt vcs diff                 # HEAD vs working copy
+nimt vcs diff HEAD~1 HEAD
+```
+
+```
+M a.ts
+  R function_declaration greet → hello #c6920813
+  ~ expression_statement #03efd194 "" → ", 1"
+  ~ function_declaration total #936bae81 (format)
+  ~ return_statement #036d3df1 "+" → "-"
+  + function_declaration extra #d5d3bdbd
+```
+
+`R` rename, `~` update (token changes, or `(format)` for whitespace/comment-only),
+`+`/`-` insert/delete, `>` move, `?` change inside a syntax error.
+
 ## Web UI
 
 A React frontend for visualizing AST trees and structural diffs, backed by an Elysia REST API.
@@ -221,12 +247,14 @@ Instead of storing diffs of text lines, store diffs of **abstract syntax tree no
 +------------------------------------+
 | Node Table (flat array)            |
 |   kind:        u16                 |
-|   flags:       u8                  |
+|   flags:       u8 (NAMED/ERROR/    |
+|                ANCHOR/EXTRA)       |
 |   identity:    u32 (str ref)       |
 |   parent:      u32 (node idx)      |
 |   first_child: u32 (node idx)      |
 |   next_sibling:u32 (node idx)      |
-|   subtree_hash:u64 (xxh3)          |
+|   shape_hash:  u64 (xxh3, tokens,  |
+|                no trivia)          |
 |   span_start:  u32                 |
 |   span_end:    u32                 |
 +------------------------------------+
@@ -234,7 +262,14 @@ Instead of storing diffs of text lines, store diffs of **abstract syntax tree no
 +------------------------------------+
 | String Table (deduplicated)        |
 +------------------------------------+
+| v2+: lossless flag, token table    |
+|   (owner, kind, named, leading,    |
+|   text), trailing text             |
++------------------------------------+
 ```
+
+Version 3 (current) changed `shape_hash` to cover anonymous tokens and the
+kind *name*; versions 1 and 2 still load.
 
 ## 3. Future Vision
 

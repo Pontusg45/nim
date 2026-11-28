@@ -216,7 +216,8 @@ impl Repo {
         let mut out: Vec<FileIdentities> = Vec::new();
         // Changed files go through the change-wide matcher together, so
         // anchors moved between files keep their ids.
-        let mut changed: Vec<(String, Option<(AnchorTree, Vec<NodeId>)>, Option<&CstAnchors>)> = Vec::new();
+        type Changed<'a> = (String, Option<(AnchorTree, Vec<NodeId>)>, Option<&'a CstAnchors>);
+        let mut changed: Vec<Changed> = Vec::new();
         for (path, f) in files {
             let Some(cst) = &f.cst else { continue };
             let inherited = (parent_files.get(path) == Some(&f.hash))
@@ -229,7 +230,7 @@ impl Repo {
             }
         }
         for path in parent_ids.keys() {
-            if !files.get(path).is_some_and(|f| f.cst.is_some()) {
+            if files.get(path).is_none_or(|f| f.cst.is_none()) {
                 changed.push((path.clone(), None, None));
             }
         }
@@ -390,8 +391,8 @@ impl Repo {
                 continue;
             }
             let mut o = side(&path, old, &old_ids);
-            if o.tree.is_some() && o.ids.is_none() {
-                o.ids = Some((0..o.tree.as_ref().unwrap().len()).map(|_| alloc.alloc()).collect());
+            if let (Some(t), None) = (&o.tree, &o.ids) {
+                o.ids = Some((0..t.len()).map(|_| alloc.alloc()).collect());
             }
             let n = side(&path, new, &new_ids);
             changed.push((path, o, n));
@@ -678,9 +679,9 @@ fn fold_cross_file_moves(files: &mut [FileDiff]) {
         }
     }
     let mut moved: BTreeSet<NodeId> = BTreeSet::new();
-    for i in 0..files.len() {
-        let path = files[i].path.clone();
-        for e in files[i].edits.iter_mut() {
+    for (i, file) in files.iter_mut().enumerate() {
+        let path = file.path.clone();
+        for e in file.edits.iter_mut() {
             if let Edit::Insert { id, parent, after } = *e {
                 if deleted.get(&id).is_some_and(|&src| src != i) {
                     moved.insert(id);

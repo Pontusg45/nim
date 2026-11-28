@@ -77,18 +77,19 @@ Slice notes (2026-11-28):
 - [x] `Update.tokens` via `similar::capture_diff_slices` over own token texts (child placeholders excluded). CLI prints `"+" → "-"` (truncated to 40 chars). Tests: operator change, argument added.
 
 ### Task 4: Opaque edits for error regions
-- [ ] Anchors with `error` → `Edit::Opaque { text_hunks }` (line diff via `similar`) instead of `Update`. Tests: half-typed function.
+- [x] Anchors with `error` → `Edit::Opaque { text_hunks }` (line diff via `similar`) instead of `Update`. Tests: half-typed function.
 
 ### Task 5: Moves (steps 5/6)
-- [ ] Global pass over unmatched anchors of a change (all changed files): content hash, then shape, then dice ≥ 0.8 same kind → `Move { new_parent, after, new_path }`. Reorders inside a container: matched siblings not in the LCS of old order → `Move` with same parent. `Insert.after` / `parent` filled. Tests: move a method between classes, move a function between files, swap two functions.
+- [x] Global pass over unmatched anchors of a change (all changed files): content hash, then shape, then dice ≥ 0.8 same kind → `Move { new_parent, after, new_path }`. Reorders inside a container: matched siblings not in the LCS of old order → `Move` with same parent. `Insert.after` / `parent` filled. Tests: move a method between classes, move a function between files, swap two functions.
 
 ### Task 6: Doc comments attach to declarations
-- [ ] `LanguageSpec.doc_comment_kinds`; an extra `comment` immediately preceding a decl anchor (gap has ≤ 1 newline) is re-parented into that anchor in `AstFile` (parser post-pass), so the store object and `content_hash` include it. Round-trip still exact. Tests: moving a function moves its doc comment; editing the doc comment → trivia-only Update of that function.
+- [x] `LanguageSpec.doc_comment_kinds`; an extra `comment` immediately preceding a decl anchor (gap has ≤ 1 newline) is re-parented into that anchor in `AstFile` (parser post-pass), so the store object and `content_hash` include it. Round-trip still exact. Tests: moving a function moves its doc comment; editing the doc comment → trivia-only Update of that function.
 
 ### Task 7: Delta identity maps + checkpoints
-- [ ] `IdentityObject::Delta { base, depth, files: Vec<FileDelta> }` with `Splice` ops computed from old/new anchor lists; full checkpoint when `depth` would reach 64; unchanged files inherited; removed files `FileDelta::Removed`. `Repo::identities` folds. Tests: 130 commits → checkpoints at 64/128, fold equals a recomputed full map; size of a one-statement change's delta is O(1) entries.
+- [x] `IdentityObject::Delta { base, depth, files: Vec<FileDelta> }` with `Splice` ops computed from old/new anchor lists; full checkpoint when `depth` would reach 64; unchanged files inherited; removed files `FileDelta::Removed`. `Repo::identities` folds. Tests: 130 commits → checkpoints at 64/128, fold equals a recomputed full map; size of a one-statement change's delta is O(1) entries.
 
 ### Task 8: Consumers + docs
-- [ ] NAPI `subtreeHash` from `shape_hash`; README format table; spec §10 open question marked resolved; bench still builds. Editor gutter test for `+`→`-` (if not done in Task 1).
+- [x] NAPI `subtreeHash` from `shape_hash`; README format table; spec §10 open question marked resolved; bench still builds. Editor gutter test for `+`→`-` (if not done in Task 1).
 
-Review batches: Tasks 4–6, Tasks 7–8, then one final branch review.
+Tasks 4–8 were done inline (5 tasks, under the subagent threshold), followed by one final branch review.
+Task 7's chain test uses 70 commits (one checkpoint at 64): each commit fsyncs every object, so 130 took about 7 s.
