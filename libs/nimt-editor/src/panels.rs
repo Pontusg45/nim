@@ -7,6 +7,7 @@ use crate::conflicts::{conflict_blocks, Choice, ConflictBlock};
 use crate::history_panel::{AnchorJob, AnchorResult, HistorySource, HistoryState};
 use crate::outline::{outline, OutlineItem};
 use nimt_store::HistoryOptions;
+use crate::timetravel::OpenRevision;
 use std::path::Path;
 
 
@@ -131,6 +132,17 @@ impl HistoryPanel {
         self.source.as_mut().is_some_and(|s| s.record_intent(text, offset, kind, locate))
     }
 
+    /// Working anchors (see `HistorySource::working`).
+    pub fn working(&self) -> Option<&(nimt_store::FileAnchors, std::collections::HashSet<nimt_diff::anchor::NodeId>)> {
+        self.source.as_ref().and_then(|s| s.working())
+    }
+
+    /// Turn the panel into a static note (read-only snapshot tabs).
+    pub fn disable(&mut self, why: &str) {
+        self.source = None;
+        self.state = HistoryState::Unavailable(why.into());
+    }
+
     pub fn state(&self) -> &HistoryState {
         &self.state
     }
@@ -165,6 +177,8 @@ impl HistoryPanel {
     }
 }
 
+impl EventEmitter<OpenRevision> for HistoryPanel {}
+
 impl Render for HistoryPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let toggle = div()
@@ -185,10 +199,21 @@ impl Render for HistoryPanel {
                 body = body.child(div().text_color(rgb(theme::p().fg)).child(SharedString::from(label.clone())));
                 body = body.child(note("not committed yet".into()));
             }
-            HistoryState::Anchor { label, rows } => {
+            HistoryState::Anchor { label, id, rows } => {
+                let id = *id;
                 body = body.child(div().pb_1().text_color(rgb(theme::p().fg)).child(SharedString::from(label.clone())));
                 for r in rows {
-                    let mut row = div().pb_1().flex().flex_col().child(
+                    let hash = r.hash;
+                    let mut row = div()
+                        .pb_1()
+                        .flex()
+                        .flex_col()
+                        .hover(|s| s.bg(rgb(theme::p().hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, _, cx| cx.emit(OpenRevision { change: hash, anchor: Some(id) })),
+                        )
+                        .child(
                         div()
                             .flex()
                             .flex_row()

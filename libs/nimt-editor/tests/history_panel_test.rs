@@ -19,7 +19,7 @@ fn history_for_anchor_under_cursor() {
     let opts = HistoryOptions::default();
 
     match src.at(text.find("return").unwrap(), opts) {
-        HistoryState::Anchor { label, rows } => {
+        HistoryState::Anchor { label, rows, .. } => {
             assert!(label.starts_with("return_statement"), "{label}");
             let msgs: Vec<&str> = rows.iter().map(|r| r.message.as_str()).collect();
             assert_eq!(msgs, ["two", "one"]);

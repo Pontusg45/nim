@@ -1,3 +1,5 @@
+pub mod blame;
+pub mod timetravel;
 pub mod buffer;
 pub mod changes;
 pub mod changes_panel;

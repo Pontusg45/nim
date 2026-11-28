@@ -5,6 +5,8 @@ use gpui::{
     Point, Render, ScrollStrategy, SharedString, StyledText, Subscription, UTF16Selection,
     UniformListScrollHandle, Window,
 };
+use crate::blame::{self, BlameCell, BlameData};
+use crate::timetravel::{self, OpenRevision, RestoreRequest, Travel};
 use crate::conflicts::{conflict_blocks, resolution};
 use nimt_core::incremental::IncrementalParser;
 use std::time::Duration;
@@ -41,6 +43,7 @@ actions!(
         ToggleComment, Find, FindNext, FindPrev, FindEnter, FindEnterPrev, FindTab, FindBackspace,
         FindClose, FindReplaceAll, FindToggleCase, FindPaste, AddNextOccurrence, SelectAllOccurrences,
         AddCursorAbove, AddCursorBelow, FontBigger, FontSmaller, FontReset,
+        ToggleBlame, OlderRevision, NewerRevision, RestoreStatement, InsertStatement,
     ]
 );
 
@@ -89,8 +92,9 @@ pub fn num_w_for(font: f32) -> f32 {
 fn num_w() -> f32 {
     num_w_for(font_size())
 }
-fn text_left() -> f32 {
-    BAR_W + num_w()
+/// Width of the inline blame column (when shown).
+fn blame_w() -> f32 {
+    (font_size() * 9.).round()
 }
 const FONT: &str = "Menlo";
 const SIDEBAR_W: f32 = 320.;
@@ -184,10 +188,28 @@ pub struct EditorView {
     /// (the stamp the user is being asked about).
     external: Option<FileStamp>,
     changes: Option<Entity<ChangesPanel>>,
+    blame_on: bool,
+    blame: Option<Arc<BlameData>>,
+    blame_cells: Vec<Option<BlameCell>>,
+    blame_task: Option<gpui::Task<()>>,
+    /// `Some`: a read-only snapshot of the file at an earlier change.
+    travel: Option<TravelState>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl gpui::EventEmitter<FileSynced> for EditorView {}
+impl gpui::EventEmitter<OpenRevision> for EditorView {}
+impl gpui::EventEmitter<RestoreRequest> for EditorView {}
+
+/// A read-only revision tab: the file at `travel.rev`.
+pub struct TravelState {
+    travel: Travel,
+    /// Lines of the clicked statement (highlighted).
+    hl: Option<Range<usize>>,
+    note: Option<String>,
+}
+
+const NOT_IN_FILE: &str = "not in the current file";
 
 /// The edit typing `ch` makes at one selection of a multi-cursor session.
 fn plan_typed(b: &Buffer, sel: Selection, ch: char, single_quote: bool, smart: bool, unit: editing::IndentUnit) -> MultiEdit {
@@ -258,6 +280,9 @@ impl EditorView {
                 this.move_to(off, false, cx);
             }),
             cx.subscribe(&conflicts, |this: &mut Self, _, ev: &Resolve, cx| this.resolve_conflict(ev, cx)),
+            cx.subscribe(&history, |_, _, ev: &OpenRevision, cx| {
+                cx.emit(OpenRevision { change: ev.change, anchor: ev.anchor })
+            }),
         ];
         let name = file
             .file_name()
@@ -296,6 +321,11 @@ impl EditorView {
             stamp: FileStamp::of(&file),
             external: None,
             changes: None,
+            blame_on: false,
+            blame: None,
+            blame_cells: Vec::new(),
+            blame_task: None,
+            travel: None,
             _subscriptions: subs,
         };
         v.buffer.set_tab_size(settings::current().tab_size);
@@ -307,6 +337,199 @@ impl EditorView {
 
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    // ---- time travel ----
+
+    /// A read-only tab showing the file as of `t.rev` (the live file is
+    /// `t.live`).
+    pub fn new_revision(t: Travel, cx: &mut Context<Self>) -> Self {
+        let lang = Language::detect(std::path::Path::new(&t.rel));
+        let short = t.rev.change.short();
+        let file = PathBuf::from(format!("{}@{}", t.live.display(), &short[..8]));
+        let mut v = EditorView::new(Buffer::from_text("").read_only(), file, lang, None, cx);
+        v.history.update(cx, |p, _| p.disable("read-only snapshot"));
+        v.travel = Some(TravelState { travel: t, hl: None, note: None });
+        v.show_revision(cx);
+        v
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.buffer.is_read_only()
+    }
+
+    /// Install the text of the current revision and jump to its statement.
+    fn show_revision(&mut self, cx: &mut Context<Self>) {
+        let Some(st) = &mut self.travel else { return };
+        let rev = &st.travel.rev;
+        let live_name = st.travel.live.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.name = format!("{live_name} @ {}", &rev.change.short()[..8]);
+        self.buffer = Buffer::from_text(&rev.text).read_only();
+        self.buffer.set_tab_size(settings::current().tab_size);
+        let span = rev.span;
+        st.hl = span.map(|(s, e)| {
+            let first = self.buffer.line_col(s).0;
+            let last = self.buffer.line_col(e.saturating_sub(1).max(s)).0;
+            first..last + 1
+        });
+        self.syntax = self.lang.map(IncrementalParser::new);
+        self.sel_stack = SelectionStack::default();
+        self.others.clear();
+        self.recompute();
+        self.text_changed(cx);
+        self.goto_offset(span.map_or(0, |s| s.0), cx);
+    }
+
+    /// Step to an older (`delta` > 0) or newer change of the statement.
+    fn step_revision(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(st) = &mut self.travel else { return };
+        st.note = None;
+        match st.travel.step(delta) {
+            Ok(true) => self.show_revision(cx),
+            Ok(false) => st.note = Some(if delta > 0 { "oldest change".into() } else { "newest change".into() }),
+            Err(e) => st.note = Some(e),
+        }
+        cx.notify();
+    }
+
+    fn older_revision(&mut self, _: &OlderRevision, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_revision(1, cx);
+    }
+
+    fn newer_revision(&mut self, _: &NewerRevision, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_revision(-1, cx);
+    }
+
+    fn request_restore(&mut self, insert: bool, cx: &mut Context<Self>) {
+        let Some(st) = &mut self.travel else { return };
+        let (Some(id), Some((s, e))) = (st.travel.anchor, st.travel.rev.span) else {
+            st.note = Some("no statement at this change".into());
+            cx.notify();
+            return;
+        };
+        let text = st.travel.rev.text.get(s..e).unwrap_or_default().to_string();
+        let req = RestoreRequest { live: st.travel.live.clone(), id, text, old_offset: s, insert };
+        cx.emit(req);
+    }
+
+    fn restore_action(&mut self, _: &RestoreStatement, _: &mut Window, cx: &mut Context<Self>) {
+        self.request_restore(false, cx);
+    }
+
+    fn insert_action(&mut self, _: &InsertStatement, _: &mut Window, cx: &mut Context<Self>) {
+        self.request_restore(true, cx);
+    }
+
+    /// Message shown in a revision tab's banner.
+    pub fn set_travel_note(&mut self, note: Option<String>, cx: &mut Context<Self>) {
+        if let Some(st) = &mut self.travel {
+            st.note = note;
+            cx.notify();
+        }
+    }
+
+    /// Put a statement's old text into this (live) buffer: replace the
+    /// anchor with the same id (one undo step), or with `req.insert` insert
+    /// at the original position when it no longer exists.
+    pub fn restore_statement(&mut self, req: &RestoreRequest, cx: &mut Context<Self>) -> Result<String, String> {
+        if self.buffer.is_read_only() {
+            return Err("read-only tab".into());
+        }
+        let text = self.buffer.text();
+        self.history.update(cx, |p, cx| p.set_text(&text, cx));
+        let found = self
+            .history
+            .read(cx)
+            .working()
+            .and_then(|(fa, _)| timetravel::restore_edit(fa, &text, req.id, &req.text));
+        let (range, new, what) = match found {
+            Some((r, t)) => (r, t, "restored statement"),
+            None if req.insert => {
+                let (r, t) = timetravel::insert_edit(&text, req.old_offset, &req.text);
+                (r, t, "inserted statement")
+            }
+            None => return Err(NOT_IN_FILE.into()),
+        };
+        if text.get(range.clone()) == Some(new.as_str()) {
+            return Ok("statement already matches".into());
+        }
+        self.buffer.break_undo_group();
+        let start = range.start;
+        self.edit(range, &new, cx);
+        self.buffer.break_undo_group();
+        self.anchor = start;
+        self.cursor_moved(cx);
+        Ok(what.into())
+    }
+
+    // ---- inline blame ----
+
+    fn text_left(&self) -> f32 {
+        BAR_W + num_w() + if self.blame_on { blame_w() } else { 0. }
+    }
+
+    fn toggle_blame(&mut self, _: &ToggleBlame, _: &mut Window, cx: &mut Context<Self>) {
+        if self.travel.is_some() {
+            return;
+        }
+        self.blame_on = !self.blame_on;
+        if self.blame_on {
+            self.request_blame(cx);
+        } else {
+            self.blame_cells.clear();
+            self.blame_task = None;
+        }
+        cx.notify();
+    }
+
+    /// Compute blame at HEAD on a background thread (skipped when the data
+    /// is already for the current HEAD).
+    fn request_blame(&mut self, cx: &mut Context<Self>) {
+        if !self.blame_on || self.travel.is_some() {
+            return;
+        }
+        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else { return };
+        let have = self.blame.as_ref().map(|b| b.head);
+        self.blame_task = Some(cx.spawn(async move |this, cx| {
+            let (res, now_head) = cx
+                .background_executor()
+                .spawn(async move { (blame::compute(&path, have), blame::head_of(&path)) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                match res {
+                    Ok(Some(d)) => v.blame = Some(Arc::new(d)),
+                    Ok(None) if now_head != have => v.blame = None,
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("nimt-editor: blame failed: {e}");
+                        v.blame = None;
+                    }
+                }
+                v.rebuild_blame(cx);
+            });
+        }));
+    }
+
+    /// Recompute the per-line cells from the blame data and the working
+    /// anchors.
+    fn rebuild_blame(&mut self, cx: &mut Context<Self>) {
+        self.blame_cells = match (self.blame_on, &self.blame) {
+            (true, Some(data)) => match self.history.read(cx).working() {
+                Some((fa, committed)) => {
+                    blame::line_cells(data, fa, committed, &self.buffer.text(), blame::now_secs())
+                }
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        cx.notify();
+    }
+
+    fn blame_click(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(Some(cell)) = self.blame_cells.get(ix) else { return };
+        if let Some(change) = cell.change {
+            cx.emit(OpenRevision { change, anchor: cell.anchor });
+        }
     }
 
     pub fn outline_panel(&self) -> &Entity<OutlinePanel> {
@@ -449,6 +672,7 @@ impl EditorView {
                     }
                     p.set_cursor(cursor, cx);
                 });
+                v.rebuild_blame(cx);
                 cx.notify();
             });
         }));
@@ -679,6 +903,9 @@ impl EditorView {
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        if self.buffer.is_read_only() {
+            return;
+        }
         self.others.clear();
         // A rename session only survives edits inside its occurrence.
         if let Some(r) = &mut self.rename {
@@ -897,6 +1124,9 @@ impl EditorView {
     /// Apply one edit per selection as a single undo step and put the
     /// selections where the edits say. With one edit this is exactly `edit`.
     fn edit_multi(&mut self, mut edits: Vec<MultiEdit>, primary: usize, cx: &mut Context<Self>) {
+        if self.buffer.is_read_only() {
+            return;
+        }
         if edits.len() == 1 {
             let e = edits.remove(0);
             if e.range.is_empty() && e.text.is_empty() {
@@ -1205,6 +1435,9 @@ impl EditorView {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        if self.buffer.is_read_only() {
+            return;
+        }
         self.note = None;
         let job = self
             .buffer
@@ -1270,6 +1503,9 @@ impl EditorView {
 
     /// Write the buffer to disk; false (and a message) on failure.
     fn save_now(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.buffer.is_read_only() {
+            return false;
+        }
         // Never overwrite a newer file the user has not seen: ask first.
         if let Some(path) = self.buffer.path() {
             let now = FileStamp::of(path);
@@ -1287,6 +1523,7 @@ impl EditorView {
                 self.external = None;
                 let text = self.buffer.text();
                 self.history.update(cx, |p, cx| p.invalidate(&text, cx));
+                self.request_blame(cx);
                 cx.emit(FileSynced);
                 true
             }
@@ -1624,6 +1861,7 @@ impl EditorView {
         let text = self.buffer.text();
         self.marks = self.compute_marks(&text);
         self.history.update(cx, |p, cx| p.invalidate(&text, cx));
+        self.request_blame(cx);
         cx.notify();
     }
 
@@ -1678,7 +1916,7 @@ impl EditorView {
     // ---- mouse ----
 
     fn offset_for(&self, line: usize, x: Pixels, adv: Pixels) -> usize {
-        let col = ((x - px(text_left())) / adv).round().max(0.) as usize;
+        let col = ((x - px(self.text_left())) / adv).round().max(0.) as usize;
         self.buffer.offset_at(line, col)
     }
 
@@ -1816,6 +2054,58 @@ impl EditorView {
             .text_color(rgb(theme::p().accent))
             .hover(|s| s.bg(rgb(theme::p().hover)))
             .child(label)
+    }
+
+    fn render_travel_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let st = self.travel.as_ref()?;
+        let rev = &st.travel.rev;
+        let first = rev.message.lines().next().unwrap_or("");
+        let pos = if st.travel.anchor.is_some() {
+            format!(" ({}/{})", st.travel.idx + 1, st.travel.entries.len())
+        } else {
+            String::new()
+        };
+        let head = format!(
+            "{} \u{b7} {} \u{b7} {} \u{b7} {first}{pos}",
+            &rev.change.short()[..8],
+            rev.author,
+            blame::format_date(rev.timestamp)
+        );
+        let missing = st.note.as_deref() == Some(NOT_IN_FILE);
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .h(px(26.))
+                .bg(rgb(theme::p().banner_bg))
+                .border_b_1()
+                .border_color(rgb(theme::p().banner_border))
+                .text_size(px(12.))
+                .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(SharedString::from(head)))
+                .children(st.note.clone().map(|n| div().text_color(rgb(theme::p().yellow)).child(SharedString::from(n))))
+                .child(Self::bar_button("\u{2039} older", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.step_revision(1, cx)),
+                ))
+                .child(Self::bar_button("newer \u{203a}", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.step_revision(-1, cx)),
+                ))
+                .child(Self::bar_button("Restore this statement", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.request_restore(false, cx)),
+                ))
+                .when(missing, |d| {
+                    d.child(Self::bar_button("Insert at original position", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.request_restore(true, cx)),
+                    ))
+                }),
+        )
     }
 
     fn render_external_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1961,6 +2251,9 @@ impl EditorView {
                 cx.listener(move |this, e, w, cx| this.mouse_down(ix, adv, e, w, cx)),
             )
             .on_mouse_move(cx.listener(move |this, e, _, cx| this.mouse_move(ix, adv, e, cx)))
+            .when(self.travel.as_ref().and_then(|t| t.hl.as_ref()).is_some_and(|r| r.contains(&ix)), |d| {
+                d.bg(rgba(theme::p().find_match_a))
+            })
             .child(div().flex_none().w(px(BAR_W)).h_full().bg(rgb(bar.unwrap_or(theme::p().bg))))
             .child(
                 div()
@@ -1973,12 +2266,39 @@ impl EditorView {
                     .text_color(rgb(theme::p().gutter_text))
                     .child(format!("{}", ix + 1)),
             );
+        if self.blame_on {
+            let cell = self.blame_cells.get(ix).and_then(|c| c.as_ref());
+            let uncommitted = cell.is_some_and(|c| c.change.is_none());
+            let clickable = cell.is_some_and(|c| c.change.is_some());
+            let color = if uncommitted { theme::p().modified } else { theme::p().dim };
+            row = row.child(
+                div()
+                    .flex_none()
+                    .w(px(blame_w()))
+                    .h_full()
+                    .pr_2()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px((font_size() - 2.).max(8.)))
+                    .text_color(rgb(color))
+                    .when(clickable, |d| {
+                        d.hover(|s| s.bg(rgb(theme::p().hover)).text_color(rgb(theme::p().accent))).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.blame_click(ix, cx)
+                            }),
+                        )
+                    })
+                    .child(SharedString::from(cell.map(|c| c.label.clone()).unwrap_or_default())),
+            );
+        }
         for (a, b) in sel_rects {
             row = row.child(
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(text_left()) + adv * a as f32)
+                    .left(px(self.text_left()) + adv * a as f32)
                     .w(adv * (b - a) as f32)
                     .h(px(line_height()))
                     .bg(rgba(theme::p().selection_a)),
@@ -1995,7 +2315,7 @@ impl EditorView {
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(text_left()) + adv * c as f32)
+                    .left(px(self.text_left()) + adv * c as f32)
                     .w(px(2.))
                     .h(px(line_height()))
                     .bg(color),
@@ -2150,12 +2470,18 @@ impl Render for EditorView {
         let entity: Entity<EditorView> = cx.entity();
         let focus = self.focus_handle.clone();
         let count = self.buffer.line_count();
+        let travel_bar = self.render_travel_bar(cx);
         let external_bar = self.external.is_some().then(|| self.render_external_bar(cx));
         let find_bar = self.find.is_some().then(|| self.render_find_bar(window, cx));
 
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::toggle_blame))
+            .on_action(cx.listener(Self::older_revision))
+            .on_action(cx.listener(Self::newer_revision))
+            .on_action(cx.listener(Self::restore_action))
+            .on_action(cx.listener(Self::insert_action))
             .on_action(cx.listener(Self::start_rename))
             .on_action(cx.listener(Self::cancel_rename))
             .on_action(cx.listener(Self::move_node_up))
@@ -2231,6 +2557,7 @@ impl Render for EditorView {
                     .min_w_0()
                     .flex()
                     .flex_col()
+                    .children(travel_bar)
                     .children(external_bar)
                     .children(find_bar)
                     .child(

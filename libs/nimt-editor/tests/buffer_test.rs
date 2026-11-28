@@ -197,3 +197,14 @@ fn mixed_line_endings_round_trip() {
     b.save().unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), src);
 }
+
+#[test]
+fn read_only_buffer_rejects_edits() {
+    let mut b = nimt_editor::buffer::Buffer::from_text("abc").read_only();
+    assert!(b.is_read_only());
+    b.replace(0..1, "X");
+    b.replace(3..3, "Y");
+    assert_eq!(b.text(), "abc");
+    assert!(!b.is_dirty());
+    assert!(b.undo().is_none());
+}

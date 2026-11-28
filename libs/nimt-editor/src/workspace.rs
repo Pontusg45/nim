@@ -11,6 +11,7 @@ use crate::changes_panel::{ChangesPanel, Committed, OpenChanged};
 use crate::goto::{parse_line_col, qualified_names, rank_symbols};
 use crate::input::typed_text;
 use crate::status::{conflict_text, read_repo_info, RepoInfo};
+use crate::timetravel::{self, OpenRevision, RestoreRequest};
 use crate::view::{EditorView, FileSynced};
 use gpui::{
     actions, div, prelude::*, px, rgb, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
@@ -122,6 +123,13 @@ struct Tab {
     view: Entity<EditorView>,
     path: PathBuf,
     _subs: Vec<Subscription>,
+}
+
+impl Tab {
+    /// A read-only snapshot tab (its `path` is `<file>@<change>`).
+    fn view_is_revision(&self) -> bool {
+        self.path.to_string_lossy().rsplit_once('@').is_some_and(|(_, h)| h.len() == 64)
+    }
 }
 
 /// One column of the editor area: its own tabs, active tab and tab bar.
@@ -308,12 +316,14 @@ impl Workspace {
                 tabs: p
                     .tabs
                     .iter()
+                    .filter(|t| !t.view_is_revision())
                     .map(|t| {
                         let v = t.view.read(cx);
                         TabState { path: t.path.clone(), cursor: v.cursor(), scroll_line: v.scroll_line() }
                     })
                     .collect(),
-                active: p.active,
+                // Revision tabs are not saved: count only the saved ones before it.
+                active: p.tabs.iter().take(p.active).filter(|t| !t.view_is_revision()).count(),
             })
             .collect();
         let mut expanded: Vec<PathBuf> = self.tree.read(cx).expanded().iter().cloned().collect();
@@ -432,6 +442,80 @@ impl Workspace {
         }
     }
 
+    fn view_subs(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) -> Vec<Subscription> {
+        vec![
+            cx.observe(view, |ws, _, cx| {
+                ws.schedule_save(cx);
+                cx.notify();
+            }),
+            // A save or reload may leave other views of the same file stale.
+            cx.subscribe(view, |ws: &mut Self, _, _: &FileSynced, cx| {
+                ws.refresh_repo(cx);
+                for v in ws.all_views() {
+                    v.update(cx, |v, cx| v.check_external(cx));
+                }
+            }),
+            cx.subscribe(view, |ws: &mut Self, v, ev: &OpenRevision, cx| {
+                if let Some(live) = v.read(cx).path().map(|p| p.to_path_buf()) {
+                    ws.open_revision(&live, ev, cx);
+                }
+            }),
+            cx.subscribe(view, |ws: &mut Self, v, ev: &RestoreRequest, cx| ws.restore_statement(&v, ev, cx)),
+        ]
+    }
+
+    /// Open `ev.change` of `live` as a read-only tab in the focused pane.
+    fn open_revision(&mut self, live: &Path, ev: &OpenRevision, cx: &mut Context<Self>) {
+        let live_key = live.canonicalize().unwrap_or_else(|_| live.to_path_buf());
+        let key = PathBuf::from(format!("{}@{}", live_key.display(), ev.change));
+        if let Some(ix) = self.pane().tabs.iter().position(|t| t.path == key) {
+            self.activate(ix, cx);
+            return;
+        }
+        let travel = match timetravel::open(live, ev.change, ev.anchor) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("nimt-editor: cannot open {} at {}: {e}", live.display(), ev.change.short());
+                return;
+            }
+        };
+        let view = cx.new(|cx| EditorView::new_revision(travel, cx));
+        let subs = self.view_subs(&view, cx);
+        let pi = self.focused;
+        self.panes[pi].tabs.push(Tab { view, path: key, _subs: subs });
+        let ix = self.panes[pi].tabs.len() - 1;
+        self.activate(ix, cx);
+    }
+
+    /// Apply a revision tab's "restore this statement" to the live file's
+    /// tab (opening it when needed) and report back in the revision tab.
+    fn restore_statement(&mut self, from: &Entity<EditorView>, req: &RestoreRequest, cx: &mut Context<Self>) {
+        let live_key = req.live.canonicalize().unwrap_or_else(|_| req.live.clone());
+        let find = |ws: &Self| {
+            ws.panes.iter().enumerate().find_map(|(pi, p)| {
+                p.tabs.iter().position(|t| t.path == live_key && !t.view_is_revision()).map(|ix| (pi, ix))
+            })
+        };
+        if find(self).is_none() {
+            self.open_path(&req.live, cx);
+        }
+        let Some((pi, ix)) = find(self) else {
+            from.update(cx, |v, cx| v.set_travel_note(Some("cannot open the live file".into()), cx));
+            return;
+        };
+        let live = self.panes[pi].tabs[ix].view.clone();
+        let res = live.update(cx, |v, cx| v.restore_statement(req, cx));
+        let note = match res {
+            Ok(m) => {
+                self.focus_pane(pi, cx);
+                self.activate(ix, cx);
+                m
+            }
+            Err(e) => e,
+        };
+        from.update(cx, |v, cx| v.set_travel_note(Some(note), cx));
+    }
+
     /// Load `path` into a new tab at the end of pane `pi`; its index.
     fn push_tab(&mut self, pi: usize, path: &Path, record: bool, cx: &mut Context<Self>) -> Option<usize> {
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -449,19 +533,7 @@ impl Workspace {
             v.set_changes(panel);
             v
         });
-        let subs = vec![
-            cx.observe(&view, |ws, _, cx| {
-                ws.schedule_save(cx);
-                cx.notify();
-            }),
-            // A save or reload may leave other views of the same file stale.
-            cx.subscribe(&view, |ws: &mut Self, _, _: &FileSynced, cx| {
-                ws.refresh_repo(cx);
-                for v in ws.all_views() {
-                    v.update(cx, |v, cx| v.check_external(cx));
-                }
-            }),
-        ];
+        let subs = self.view_subs(&view, cx);
         self.panes[pi].tabs.push(Tab { view, path: key.clone(), _subs: subs });
         if let Some(root) = self.root.clone() {
             self.changes.update(cx, |c, cx| c.set_start(root, cx));

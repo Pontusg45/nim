@@ -52,6 +52,7 @@ pub struct Buffer {
     redo: Vec<Record>,
     /// True when the next empty-range insert may merge into the last undo record.
     group_open: bool,
+    read_only: bool,
 }
 
 impl Buffer {
@@ -66,7 +67,18 @@ impl Buffer {
             undo: Vec::new(),
             redo: Vec::new(),
             group_open: false,
+            read_only: false,
         }
+    }
+
+    /// A buffer that rejects every edit (a past version of a file).
+    pub fn read_only(mut self) -> Buffer {
+        self.read_only = true;
+        self
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn open(path: &Path) -> io::Result<Buffer> {
@@ -246,7 +258,7 @@ impl Buffer {
     /// Apply several replacements (ascending, non-overlapping ranges of the
     /// current text) as ONE undo record.
     pub fn replace_many(&mut self, edits: &[(Range<usize>, String)]) {
-        if edits.is_empty() {
+        if edits.is_empty() || self.read_only {
             return;
         }
         debug_assert!(edits.windows(2).all(|w| w[0].0.end <= w[1].0.start));
