@@ -16,6 +16,7 @@ nimt-diff.workspace = true
 ropey.workspace = true
 tree-sitter.workspace = true
 tree-sitter-typescript.workspace = true
+tree-sitter-rust.workspace = true
 tree-sitter-javascript.workspace = true
 streaming-iterator.workspace = true
 nimt-store.workspace = true

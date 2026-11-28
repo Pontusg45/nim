@@ -150,6 +150,18 @@ panel for the statement or declaration under the cursor with an "ignore format" 
 the file has conflict markers, a Conflicts panel that shows ours and theirs side by side with
 ours / theirs / both / base buttons.
 
+Structural editing works on TypeScript, TSX and Rust:
+
+| Key | Action |
+|---|---|
+| `alt-up` / `alt-down` | Grow / shrink the selection to the enclosing syntax node |
+| `alt-shift-up` / `alt-shift-down` | Move the statement or declaration under the cursor past its neighbour |
+| `cmd-shift-k` | Delete the statement or declaration under the cursor |
+| `f2`, type, `enter` | Rename: retype the identifier, Enter renames every same-named identifier in the file (`escape` cancels) |
+
+Moves and renames are recorded in `.nimt/intents`, so the next commit keeps the statement's or
+declaration's identity even after a large rewrite. The rename is by identifier text, not by scope.
+
 ## Web UI
 
 A React frontend for visualizing AST trees and structural diffs, backed by an Elysia REST API.

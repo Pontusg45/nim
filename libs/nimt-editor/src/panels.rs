@@ -100,6 +100,11 @@ impl HistoryPanel {
         self.set_text(text, cx);
     }
 
+    /// See `HistorySource::record_intent`.
+    pub fn record_intent(&mut self, text: &str, offset: usize, kind: &str, locate: nimt_store::Locate) -> bool {
+        self.source.as_mut().is_some_and(|s| s.record_intent(text, offset, kind, locate))
+    }
+
     pub fn state(&self) -> &HistoryState {
         &self.state
     }

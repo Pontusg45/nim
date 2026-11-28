@@ -448,3 +448,25 @@ fn export_to_git() {
     let main2 = git.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap();
     assert_eq!(main2.parent_id(0).unwrap(), main.id());
 }
+
+#[test]
+fn rust_files_are_structural() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let run = |args: &[&str]| stdout_of(nimt(p).args(args));
+    run(&["vcs", "init"]);
+    let src = "/// Adds.\n#[inline]\nfn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n\nfn other() {}\n";
+    fs::write(p.join("lib.rs"), src).unwrap();
+    run(&["vcs", "commit", "-m", "one", "--author", "ann"]);
+    fs::write(p.join("lib.rs"), src.replace("a + b", "a - b").replace("fn other", "fn renamed_other")).unwrap();
+    let diff = run(&["vcs", "diff"]);
+    assert!(diff.contains("~ ") && diff.contains("\"+\" → \"-\""), "{diff}");
+    assert!(diff.contains("R function_item other → renamed_other"), "{diff}");
+    run(&["vcs", "commit", "-m", "two", "--author", "bob"]);
+    let blame = run(&["vcs", "blame", "lib.rs"]);
+    let lines: Vec<&str> = blame.lines().collect();
+    assert!(lines[0].contains("ann") && lines[1].contains("ann"), "{blame}");
+    assert!(lines[3].contains("bob"), "{blame}");
+    let hist = run(&["vcs", "history", "lib.rs", "add"]);
+    assert_eq!(hist.lines().filter(|l| !l.starts_with(' ')).count(), 2, "{hist}");
+}

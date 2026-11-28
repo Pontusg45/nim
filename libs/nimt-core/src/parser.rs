@@ -15,7 +15,12 @@ pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| crate::Error::Parse("tree-sitter parse returned None".into()))?;
+    Ok(ast_from_tree(&tree, source, language))
+}
 
+/// Build the `AstFile` of `source` from its tree-sitter tree.
+pub fn ast_from_tree(tree: &tree_sitter::Tree, source: &str, language: Language) -> AstFile {
+    let spec = language.spec();
     let source_hash = format::compute_source_hash(source.as_bytes());
     let mut ast = AstFile::new(language.id(), source_hash);
 
@@ -37,8 +42,7 @@ pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
         ast.lossless = true;
     }
     compute_hashes(&mut ast);
-
-    Ok(ast)
+    ast
 }
 
 fn extract_identity(
@@ -201,7 +205,10 @@ fn attach_doc_comments(ast: &mut AstFile, source: &str, spec: &LanguageSpec) {
         for k in 1..kids.len() {
             let d = &ast.nodes[kids[k] as usize];
             let kind = ast.kind_table.get(d.kind).unwrap_or("");
-            if d.flags & FLAG_ANCHOR == 0 || !spec.is_decl(kind) {
+            // Doc comments attach to declarations; prefix code (attributes)
+            // to any anchor, so it moves with the statement it annotates.
+            let decl = spec.is_decl(kind);
+            if d.flags & FLAG_ANCHOR == 0 || (!decl && spec.attached_prefix_kinds.is_empty()) {
                 continue;
             }
             let mut start = d.span_start as usize;
@@ -209,8 +216,9 @@ fn attach_doc_comments(ast: &mut AstFile, source: &str, spec: &LanguageSpec) {
             for j in (0..k).rev() {
                 let c = &ast.nodes[kids[j] as usize];
                 let ckind = ast.kind_table.get(c.kind).unwrap_or("");
-                if c.flags & FLAG_EXTRA == 0
-                    || !spec.doc_comment_kinds.contains(&ckind)
+                let doc = decl && c.flags & FLAG_EXTRA != 0 && spec.doc_comment_kinds.contains(&ckind);
+                let prefix = spec.attached_prefix_kinds.contains(&ckind);
+                if !(doc || prefix)
                     || taken.contains(&kids[j])
                     || !adjacent(source, c.span_end as usize, start)
                     || !at_line_start(source, c.span_start as usize)
@@ -232,6 +240,9 @@ fn attach_doc_comments(ast: &mut AstFile, source: &str, spec: &LanguageSpec) {
         let remaining: Vec<u32> = kids.iter().copied().filter(|c| !taken.contains(c)).collect();
         relink(ast, p, &remaining);
         for (d, run) in moves {
+            for &r in &run {
+                ast.nodes[r as usize].flags &= !FLAG_ANCHOR;
+            }
             let mut dk = run.clone();
             dk.extend(child_vec(ast, d));
             relink(ast, d, &dk);

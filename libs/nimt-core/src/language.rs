@@ -7,6 +7,7 @@ use std::str::FromStr;
 pub enum Language {
     TypeScript,
     Tsx,
+    Rust,
 }
 
 impl Language {
@@ -15,6 +16,7 @@ impl Language {
         match self {
             Language::TypeScript => 1,
             Language::Tsx => 2,
+            Language::Rust => 3,
         }
     }
 
@@ -23,6 +25,7 @@ impl Language {
         match id {
             1 => Ok(Language::TypeScript),
             2 => Ok(Language::Tsx),
+            3 => Ok(Language::Rust),
             _ => Err(crate::Error::UnsupportedLanguage(format!(
                 "language id {id}"
             ))),
@@ -34,19 +37,20 @@ impl Language {
         match path.extension()?.to_str()? {
             "ts" | "mts" | "cts" => Some(Language::TypeScript),
             "tsx" => Some(Language::Tsx),
+            "rs" => Some(Language::Rust),
             _ => None,
         }
     }
 
     /// Detect language from a file extension.
     ///
-    /// Files with a `.tsx` extension map to `Tsx`; everything else
-    /// (including no extension) defaults to `TypeScript`.
+    /// Files with a `.tsx` extension map to `Tsx`, `.rs` to `Rust`; everything
+    /// else (including no extension) defaults to `TypeScript`.
     pub fn from_extension(path: &Path) -> Self {
-        if path.extension().is_some_and(|e| e == "tsx") {
-            Language::Tsx
-        } else {
-            Language::TypeScript
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("tsx") => Language::Tsx,
+            Some("rs") => Language::Rust,
+            _ => Language::TypeScript,
         }
     }
 }
@@ -58,6 +62,7 @@ impl FromStr for Language {
         match s {
             "ts" | "typescript" => Ok(Language::TypeScript),
             "tsx" => Ok(Language::Tsx),
+            "rs" | "rust" => Ok(Language::Rust),
             _ => Err(crate::Error::UnsupportedLanguage(format!(
                 "unknown language: {s}"
             ))),
@@ -70,6 +75,7 @@ impl fmt::Display for Language {
         match self {
             Language::TypeScript => write!(f, "ts"),
             Language::Tsx => write!(f, "tsx"),
+            Language::Rust => write!(f, "rs"),
         }
     }
 }

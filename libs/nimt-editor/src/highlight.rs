@@ -51,15 +51,15 @@ fn class_for(name: &str) -> Option<HighlightClass> {
 impl Highlighter {
     /// Panics if the combined highlight query does not compile for the grammar.
     pub fn new(lang: Language) -> Highlighter {
-        let ts_lang: tree_sitter::Language = match lang {
-            Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        let ts_lang: tree_sitter::Language = (lang.spec().ts_language)();
+        let src = match lang {
+            Language::TypeScript | Language::Tsx => format!(
+                "{}\n{}",
+                tree_sitter_typescript::HIGHLIGHTS_QUERY,
+                tree_sitter_javascript::HIGHLIGHT_QUERY
+            ),
+            Language::Rust => tree_sitter_rust::HIGHLIGHTS_QUERY.to_string(),
         };
-        let src = format!(
-            "{}\n{}",
-            tree_sitter_typescript::HIGHLIGHTS_QUERY,
-            tree_sitter_javascript::HIGHLIGHT_QUERY
-        );
         let query = Query::new(&ts_lang, &src)
             .unwrap_or_else(|e| panic!("highlight query failed to compile for {lang:?}: {e}"));
         let classes = query
@@ -82,6 +82,11 @@ impl Highlighter {
         let Some(tree) = parser.parse(source, None) else {
             return Vec::new();
         };
+        self.highlight_tree(&tree, source)
+    }
+
+    /// Highlight `source` from an existing (e.g. incrementally edited) tree.
+    pub fn highlight_tree(&self, tree: &tree_sitter::Tree, source: &str) -> Vec<HighlightSpan> {
 
         // (start, end, pattern_index, class)
         let mut raw: Vec<(usize, usize, usize, HighlightClass)> = Vec::new();

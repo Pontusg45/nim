@@ -6,6 +6,10 @@ use gpui::{
     UniformListScrollHandle, Window,
 };
 use crate::conflicts::{conflict_blocks, resolution};
+use nimt_core::incremental::IncrementalParser;
+use std::time::Duration;
+use crate::select::SelectionStack;
+use crate::commands::{delete_anchor, identifier_at, move_anchor, rename_all, rename_target, CommandEdit, Direction};
 use crate::panels::{ConflictPanel, HistoryPanel, JumpTo, OutlinePanel, Resolve};
 use nimt_core::Language;
 use crate::buffer::Buffer;
@@ -19,6 +23,8 @@ actions!(
     [
         Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown, Home, End,
         Backspace, Delete, Enter, Tab, SelectAll, Copy, Cut, Paste, Undo, Redo, Save, Quit,
+        ExpandSelection, ShrinkSelection, MoveNodeUp, MoveNodeDown, DeleteNode, StartRename,
+        CancelRename,
     ]
 );
 
@@ -29,6 +35,19 @@ const NUM_W: f32 = 56.;
 const TEXT_LEFT: f32 = BAR_W + NUM_W;
 const FONT: &str = "Menlo";
 const SIDEBAR_W: f32 = 320.;
+
+/// F2 rename in progress: the user retypes one occurrence, Enter renames
+/// the rest (file-local, by identifier text).
+struct RenameSession {
+    /// Buffer text when the rename started (the declaration's id is looked
+    /// up in it).
+    old_text: String,
+    /// The retyped occurrence: `start..end` in the current text.
+    start: usize,
+    end: usize,
+    old_name: String,
+    target: Option<(usize, String)>,
+}
 
 pub struct EditorView {
     focus_handle: FocusHandle,
@@ -49,6 +68,13 @@ pub struct EditorView {
     outline: Entity<OutlinePanel>,
     history: Entity<HistoryPanel>,
     conflicts: Entity<ConflictPanel>,
+    /// Tree kept across edits: highlighting and structural selection.
+    syntax: Option<IncrementalParser>,
+    /// Bumped on every edit; a debounced anchor update only applies if current.
+    generation: u64,
+    anchor_task: Option<gpui::Task<()>>,
+    sel_stack: SelectionStack,
+    rename: Option<RenameSession>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -112,9 +138,15 @@ impl EditorView {
             outline,
             history,
             conflicts,
+            syntax: lang.map(IncrementalParser::new),
+            generation: 0,
+            anchor_task: None,
+            sel_stack: SelectionStack::default(),
+            rename: None,
             _subscriptions: subs,
         };
         v.recompute();
+        v.marks = v.compute_marks(&v.buffer.text());
         v.text_changed(cx);
         v
     }
@@ -164,16 +196,57 @@ impl EditorView {
         self.history.update(cx, |p, cx| p.set_cursor(cursor, cx));
     }
 
+    /// Re-highlight from the incrementally parsed tree (every keystroke).
     fn recompute(&mut self) {
-        let (Some(lang), Some(h)) = (self.lang, self.highlighter.as_ref()) else {
+        let (Some(h), Some(syntax)) = (self.highlighter.as_ref(), self.syntax.as_mut()) else {
             return;
         };
         let text = self.buffer.text();
-        self.spans = h.highlight(&text);
-        self.marks = match &self.head {
-            Some(head) => gutter_marks(head.as_deref(), &text, lang),
+        self.spans = match syntax.reparse(&text) {
+            Some(tree) => h.highlight_tree(tree, &text),
             None => Vec::new(),
         };
+    }
+
+    fn compute_marks(&self, text: &str) -> Vec<GutterMark> {
+        match (&self.head, self.lang) {
+            (Some(head), Some(lang)) => gutter_marks(head.as_deref(), text, lang),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Gutter and side panels need a full parse and match: run them once
+    /// typing pauses, the gutter diff on a background thread.
+    fn schedule_anchors(&mut self, cx: &mut Context<Self>) {
+        const DEBOUNCE: Duration = Duration::from_millis(150);
+        self.generation += 1;
+        let generation = self.generation;
+        let head = self.head.clone();
+        let lang = self.lang;
+        self.anchor_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DEBOUNCE).await;
+            let Ok(text) = this.update(cx, |v, _| (v.generation == generation).then(|| v.buffer.text())) else {
+                return;
+            };
+            let Some(text) = text else { return };
+            let marks = cx
+                .background_executor()
+                .spawn(async move {
+                    match (head, lang) {
+                        (Some(head), Some(lang)) => gutter_marks(head.as_deref(), &text, lang),
+                        _ => Vec::new(),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.generation != generation {
+                    return;
+                }
+                v.marks = marks;
+                v.text_changed(cx);
+                cx.notify();
+            });
+        }));
     }
 
     fn selection(&self) -> Range<usize> {
@@ -209,14 +282,124 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Select `r` (anchor at the start, cursor at the end) without
+    /// touching the structural-selection history.
+    fn set_selection(&mut self, r: Range<usize>, cx: &mut Context<Self>) {
+        self.buffer.break_undo_group();
+        self.anchor = r.start;
+        self.cursor = r.end;
+        self.goal_col = None;
+        self.reveal();
+        self.cursor_moved(cx);
+        cx.notify();
+    }
+
+    fn expand_selection(&mut self, _: &ExpandSelection, _: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        let Some(tree) = self.syntax.as_ref().and_then(|s| s.tree()) else { return };
+        if let Some(r) = self.sel_stack.expand(tree, sel) {
+            self.set_selection(r, cx);
+        }
+    }
+
+    fn shrink_selection(&mut self, _: &ShrinkSelection, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(r) = self.sel_stack.shrink(self.selection()) {
+            self.set_selection(r, cx);
+        }
+    }
+
+    /// Apply a structural command as one undo step and record its intent.
+    fn apply_command(&mut self, cmd: Option<CommandEdit>, cx: &mut Context<Self>) {
+        let Some(e) = cmd else { return };
+        if let Some((off, kind, locate)) = e.intent.clone() {
+            let text = self.buffer.text();
+            let recorded = self.history.update(cx, |p, _| p.record_intent(&text, off, &kind, locate));
+            if std::env::var_os("NIMT_EDITOR_TRACE").is_some() {
+                eprintln!("command: {kind} at {off}, intent recorded: {recorded}");
+            }
+        }
+        self.buffer.break_undo_group();
+        self.edit(e.range, &e.text, cx);
+        self.buffer.break_undo_group();
+        self.cursor = e.cursor.min(self.buffer.len());
+        self.anchor = self.cursor;
+        self.cursor_moved(cx);
+        cx.notify();
+    }
+
+    fn move_node_up(&mut self, _: &MoveNodeUp, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        let cmd = move_anchor(&self.buffer.text(), lang, self.cursor, Direction::Up);
+        self.apply_command(cmd, cx);
+    }
+
+    fn move_node_down(&mut self, _: &MoveNodeDown, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        let cmd = move_anchor(&self.buffer.text(), lang, self.cursor, Direction::Down);
+        self.apply_command(cmd, cx);
+    }
+
+    fn start_rename(&mut self, _: &StartRename, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        let text = self.buffer.text();
+        let Some(r) = identifier_at(&text, lang, self.cursor) else { return };
+        let target = rename_target(&text, lang, self.cursor);
+        self.rename =
+            Some(RenameSession { old_name: text[r.clone()].to_string(), start: r.start, end: r.end, target, old_text: text });
+        self.set_selection(r, cx);
+    }
+
+    fn cancel_rename(&mut self, _: &CancelRename, _: &mut Window, _: &mut Context<Self>) {
+        self.rename = None;
+    }
+
+    /// Enter during a rename: rename the other occurrences to what the
+    /// edited one now says, and record the intent for the declaration.
+    fn finish_rename(&mut self, cx: &mut Context<Self>) {
+        let (Some(s), Some(lang)) = (self.rename.take(), self.lang) else { return };
+        let text = self.buffer.text();
+        // The occurrence must still be exactly the session's region.
+        let Some(r) = identifier_at(&text, lang, s.start).filter(|r| *r == (s.start..s.end)) else { return };
+        let new_name = text[r].to_string();
+        if new_name == s.old_name {
+            return;
+        }
+        if let Some((off, kind)) = &s.target {
+            let locate = nimt_store::Locate::Name(new_name.clone());
+            let recorded = self.history.update(cx, |p, _| p.record_intent(&s.old_text, *off, kind, locate));
+            if std::env::var_os("NIMT_EDITOR_TRACE").is_some() {
+                eprintln!("rename: {} -> {new_name} ({kind} at {off}), intent recorded: {recorded}", s.old_name);
+            }
+        }
+        let cmd = rename_all(&text, lang, &s.old_name, &new_name, self.cursor);
+        self.apply_command(cmd, cx);
+    }
+
+    fn delete_node(&mut self, _: &DeleteNode, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        let cmd = delete_anchor(&self.buffer.text(), lang, self.cursor);
+        self.apply_command(cmd, cx);
+    }
+
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        // A rename session only survives edits inside its occurrence.
+        if let Some(r) = &mut self.rename {
+            if range.start >= r.start && range.end <= r.end {
+                r.end = r.end - range.len() + text.len();
+            } else {
+                self.rename = None;
+            }
+        }
+        if let Some(syntax) = &mut self.syntax {
+            syntax.edit(&self.buffer.text(), range.clone(), text);
+        }
         self.buffer.replace(range.clone(), text);
         self.cursor = range.start + text.len();
         self.anchor = self.cursor;
         self.goal_col = None;
         self.recompute();
         self.reveal();
-        self.text_changed(cx);
+        self.schedule_anchors(cx);
         cx.notify();
     }
 
@@ -296,6 +479,11 @@ impl EditorView {
         }
     }
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        let in_rename = self.rename.as_ref().is_some_and(|r| (r.start..=r.end).contains(&self.cursor));
+        if in_rename {
+            return self.finish_rename(cx);
+        }
+        self.rename = None;
         self.edit(self.selection(), "\n", cx);
     }
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
@@ -339,9 +527,13 @@ impl EditorView {
         self.cursor = off.min(self.buffer.len());
         self.anchor = self.cursor;
         self.goal_col = None;
+        // Undo/redo ranges are not tracked: parse from scratch.
+        if let Some(syntax) = &mut self.syntax {
+            syntax.reset();
+        }
         self.recompute();
         self.reveal();
-        self.text_changed(cx);
+        self.schedule_anchors(cx);
         cx.notify();
     }
 
@@ -646,6 +838,13 @@ impl Render for EditorView {
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::start_rename))
+            .on_action(cx.listener(Self::cancel_rename))
+            .on_action(cx.listener(Self::move_node_up))
+            .on_action(cx.listener(Self::move_node_down))
+            .on_action(cx.listener(Self::delete_node))
+            .on_action(cx.listener(Self::expand_selection))
+            .on_action(cx.listener(Self::shrink_selection))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::up))

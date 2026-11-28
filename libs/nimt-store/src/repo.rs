@@ -2,7 +2,7 @@ use crate::cst::{render_file, render_view, store_cst_anchors};
 use crate::edits::{change_edits, Side as EditSide};
 use crate::error::{Error, Result};
 use crate::hash::Hash;
-use crate::identity::{apply_delta, attach, carry_change, delta, entries, IdAlloc, IdentityMap};
+use crate::identity::{apply_delta, apply_pins, attach, carry_change, delta, entries, IdAlloc, IdentityMap};
 use crate::object::{
     AnchorEntry, ChangeObject, EditsObject, EntryKind, FileEdits, CHECKPOINT_INTERVAL, FileIdentities, FileObject, IdentityObject, Object, TreeEntry,
     TreeObject,
@@ -217,6 +217,7 @@ impl Repo {
         };
         let h = self.store.put(&Object::Change(change))?;
         self.advance_head(&h)?;
+        self.clear_intents()?;
         Ok(h)
     }
 
@@ -286,11 +287,29 @@ impl Repo {
                 None => (o.as_ref().map(|(t, i)| (t, i.as_slice())), n.map(|c| &c.0)),
             })
             .collect();
-        let new_ids: Vec<Vec<NodeId>> = carry_change(&pairs, &mut alloc)
+        let mut new_ids: Vec<Vec<NodeId>> = carry_change(&pairs, &mut alloc)
             .into_iter()
             .zip(&changed)
             .map(|(ids, (_, _, _, pre))| pre.map_or(ids, |p| p.to_vec()))
             .collect();
+        // Editor intents pin anchors to the ids they had at the parent.
+        if parent.is_some() && parent == self.head()? {
+            let known: std::collections::HashSet<NodeId> = parent_ids.values().flatten().map(|e| e.id).collect();
+            let mut pins = Vec::new();
+            for intent in self.intents()? {
+                if !known.contains(&intent.id) {
+                    continue;
+                }
+                let hit = changed.iter().enumerate().find_map(|(f, (path, _, new, pre))| {
+                    let tree = &new.filter(|_| pre.is_none() && *path == intent.path)?.0;
+                    Some((f, intent.find(tree)?))
+                });
+                if let Some((f, a)) = hit {
+                    pins.push((f, a, intent.id));
+                }
+            }
+            apply_pins(&mut new_ids, &pins, &mut alloc);
+        }
         for ((path, _, new, _), ids) in changed.iter().zip(&new_ids) {
             if let Some((tree, objects)) = new {
                 out.push(FileIdentities { path: path.clone(), anchors: entries(tree, ids, objects) });

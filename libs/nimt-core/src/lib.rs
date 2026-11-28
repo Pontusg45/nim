@@ -1,5 +1,6 @@
 pub mod error;
 pub mod format;
+pub mod incremental;
 pub mod language;
 pub mod load;
 pub mod parser;

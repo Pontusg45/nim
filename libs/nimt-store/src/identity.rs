@@ -56,6 +56,24 @@ pub fn carry_change(pairs: &[FilePair], alloc: &mut IdAlloc) -> Vec<Vec<NodeId>>
     assign_change_ids(&ids, &match_change(&trees), || alloc.alloc())
 }
 
+/// Apply pinned ids (`(file, anchor, id)`, from editor intents) to `ids`.
+/// An anchor that had a pinned id from the matcher gets a fresh one.
+pub fn apply_pins(ids: &mut [Vec<NodeId>], pins: &[(usize, usize, NodeId)], alloc: &mut IdAlloc) {
+    for &(f, a, id) in pins {
+        if ids.get(f).is_none_or(|v| a >= v.len()) || ids[f][a] == id {
+            continue;
+        }
+        for (g, v) in ids.iter_mut().enumerate() {
+            for (b, x) in v.iter_mut().enumerate() {
+                if *x == id && (g, b) != (f, a) {
+                    *x = alloc.alloc();
+                }
+            }
+        }
+        ids[f][a] = id;
+    }
+}
+
 /// Identity entries for `tree`, in document order.
 pub fn entries(tree: &AnchorTree, ids: &[NodeId], objects: &HashMap<u32, Hash>) -> Vec<AnchorEntry> {
     tree.anchors

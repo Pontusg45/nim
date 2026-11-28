@@ -287,6 +287,7 @@ impl Repo {
         self.materialize(&from, &self.file_entries(&target)?, &target)?;
         self.write_head(&target)?;
         self.set_active_bookmark(name.as_deref())?;
+        self.clear_intents()?;
         Ok(target)
     }
 
@@ -302,6 +303,7 @@ impl Repo {
         if self.is_ancestor(&head, theirs)? {
             self.materialize(&ours_files, &theirs_files, theirs)?;
             self.advance_head(theirs)?;
+            self.clear_intents()?;
             return Ok(MergeOutcome::FastForward(*theirs));
         }
         let base = self.merge_base(&head, theirs)?;
