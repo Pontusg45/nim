@@ -80,6 +80,7 @@ enum Locate { Name(String), Content([u8; 32]) }
   the other occurrences (one undo step) and records a `Locate::Name` intent for
   the declaration (looked up in the text from when F2 was pressed); Escape
   cancels. Test: rename + full body rewrite keeps the id through commit.
+- Slice 6 done: README key table, spec §10 "Phase 4 as built".
 
 ## Known limitations
 - Rename is text-based: shadowed or unrelated identifiers with the same name
