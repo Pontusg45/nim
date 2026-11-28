@@ -24,6 +24,9 @@ pub struct LanguageSpec {
     pub name_via_child_kinds: &'static [&'static str],
     /// Extras that attach to the following declaration when directly above it.
     pub doc_comment_kinds: &'static [&'static str],
+    /// Code nodes that attach the same way (Rust `#[...]` attributes); they
+    /// stop being anchors of their own.
+    pub attached_prefix_kinds: &'static [&'static str],
 }
 
 impl LanguageSpec {
@@ -99,6 +102,7 @@ pub static TYPESCRIPT: LanguageSpec = LanguageSpec {
     name_field_overrides: TS_NAME_OVERRIDES,
     name_via_child_kinds: TS_NAME_VIA_CHILD,
     doc_comment_kinds: &["comment"],
+    attached_prefix_kinds: &[],
 };
 
 pub static TSX: LanguageSpec = LanguageSpec {
@@ -112,10 +116,54 @@ pub static TSX: LanguageSpec = LanguageSpec {
     name_field_overrides: TS_NAME_OVERRIDES,
     name_via_child_kinds: TS_NAME_VIA_CHILD,
     doc_comment_kinds: &["comment"],
+    attached_prefix_kinds: &[],
+};
+
+const RUST_DECLS: &[&str] = &[
+    "function_item",
+    "function_signature_item",
+    "impl_item",
+    "struct_item",
+    "enum_item",
+    "union_item",
+    "trait_item",
+    "mod_item",
+    "use_declaration",
+    "extern_crate_declaration",
+    "const_item",
+    "static_item",
+    "type_item",
+    "associated_type",
+    "macro_definition",
+    "field_declaration",
+    "enum_variant",
+];
+
+const RUST_CONTAINERS: &[&str] = &["source_file", "block", "declaration_list"];
+
+/// `impl Foo` / `impl Trait for Foo` are named by their type.
+const RUST_NAME_OVERRIDES: &[(&str, &str)] = &[("impl_item", "type"), ("use_declaration", "argument")];
+
+fn rust_language() -> tree_sitter::Language {
+    tree_sitter_rust::LANGUAGE.into()
+}
+
+pub static RUST: LanguageSpec = LanguageSpec {
+    id: 3,
+    name: "rs",
+    ts_language: rust_language,
+    extensions: &["rs"],
+    decl_anchor_kinds: RUST_DECLS,
+    stmt_container_kinds: RUST_CONTAINERS,
+    name_field: "name",
+    name_field_overrides: RUST_NAME_OVERRIDES,
+    name_via_child_kinds: &[],
+    doc_comment_kinds: &["line_comment", "block_comment"],
+    attached_prefix_kinds: &["attribute_item"],
 };
 
 /// All registered languages.
-pub static REGISTRY: &[&LanguageSpec] = &[&TYPESCRIPT, &TSX];
+pub static REGISTRY: &[&LanguageSpec] = &[&TYPESCRIPT, &TSX, &RUST];
 
 pub fn by_id(id: u16) -> Option<&'static LanguageSpec> {
     REGISTRY.iter().copied().find(|s| s.id == id)
@@ -131,6 +179,7 @@ impl Language {
         match self {
             Language::TypeScript => &TYPESCRIPT,
             Language::Tsx => &TSX,
+            Language::Rust => &RUST,
         }
     }
 }

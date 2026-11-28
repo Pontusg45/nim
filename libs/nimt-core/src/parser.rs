@@ -209,8 +209,9 @@ fn attach_doc_comments(ast: &mut AstFile, source: &str, spec: &LanguageSpec) {
             for j in (0..k).rev() {
                 let c = &ast.nodes[kids[j] as usize];
                 let ckind = ast.kind_table.get(c.kind).unwrap_or("");
-                if c.flags & FLAG_EXTRA == 0
-                    || !spec.doc_comment_kinds.contains(&ckind)
+                let doc = c.flags & FLAG_EXTRA != 0 && spec.doc_comment_kinds.contains(&ckind);
+                let prefix = spec.attached_prefix_kinds.contains(&ckind);
+                if !(doc || prefix)
                     || taken.contains(&kids[j])
                     || !adjacent(source, c.span_end as usize, start)
                     || !at_line_start(source, c.span_start as usize)
@@ -232,6 +233,9 @@ fn attach_doc_comments(ast: &mut AstFile, source: &str, spec: &LanguageSpec) {
         let remaining: Vec<u32> = kids.iter().copied().filter(|c| !taken.contains(c)).collect();
         relink(ast, p, &remaining);
         for (d, run) in moves {
+            for &r in &run {
+                ast.nodes[r as usize].flags &= !FLAG_ANCHOR;
+            }
             let mut dk = run.clone();
             dk.extend(child_vec(ast, d));
             relink(ast, d, &dk);

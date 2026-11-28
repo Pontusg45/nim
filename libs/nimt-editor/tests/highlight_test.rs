@@ -49,3 +49,13 @@ fn spans_sorted_non_overlapping() {
 fn syntax_error_does_not_panic() {
     let _ = Highlighter::new(Language::TypeScript).highlight("function (");
 }
+
+#[test]
+fn rust_highlights() {
+    let src = "fn main() { let s = \"x\"; } // c\n";
+    let spans = Highlighter::new(Language::Rust).highlight(src);
+    assert!(has(&spans, src, "fn", HighlightClass::Keyword), "{spans:?}");
+    assert!(has(&spans, src, "\"x\"", HighlightClass::String), "{spans:?}");
+    assert!(has(&spans, src, "// c", HighlightClass::Comment), "{spans:?}");
+    assert!(has(&spans, src, "main", HighlightClass::Function), "{spans:?}");
+}
