@@ -437,12 +437,12 @@ impl EditorView {
     /// Hover box and completion list, positioned under their anchor.
     pub(super) fn render_lsp_popups(&self, adv: Pixels) -> Vec<gpui::AnyElement> {
         let mut out = Vec::new();
-        let top_line = self.scroll_line();
+        let top_line = self.scroll_row();
         let viewport = self.scroll.0.borrow().base_handle.bounds().size.height;
         let lh = line_height();
         // (left, top) under `offset`, or above it when there is no room.
         let anchor = |offset: usize, height: f32| -> Option<(Pixels, Pixels)> {
-            let (row, col) = self.buffer.line_col(offset.min(self.buffer.len()));
+            let (row, col) = self.visual_pos(offset);
             let rel = row.checked_sub(top_line)? as f32;
             let below = (rel + 1.) * lh;
             if viewport > px(0.) && px(rel * lh) > viewport {

@@ -32,6 +32,8 @@ use crate::gutter::{gutter_marks_with, GutterMark, HeadDoc, MarkKind};
 use std::sync::Arc;
 use crate::highlight::{BufferText, HighlightClass, HighlightSpan, Highlighter};
 use std::ops::Range;
+use std::rc::Rc;
+use crate::wrap::{self, WrapMap};
 use std::path::PathBuf;
 
 actions!(
@@ -48,7 +50,7 @@ actions!(
         AddCursorAbove, AddCursorBelow, FontBigger, FontSmaller, FontReset,
         ToggleBlame, OlderRevision, NewerRevision, RestoreStatement, InsertStatement, DiffWithHead,
         ExtractFunction, SwapPrev, SwapNext, SelectSiblings, DuplicateStatement,
-        GotoDefinition, HoverInfo, TriggerCompletion,
+        GotoDefinition, HoverInfo, TriggerCompletion, ToggleSoftWrap,
     ]
 );
 
@@ -215,7 +217,40 @@ pub struct EditorView {
     diag_marks: Vec<crate::lsp::diag::Mark>,
     popup: Option<lsp_ui::Popup>,
     completion: Option<lsp_ui::CompletionState>,
+    /// Soft-wrap model (used only while `settings::soft_wrap()` and the view
+    /// width is known: `wrap_active`).
+    wrap: Rc<WrapMap>,
+    wrap_key: (u64, usize, usize, usize),
+    wrap_active: bool,
+    /// Bumped by `recompute` (every text change).
+    text_rev: u64,
+    adv_px: f32,
+    /// Width of the text area, measured at paint.
+    view_w: Rc<std::cell::Cell<f32>>,
+    /// A session-restored top line to apply once wrapping is measured.
+    pending_line: Option<usize>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Where one painted row sits in its buffer line.
+#[derive(Clone)]
+struct RowGeom {
+    line: usize,
+    seg: Range<usize>,
+    indent: usize,
+    last: bool,
+}
+
+fn wrap_home(w: &WrapMap, b: &Buffer, h: usize) -> usize {
+    let (l, _) = b.line_col(h);
+    let ls = b.offset_at(l, 0);
+    ls + w.home(l, h - ls)
+}
+
+fn wrap_end(w: &WrapMap, b: &Buffer, h: usize) -> usize {
+    let (l, _) = b.line_col(h);
+    let ls = b.offset_at(l, 0);
+    ls + w.end(l, &b.line(l), h - ls)
 }
 
 impl gpui::EventEmitter<FileSynced> for EditorView {}
@@ -335,6 +370,13 @@ impl EditorView {
             conflicts,
             syntax: lang.map(IncrementalParser::new),
             generation: 0,
+            wrap: Default::default(),
+            wrap_key: (u64::MAX, 0, 0, 0),
+            wrap_active: false,
+            text_rev: 0,
+            adv_px: 0.,
+            view_w: Default::default(),
+            pending_line: None,
             anchor_task: None,
             prompting: false,
             sel_stack: SelectionStack::default(),
@@ -688,6 +730,7 @@ impl EditorView {
     /// Reparse incrementally after a text change (every keystroke). Spans are
     /// dropped and recomputed lazily for the visible lines by `ensure_spans`.
     fn recompute(&mut self) {
+        self.text_rev += 1;
         self.spans.clear();
         self.span_range = 0..0;
         let (Some(_), Some(syntax)) = (self.highlighter.as_ref(), self.syntax.as_mut()) else {
@@ -863,8 +906,57 @@ impl EditorView {
     }
 
     fn reveal(&mut self) {
-        let (line, _) = self.buffer.line_col(self.cursor);
-        self.scroll.scroll_to_item(line, ScrollStrategy::Top);
+        self.sync_wrap();
+        let (row, _) = self.visual_pos(self.cursor);
+        self.scroll.scroll_to_item(row, ScrollStrategy::Top);
+    }
+
+    /// Columns that fit the text area (0: unknown, do not wrap).
+    fn wrap_cols(&self) -> usize {
+        let w = self.view_w.get();
+        if self.adv_px <= 0. || w <= 0. {
+            return 0;
+        }
+        ((w - self.text_left() - 8.) / self.adv_px).floor().max(1.) as usize
+    }
+
+    /// Bring the wrap model up to date with the buffer and the view width;
+    /// sets `wrap_active`. Unchanged lines keep their rows (see `WrapMap`).
+    fn sync_wrap(&mut self) {
+        let cols = if settings::soft_wrap() { self.wrap_cols() } else { 0 };
+        self.wrap_active = cols > 0;
+        if cols == 0 {
+            return;
+        }
+        let n = self.buffer.line_count();
+        let key = (self.text_rev, self.buffer.len(), n, cols);
+        if key != self.wrap_key || self.wrap.line_count() != n || self.wrap.cols() != cols {
+            let buf = &self.buffer;
+            Rc::make_mut(&mut self.wrap).rebuild((0..n).map(|i| buf.line(i)), cols, 1);
+            self.wrap_key = key;
+        }
+        if let Some(line) = self.pending_line.take() {
+            self.scroll.scroll_to_item(self.wrap.first_row(line), ScrollStrategy::Top);
+        }
+    }
+
+    /// (visual row, column) of `offset`: (line, char column) without wrap.
+    fn visual_pos(&self, offset: usize) -> (usize, usize) {
+        let off = offset.min(self.buffer.len());
+        let (line, col) = self.buffer.line_col(off);
+        if !self.wrap_active || line >= self.wrap.line_count() {
+            return (line, col);
+        }
+        let text = self.buffer.line(line);
+        let ls = self.buffer.offset_at(line, 0);
+        self.wrap.to_visual(line, &text, (off - ls).min(text.len()))
+    }
+
+    fn toggle_soft_wrap(&mut self, _: &ToggleSoftWrap, _: &mut Window, cx: &mut Context<Self>) {
+        settings::set_soft_wrap(!settings::soft_wrap());
+        self.goal_col = None;
+        self.reveal();
+        cx.notify();
     }
 
     fn move_to(&mut self, offset: usize, keep_goal: bool, cx: &mut Context<Self>) {
@@ -1116,6 +1208,28 @@ impl EditorView {
     fn vertical(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         let goal = self.goal_col;
         let mut new_goal = None;
+        self.sync_wrap();
+        if self.wrap_active {
+            // Move by visual rows; the goal is a column within the row.
+            let w = self.wrap.clone();
+            self.map_sels(
+                true,
+                extend,
+                |b, s, primary| {
+                    let (line, _) = b.line_col(s.head);
+                    let ls = b.offset_at(line, 0);
+                    let (l, byte, g) =
+                        w.move_vertical(&|l| b.line(l), line, s.head - ls, delta, if primary { goal } else { None });
+                    if primary {
+                        new_goal = Some(g);
+                    }
+                    b.offset_at(l, 0) + byte
+                },
+                cx,
+            );
+            self.goal_col = new_goal;
+            return;
+        }
         self.map_sels(
             true,
             extend,
@@ -1167,10 +1281,22 @@ impl EditorView {
         self.vertical(1, true, cx);
     }
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        self.mv(false, |b, h| b.line_start(h), cx);
+        self.sync_wrap();
+        if self.wrap_active {
+            let w = self.wrap.clone();
+            self.mv(false, |b, h| wrap_home(&w, b, h), cx);
+        } else {
+            self.mv(false, |b, h| b.line_start(h), cx);
+        }
     }
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        self.mv(false, |b, h| b.line_end(h), cx);
+        self.sync_wrap();
+        if self.wrap_active {
+            let w = self.wrap.clone();
+            self.mv(false, |b, h| wrap_end(&w, b, h), cx);
+        } else {
+            self.mv(false, |b, h| b.line_end(h), cx);
+        }
     }
     fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
         self.mv(false, |b, h| b.word_left(h), cx);
@@ -2018,6 +2144,12 @@ impl EditorView {
 
     /// First visible line (for session persistence).
     pub fn scroll_line(&self) -> usize {
+        let row = self.scroll_row();
+        if self.wrap_active { self.wrap.locate(row).0 } else { row }
+    }
+
+    /// First visible list item: a visual row when wrapping.
+    fn scroll_row(&self) -> usize {
         let st = self.scroll.0.borrow();
         st.deferred_scroll_to_item
             .as_ref()
@@ -2028,7 +2160,16 @@ impl EditorView {
     /// Put the cursor at `offset` and the viewport's top at `line`.
     pub fn restore_position(&mut self, offset: usize, line: usize, cx: &mut Context<Self>) {
         self.goto_offset(offset, cx);
-        self.scroll.scroll_to_item(line.min(self.buffer.line_count().saturating_sub(1)), ScrollStrategy::Top);
+        let line = line.min(self.buffer.line_count().saturating_sub(1));
+        self.sync_wrap();
+        if self.wrap_active {
+            self.scroll.scroll_to_item(self.wrap.first_row(line), ScrollStrategy::Top);
+        } else {
+            if settings::soft_wrap() {
+                self.pending_line = Some(line);
+            }
+            self.scroll.scroll_to_item(line, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
@@ -2143,15 +2284,16 @@ impl EditorView {
 
     // ---- mouse ----
 
-    fn offset_for(&self, line: usize, x: Pixels, adv: Pixels) -> usize {
+    fn offset_for(&self, g: &RowGeom, x: Pixels, adv: Pixels) -> usize {
         let col = ((x - px(self.text_left())) / adv).round().max(0.) as usize;
-        self.buffer.offset_at(line, col)
+        let text = self.buffer.line(g.line);
+        self.buffer.offset_at(g.line, 0) + wrap::offset_in_row(&text, &g.seg, g.indent, col, g.last, 1)
     }
 
-    fn mouse_down(&mut self, line: usize, adv: Pixels, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_down(&mut self, g: &RowGeom, adv: Pixels, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         w.focus(&self.focus_handle);
         self.is_selecting = true;
-        let off = self.offset_for(line, e.position.x, adv);
+        let off = self.offset_for(g, e.position.x, adv);
         self.drag_unit = None;
         self.popup = None;
         if e.modifiers.platform && e.click_count == 1 {
@@ -2182,13 +2324,13 @@ impl EditorView {
             _ => self.move_to(off, false, cx),
         }
     }
-    fn mouse_move(&mut self, line: usize, adv: Pixels, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn mouse_move(&mut self, g: &RowGeom, adv: Pixels, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !self.is_selecting && !self.diag_marks.is_empty() {
-            let off = self.offset_for(line, e.position.x, adv);
+            let off = self.offset_for(g, e.position.x, adv);
             self.hover_diagnostic(off, cx);
         }
         if self.is_selecting && e.dragging() {
-            let off = self.offset_for(line, e.position.x, adv);
+            let off = self.offset_for(g, e.position.x, adv);
             if let Some(u) = &self.drag_unit {
                 let target = if u.line { self.buffer.line_range(off) } else { self.buffer.word_at(off) };
                 let (a, c) = editing::extend_by_unit(&u.origin, &target);
@@ -2454,11 +2596,22 @@ impl EditorView {
             ))
     }
 
-    fn render_line(&self, ix: usize, adv: Pixels, pair: Option<(usize, usize)>, sels: &Selections, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_row(&self, row: usize, adv: Pixels, pair: Option<(usize, usize)>, sels: &Selections, cx: &mut Context<Self>) -> impl IntoElement {
+        let (ix, mut seg, indent, last) = if self.wrap_active { self.wrap.row(row) } else { (row, 0..0, 0, true) };
         let text = self.buffer.line(ix);
         let start = self.buffer.offset_at(ix, 0);
-        let end = start + text.len();
-        let col_of = |off: usize| text[..(off - start).min(text.len())].chars().count();
+        if !self.wrap_active
+            || seg.end > text.len()
+            || !text.is_char_boundary(seg.start)
+            || !text.is_char_boundary(seg.end)
+        {
+            seg = 0..text.len();
+        }
+        let first = seg.start == 0;
+        let geom = RowGeom { line: ix, seg: seg.clone(), indent, last };
+        let (row_start, row_end) = (start + seg.start, start + seg.end);
+        let col_of =
+            |off: usize| indent + text[seg.start..off.saturating_sub(start).clamp(seg.start, seg.end)].chars().count();
 
         let bar = self
             .marks
@@ -2470,13 +2623,14 @@ impl EditorView {
                 MarkKind::Deleted => theme::p().deleted,
             });
 
-        let near = sels.in_range(start, end);
+        let near = sels.in_range(row_start, row_end);
         let mut sel_rects = Vec::new();
         for sel in near {
-            if !sel.is_empty() && sel.start() <= end && sel.end() > start {
-                let a = col_of(sel.start().max(start));
-                let mut b = col_of(sel.end().min(end));
-                if sel.end() > end {
+            let reaches = if last { sel.start() <= row_end } else { sel.start() < row_end };
+            if !sel.is_empty() && reaches && sel.end() > row_start {
+                let a = col_of(sel.start().max(row_start));
+                let mut b = col_of(sel.end().min(row_end));
+                if last && sel.end() > row_end {
                     b += 1; // covers the newline
                 }
                 sel_rects.push((a, b));
@@ -2484,11 +2638,18 @@ impl EditorView {
         }
         let cursors: Vec<(usize, bool)> = near
             .iter()
-            .filter(|s| s.head >= start && s.head <= end)
+            .filter(|s| s.head >= row_start && if last { s.head <= row_end } else { s.head < row_end })
             .map(|s| (col_of(s.head), s.head == self.cursor && s.anchor == self.anchor))
             .collect();
 
-        let runs = self.line_runs(start, &text, pair);
+        let runs: Vec<(Range<usize>, HighlightStyle)> = self
+            .line_runs(start, &text, pair)
+            .into_iter()
+            .filter_map(|(r, st)| {
+                let (a, b) = (r.start.max(seg.start), r.end.min(seg.end));
+                (a < b).then(|| (a - seg.start..b - seg.start, st))
+            })
+            .collect();
         let mut row = div()
             .relative()
             .overflow_hidden()
@@ -2496,11 +2657,11 @@ impl EditorView {
             .flex_row()
             .h(px(line_height()))
             .w_full()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e, w, cx| this.mouse_down(ix, adv, e, w, cx)),
-            )
-            .on_mouse_move(cx.listener(move |this, e, _, cx| this.mouse_move(ix, adv, e, cx)))
+            .on_mouse_down(MouseButton::Left, {
+                let g = geom.clone();
+                cx.listener(move |this, e, w, cx| this.mouse_down(&g, adv, e, w, cx))
+            })
+            .on_mouse_move(cx.listener(move |this, e, _, cx| this.mouse_move(&geom, adv, e, cx)))
             .when(self.travel.as_ref().and_then(|t| t.hl.as_ref()).is_some_and(|r| r.contains(&ix)), |d| {
                 d.bg(rgba(theme::p().find_match_a))
             })
@@ -2514,10 +2675,10 @@ impl EditorView {
                     .flex()
                     .justify_end()
                     .text_color(rgb(theme::p().gutter_text))
-                    .child(format!("{}", ix + 1)),
+                    .child(if first { format!("{}", ix + 1) } else { String::new() }),
             );
         if self.blame_on {
-            let cell = self.blame_cells.get(ix).and_then(|c| c.as_ref());
+            let cell = if first { self.blame_cells.get(ix).and_then(|c| c.as_ref()) } else { None };
             let uncommitted = cell.is_some_and(|c| c.change.is_none());
             let clickable = cell.is_some_and(|c| c.change.is_some());
             let color = if uncommitted { theme::p().modified } else { theme::p().dim };
@@ -2543,7 +2704,7 @@ impl EditorView {
                     .child(SharedString::from(cell.map(|c| c.label.clone()).unwrap_or_default())),
             );
         }
-        if let Some(color) = self.gutter_dot(start, end) {
+        if let Some(color) = first.then(|| self.gutter_dot(start, start + text.len())).flatten() {
             row = row.child(
                 div()
                     .absolute()
@@ -2565,8 +2726,14 @@ impl EditorView {
                     .bg(rgba(theme::p().selection_a)),
             );
         }
-        if !text.is_empty() {
-            row = row.child(div().flex_none().whitespace_nowrap().child(StyledText::new(text.clone()).with_highlights(runs)));
+        if seg.start < seg.end {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .when(indent > 0, |d| d.ml(adv * indent as f32))
+                    .child(StyledText::new(text[seg.clone()].to_string()).with_highlights(runs)),
+            );
         }
         let multi = sels.is_multi();
         for (c, primary) in cursors {
@@ -2736,10 +2903,14 @@ impl EditorView {
             .text_system()
             .em_advance(font_id, px(font_size()))
             .unwrap_or(px(8.4));
+        self.adv_px = f32::from(adv);
+        self.sync_wrap();
 
         let entity: Entity<EditorView> = cx.entity();
         let focus = self.focus_handle.clone();
-        let count = self.buffer.line_count();
+        let count = if self.wrap_active { self.wrap.total_rows() } else { self.buffer.line_count() };
+        let view_w = self.view_w.clone();
+        let measure = cx.entity();
         let travel_bar = self.render_travel_bar(cx);
         let external_bar = self.external.is_some().then(|| self.render_external_bar(cx));
         let find_bar = self.find.is_some().then(|| self.render_find_bar(window, cx));
@@ -2748,6 +2919,7 @@ impl EditorView {
             .key_context("Editor")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::toggle_blame))
+            .on_action(cx.listener(Self::toggle_soft_wrap))
             .on_action(cx.listener(Self::diff_with_head))
             .on_action(cx.listener(Self::older_revision))
             .on_action(cx.listener(Self::newer_revision))
@@ -2849,6 +3021,13 @@ impl EditorView {
                         canvas(
                             |_, _, _| (),
                             move |bounds, _, window, cx| {
+                                let w = f32::from(bounds.size.width);
+                                if (view_w.get() - w).abs() > 0.5 {
+                                    view_w.set(w);
+                                    if settings::soft_wrap() {
+                                        measure.update(cx, |_, cx| cx.notify());
+                                    }
+                                }
                                 window.handle_input(
                                     &focus,
                                     ElementInputHandler::new(bounds, entity),
@@ -2868,7 +3047,7 @@ impl EditorView {
                                 let pair = this.bracket_pair();
                                 let sels = this.sels();
                                 range
-                                    .map(|ix| this.render_line(ix, adv, pair, &sels, cx))
+                                    .map(|ix| this.render_row(ix, adv, pair, &sels, cx))
                                     .collect::<Vec<_>>()
                             }),
                         )

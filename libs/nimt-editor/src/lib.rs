@@ -32,4 +32,5 @@ pub mod scope;
 pub mod select;
 pub mod session;
 pub mod view;
+pub mod wrap;
 pub mod selections;

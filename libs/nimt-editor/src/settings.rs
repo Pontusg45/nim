@@ -132,6 +132,14 @@ pub fn load_from(path: &Path) -> (Settings, Option<String>) {
 /// existing file that cannot be read or parsed is left untouched (error).
 /// The write is atomic (temp file + rename).
 pub fn save_font_size(path: &Path, size: f32) -> std::io::Result<()> {
+    // One decimal: 14.1f32 must not be stored as 14.100000190734863.
+    let rounded = (size as f64 * 10.0).round() / 10.0;
+    save_key(path, "font_size", Value::from(rounded))
+}
+
+/// Set one key in the settings file, keeping every other key (same safety
+/// rules as `save_font_size`).
+pub fn save_key(path: &Path, key: &str, value: Value) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     let mut obj = match std::fs::read_to_string(path) {
         Ok(t) => match serde_json::from_str::<Value>(&t) {
@@ -141,9 +149,7 @@ pub fn save_font_size(path: &Path, size: f32) -> std::io::Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => Map::new(),
         Err(e) => return Err(e),
     };
-    // One decimal: 14.1f32 must not be stored as 14.100000190734863.
-    let rounded = (size as f64 * 10.0).round() / 10.0;
-    obj.insert("font_size".into(), Value::from(rounded));
+    obj.insert(key.into(), value);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -201,6 +207,26 @@ pub fn current() -> Settings {
 
 pub fn font_size() -> f32 {
     with_global(|g| g.settings.font_size)
+}
+
+pub fn soft_wrap() -> bool {
+    with_global(|g| g.settings.soft_wrap)
+}
+
+/// Turn soft wrap on or off and persist it (same write-back path as the
+/// font size: a file edited meanwhile is re-read instead of overwritten).
+pub fn set_soft_wrap(on: bool) {
+    with_global(|g| {
+        g.settings.soft_wrap = on;
+        if let Some(path) = settings_path() {
+            let matched = FileStamp::of(&path) == g.stamp;
+            match save_key(&path, "soft_wrap", Value::from(on)) {
+                Ok(()) if matched => g.stamp = FileStamp::of(&path),
+                Ok(()) => apply_file(g),
+                Err(e) => g.note = Some(format!("cannot save settings.json: {e}")),
+            }
+        }
+    });
 }
 
 /// The note from the last load (invalid file, ...), for the status bar.
@@ -590,5 +616,20 @@ mod tests {
         assert_eq!((line_height_for(14.), num_w_for(14.)), (20., 56.));
         assert!(line_height_for(20.) > line_height_for(14.));
         assert!(num_w_for(MAX_FONT_SIZE) > num_w_for(MIN_FONT_SIZE));
+    }
+
+    #[test]
+    fn save_key_sets_soft_wrap_keeping_others() {
+        let d = std::env::temp_dir().join(format!("nimt-sw-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("settings.json");
+        std::fs::write(&p, r#"{"font_size":17,"theme":"light"}"#).unwrap();
+        save_key(&p, "soft_wrap", Value::from(true)).unwrap();
+        let (s, _) = load_from(&p);
+        assert!(s.soft_wrap);
+        assert_eq!((s.font_size, s.theme), (17.0, ThemeKind::Light));
+        std::fs::write(&p, "not json").unwrap();
+        assert!(save_key(&p, "soft_wrap", Value::from(false)).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

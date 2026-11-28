@@ -108,6 +108,7 @@ fn main() {
             KeyBinding::new("backspace", CommitBackspace, Some("CommitMsg")),
             KeyBinding::new("cmd-v", CommitPaste, Some("CommitMsg")),
             KeyBinding::new("cmd-alt-b", ToggleBlame, None),
+            KeyBinding::new("alt-z", ToggleSoftWrap, None),
             KeyBinding::new("cmd-alt-d", DiffWithHead, None),
             KeyBinding::new("cmd-[", OlderRevision, None),
             KeyBinding::new("cmd-]", NewerRevision, None),
