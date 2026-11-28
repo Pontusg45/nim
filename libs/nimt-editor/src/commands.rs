@@ -84,3 +84,72 @@ pub fn delete_anchor(text: &str, lang: Language, offset: usize) -> Option<Comman
     }
     Some(CommandEdit { cursor: r.start, range: r, text: String::new(), intent: None })
 }
+
+/// Identifier tokens of `text`: byte range and text.
+fn identifiers(text: &str, lang: Language) -> Option<Vec<(Range<usize>, String)>> {
+    let ast = parse(text, lang).ok()?;
+    if !ast.lossless {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for t in &ast.tokens {
+        let leading = ast.strings.get(t.leading).unwrap_or("");
+        let tok = ast.strings.get(t.text).unwrap_or("");
+        pos += leading.len();
+        let kind = ast.kind_table.get(t.kind).unwrap_or("");
+        if t.named && kind.contains("identifier") {
+            out.push((pos..pos + tok.len(), tok.to_string()));
+        }
+        pos += tok.len();
+    }
+    Some(out)
+}
+
+/// The identifier token at (or just before) `offset`.
+pub fn identifier_at(text: &str, lang: Language, offset: usize) -> Option<Range<usize>> {
+    identifiers(text, lang)?.into_iter().map(|(r, _)| r).find(|r| r.start <= offset && offset <= r.end)
+}
+
+/// The declaration a rename of the identifier at `offset` targets: the
+/// innermost anchor around it named like it, else the first anchor of that
+/// name in the file. Returns its start offset and kind.
+pub fn rename_target(text: &str, lang: Language, offset: usize) -> Option<(usize, String)> {
+    let r = identifier_at(text, lang, offset)?;
+    let name = &text[r];
+    let t = tree(text, lang)?;
+    let named: Vec<usize> = (0..t.anchors.len()).filter(|&i| t.anchors[i].name.as_deref() == Some(name)).collect();
+    let around = named
+        .iter()
+        .copied()
+        .filter(|&i| (t.anchors[i].span.0 as usize) <= offset && offset <= t.anchors[i].span.1 as usize)
+        .min_by_key(|&i| t.anchors[i].span.1 - t.anchors[i].span.0);
+    let i = around.or_else(|| named.first().copied())?;
+    // A wrapper that borrows its child's name (`export function f`) is not
+    // the declaration itself: prefer the innermost anchor with the name.
+    let i = (0..t.anchors.len())
+        .filter(|&j| t.anchors[j].name.as_deref() == Some(name) && t.anchors[j].span.0 >= t.anchors[i].span.0 && t.anchors[j].span.1 <= t.anchors[i].span.1)
+        .max_by_key(|&j| t.anchors[j].span.0)
+        .unwrap_or(i);
+    Some((t.anchors[i].span.0 as usize, t.anchors[i].kind.clone()))
+}
+
+/// Replace every identifier token `old` with `new` (file-local, by text: no
+/// scope analysis). One edit spanning the first to the last occurrence.
+pub fn rename_all(text: &str, lang: Language, old: &str, new: &str, cursor: usize) -> Option<CommandEdit> {
+    let hits: Vec<Range<usize>> = identifiers(text, lang)?.into_iter().filter(|(_, t)| t == old).map(|(r, _)| r).collect();
+    let (first, last) = (hits.first()?.start, hits.last()?.end);
+    let mut out = String::new();
+    let mut pos = first;
+    let mut new_cursor = cursor;
+    for r in &hits {
+        out.push_str(&text[pos..r.start]);
+        out.push_str(new);
+        if r.end <= cursor {
+            new_cursor = new_cursor + new.len() - old.len();
+        }
+        pos = r.end;
+    }
+    out.push_str(&text[pos..last]);
+    Some(CommandEdit { range: first..last, text: out, cursor: new_cursor, intent: None })
+}

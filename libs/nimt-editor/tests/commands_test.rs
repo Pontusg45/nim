@@ -57,3 +57,32 @@ fn delete_removes_whole_lines() {
     let e = delete_anchor(inline, Language::TypeScript, inline.find("b:").unwrap()).unwrap();
     assert_eq!(apply(inline, &e), "let o = { a: 1,  };\n");
 }
+
+#[test]
+fn rename_all_identifiers_and_target() {
+    use nimt_editor::commands::{identifier_at, rename_all, rename_target};
+    let src = "export function total(xs) {\n  return xs.reduce(add, 0);\n}\nconst t = total([1]);\nconst s = \"total\";\n";
+    let at = src.find("total(xs)").unwrap() + 2;
+    let r = identifier_at(src, Language::TypeScript, at).unwrap();
+    assert_eq!(&src[r], "total");
+    let (off, kind) = rename_target(src, Language::TypeScript, at).unwrap();
+    assert_eq!(kind, "function_declaration");
+    assert_eq!(off, src.find("function").unwrap());
+    let e = rename_all(src, Language::TypeScript, "total", "sum", src.len()).unwrap();
+    let out = apply(src, &e);
+    assert_eq!(out, src.replace("total(", "sum(").replace("function total", "function sum"));
+    assert!(out.contains("\"total\""), "strings untouched");
+    // From a use site, the target is still the declaration.
+    let use_at = src.find("total([1])").unwrap();
+    assert_eq!(rename_target(src, Language::TypeScript, use_at).unwrap().0, off);
+}
+
+#[test]
+fn rename_rust_fn() {
+    use nimt_editor::commands::{rename_all, rename_target};
+    let src = "fn add(a: u32) -> u32 { a }\nfn main() { add(1); }\n";
+    let (off, kind) = rename_target(src, Language::Rust, 4).unwrap();
+    assert_eq!((off, kind.as_str()), (0, "function_item"));
+    let e = rename_all(src, Language::Rust, "add", "plus", 0).unwrap();
+    assert_eq!(apply(src, &e), "fn plus(a: u32) -> u32 { a }\nfn main() { plus(1); }\n");
+}

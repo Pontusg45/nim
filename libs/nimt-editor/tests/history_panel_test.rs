@@ -75,3 +75,31 @@ fn move_command_records_an_intent_that_commit_uses() {
     let moved = fa.anchors.iter().find(|a| a.span.0 as usize == out.find("b(1)").unwrap()).unwrap();
     assert_eq!(moved.id, id_b);
 }
+
+#[test]
+fn rename_command_keeps_id_through_a_rewrite() {
+    use nimt_core::Language;
+    use nimt_editor::commands::{rename_all, rename_target};
+    use nimt_store::Locate;
+    let d = tempfile::tempdir().unwrap();
+    let repo = Repo::init(d.path()).unwrap();
+    let file = d.path().join("a.ts");
+    let text = "function f(a) {\n  return a + 1;\n}\nf(2);\n";
+    fs::write(&file, text).unwrap();
+    let base = repo.commit("one", "ann").unwrap();
+    let fa = repo.anchors(&base, "a.ts").unwrap();
+    let id_f = fa.anchors[fa.resolve("f").unwrap()].id;
+
+    let mut src = HistorySource::open(&file).unwrap();
+    let (off, kind) = rename_target(text, Language::TypeScript, text.find("f(2)").unwrap()).unwrap();
+    assert!(src.record_intent(text, off, &kind, Locate::Name("g".into())));
+    let e = rename_all(text, Language::TypeScript, "f", "g", 0).unwrap();
+    let mut out = text.to_string();
+    out.replace_range(e.range.clone(), &e.text);
+    // ...and rewrite the body completely.
+    let out = out.replace("  return a + 1;\n", "  const b = a * 3;\n  log(b);\n  return b - 7;\n");
+    fs::write(&file, &out).unwrap();
+    let next = repo.commit("rename + rewrite", "ann").unwrap();
+    let fa = repo.anchors(&next, "a.ts").unwrap();
+    assert_eq!(fa.anchors[fa.resolve("g").unwrap()].id, id_f);
+}

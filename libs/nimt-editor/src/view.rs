@@ -9,7 +9,7 @@ use crate::conflicts::{conflict_blocks, resolution};
 use nimt_core::incremental::IncrementalParser;
 use std::time::Duration;
 use crate::select::SelectionStack;
-use crate::commands::{delete_anchor, move_anchor, CommandEdit, Direction};
+use crate::commands::{delete_anchor, identifier_at, move_anchor, rename_all, rename_target, CommandEdit, Direction};
 use crate::panels::{ConflictPanel, HistoryPanel, JumpTo, OutlinePanel, Resolve};
 use nimt_core::Language;
 use crate::buffer::Buffer;
@@ -23,7 +23,8 @@ actions!(
     [
         Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown, Home, End,
         Backspace, Delete, Enter, Tab, SelectAll, Copy, Cut, Paste, Undo, Redo, Save, Quit,
-        ExpandSelection, ShrinkSelection, MoveNodeUp, MoveNodeDown, DeleteNode,
+        ExpandSelection, ShrinkSelection, MoveNodeUp, MoveNodeDown, DeleteNode, StartRename,
+        CancelRename,
     ]
 );
 
@@ -34,6 +35,17 @@ const NUM_W: f32 = 56.;
 const TEXT_LEFT: f32 = BAR_W + NUM_W;
 const FONT: &str = "Menlo";
 const SIDEBAR_W: f32 = 320.;
+
+/// F2 rename in progress: the user retypes one occurrence, Enter renames
+/// the rest (file-local, by identifier text).
+struct RenameSession {
+    /// Buffer text when the rename started (the declaration's id is looked
+    /// up in it).
+    old_text: String,
+    start: usize,
+    old_name: String,
+    target: Option<(usize, String)>,
+}
 
 pub struct EditorView {
     focus_handle: FocusHandle,
@@ -60,6 +72,7 @@ pub struct EditorView {
     generation: u64,
     anchor_task: Option<gpui::Task<()>>,
     sel_stack: SelectionStack,
+    rename: Option<RenameSession>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -127,6 +140,7 @@ impl EditorView {
             generation: 0,
             anchor_task: None,
             sel_stack: SelectionStack::default(),
+            rename: None,
             _subscriptions: subs,
         };
         v.recompute();
@@ -323,6 +337,40 @@ impl EditorView {
         self.apply_command(cmd, cx);
     }
 
+    fn start_rename(&mut self, _: &StartRename, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lang) = self.lang else { return };
+        let text = self.buffer.text();
+        let Some(r) = identifier_at(&text, lang, self.cursor) else { return };
+        let target = rename_target(&text, lang, self.cursor);
+        self.rename = Some(RenameSession { old_name: text[r.clone()].to_string(), start: r.start, target, old_text: text });
+        self.set_selection(r, cx);
+    }
+
+    fn cancel_rename(&mut self, _: &CancelRename, _: &mut Window, _: &mut Context<Self>) {
+        self.rename = None;
+    }
+
+    /// Enter during a rename: rename the other occurrences to what the
+    /// edited one now says, and record the intent for the declaration.
+    fn finish_rename(&mut self, cx: &mut Context<Self>) {
+        let (Some(s), Some(lang)) = (self.rename.take(), self.lang) else { return };
+        let text = self.buffer.text();
+        let Some(r) = identifier_at(&text, lang, s.start) else { return };
+        let new_name = text[r].to_string();
+        if new_name == s.old_name {
+            return;
+        }
+        if let Some((off, kind)) = &s.target {
+            let locate = nimt_store::Locate::Name(new_name.clone());
+            let recorded = self.history.update(cx, |p, _| p.record_intent(&s.old_text, *off, kind, locate));
+            if std::env::var_os("NIMT_EDITOR_TRACE").is_some() {
+                eprintln!("rename: {} -> {new_name} ({kind} at {off}), intent recorded: {recorded}", s.old_name);
+            }
+        }
+        let cmd = rename_all(&text, lang, &s.old_name, &new_name, self.cursor);
+        self.apply_command(cmd, cx);
+    }
+
     fn delete_node(&mut self, _: &DeleteNode, _: &mut Window, cx: &mut Context<Self>) {
         let Some(lang) = self.lang else { return };
         let cmd = delete_anchor(&self.buffer.text(), lang, self.cursor);
@@ -419,6 +467,9 @@ impl EditorView {
         }
     }
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.is_some() {
+            return self.finish_rename(cx);
+        }
         self.edit(self.selection(), "\n", cx);
     }
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
@@ -773,6 +824,8 @@ impl Render for EditorView {
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::start_rename))
+            .on_action(cx.listener(Self::cancel_rename))
             .on_action(cx.listener(Self::move_node_up))
             .on_action(cx.listener(Self::move_node_down))
             .on_action(cx.listener(Self::delete_node))

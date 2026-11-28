@@ -93,6 +93,8 @@ fn main() {
             KeyBinding::new("alt-shift-up", MoveNodeUp, None),
             KeyBinding::new("alt-shift-down", MoveNodeDown, None),
             KeyBinding::new("cmd-shift-k", DeleteNode, None),
+            KeyBinding::new("f2", StartRename, None),
+            KeyBinding::new("escape", CancelRename, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
