@@ -15,6 +15,8 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
+        // Load settings (and select the theme) before anything renders.
+        let _ = nimt_editor::settings::current();
         cx.bind_keys([
             KeyBinding::new("left", Left, None),
             KeyBinding::new("right", Right, None),
@@ -50,6 +52,11 @@ fn main() {
             KeyBinding::new("cmd-backspace", DeleteToLineStart, None),
             KeyBinding::new("shift-tab", Dedent, None),
             KeyBinding::new("cmd-/", ToggleComment, None),
+            KeyBinding::new("cmd-=", FontBigger, None),
+            KeyBinding::new("cmd-+", FontBigger, None),
+            KeyBinding::new("cmd-shift-=", FontBigger, None),
+            KeyBinding::new("cmd--", FontSmaller, None),
+            KeyBinding::new("cmd-0", FontReset, None),
             KeyBinding::new("cmd-a", SelectAll, None),
             KeyBinding::new("cmd-c", Copy, None),
             KeyBinding::new("cmd-x", Cut, None),

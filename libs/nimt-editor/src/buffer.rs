@@ -45,6 +45,7 @@ pub struct Buffer {
     rope: Rope,
     eol: Eol,
     indent: IndentUnit,
+    tab_size: Option<usize>,
     path: Option<PathBuf>,
     dirty: bool,
     undo: Vec<Record>,
@@ -59,6 +60,7 @@ impl Buffer {
             rope: Rope::from_str(text),
             eol: Eol::Lf,
             indent: detect_indent(text),
+            tab_size: None,
             path: None,
             dirty: false,
             undo: Vec::new(),
@@ -94,7 +96,12 @@ impl Buffer {
     }
 
     pub fn indent_unit(&self) -> IndentUnit {
-        self.indent
+        crate::editing::apply_tab_size(self.indent, self.tab_size)
+    }
+
+    /// The `tab_size` setting (None: use what the file uses).
+    pub fn set_tab_size(&mut self, n: Option<usize>) {
+        self.tab_size = n;
     }
 
     /// The text as written to disk (line endings converted back).

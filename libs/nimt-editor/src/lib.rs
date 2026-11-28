@@ -6,6 +6,8 @@ pub mod goto;
 pub mod input;
 pub mod reload;
 pub mod status;
+pub mod settings;
+pub mod theme;
 pub mod commands;
 pub mod conflicts;
 pub mod editing;

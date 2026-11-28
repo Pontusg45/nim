@@ -2,15 +2,13 @@
 
 use gpui::{div, prelude::*, px, rgb, Context, EventEmitter, MouseButton, SharedString, Window};
 use nimt_core::Language;
+use crate::theme;
 use crate::conflicts::{conflict_blocks, Choice, ConflictBlock};
 use crate::history_panel::{AnchorJob, AnchorResult, HistorySource, HistoryState};
 use crate::outline::{outline, OutlineItem};
 use nimt_store::HistoryOptions;
 use std::path::Path;
 
-const DIM: u32 = 0x7f848e;
-const FG: u32 = 0xdcdfe4;
-const ACCENT: u32 = 0x61afef;
 
 /// Clicked an outline entry: move the cursor to this byte offset.
 pub struct JumpTo(pub usize);
@@ -50,14 +48,14 @@ impl OutlinePanel {
 }
 
 fn header(title: &str) -> gpui::Div {
-    div().px_2().py_1().text_color(rgb(DIM)).child(SharedString::from(title.to_string()))
+    div().px_2().py_1().text_color(rgb(theme::p().dim)).child(SharedString::from(title.to_string()))
 }
 
 impl Render for OutlinePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div().id("outline").flex().flex_col().flex_1().overflow_y_scroll();
         if self.items.is_empty() {
-            list = list.child(div().px_2().text_color(rgb(DIM)).child("no declarations"));
+            list = list.child(div().px_2().text_color(rgb(theme::p().dim)).child("no declarations"));
         }
         for item in &self.items {
             let off = item.offset;
@@ -70,10 +68,10 @@ impl Render for OutlinePanel {
                     .gap_2()
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .hover(|s| s.bg(rgb(0x2c313a)))
+                    .hover(|s| s.bg(rgb(theme::p().hover)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(JumpTo(off))))
-                    .child(div().text_color(rgb(FG)).child(SharedString::from(item.name.clone())))
-                    .child(div().text_color(rgb(DIM)).child(SharedString::from(item.kind.clone()))),
+                    .child(div().text_color(rgb(theme::p().fg)).child(SharedString::from(item.name.clone())))
+                    .child(div().text_color(rgb(theme::p().dim)).child(SharedString::from(item.kind.clone()))),
             );
         }
         div().flex().flex_col().flex_1().min_h_0().child(header("OUTLINE")).child(list)
@@ -171,24 +169,24 @@ impl Render for HistoryPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let toggle = div()
             .px_2()
-            .text_color(rgb(if self.ignore_format { ACCENT } else { DIM }))
-            .hover(|s| s.text_color(rgb(FG)))
+            .text_color(rgb(if self.ignore_format { theme::p().accent } else { theme::p().dim }))
+            .hover(|s| s.text_color(rgb(theme::p().fg)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.toggle_ignore_format(cx)),
             )
             .child(if self.ignore_format { "[x] ignore format" } else { "[ ] ignore format" });
         let mut body = div().id("history").flex().flex_col().flex_1().overflow_y_scroll().px_2();
-        let note = |t: String| div().text_color(rgb(DIM)).child(SharedString::from(t));
+        let note = |t: String| div().text_color(rgb(theme::p().dim)).child(SharedString::from(t));
         match &self.state {
             HistoryState::Unavailable(why) => body = body.child(note(why.clone())),
             HistoryState::NoAnchor => body = body.child(note("cursor is outside any statement".into())),
             HistoryState::Uncommitted { label } => {
-                body = body.child(div().text_color(rgb(FG)).child(SharedString::from(label.clone())));
+                body = body.child(div().text_color(rgb(theme::p().fg)).child(SharedString::from(label.clone())));
                 body = body.child(note("not committed yet".into()));
             }
             HistoryState::Anchor { label, rows } => {
-                body = body.child(div().pb_1().text_color(rgb(FG)).child(SharedString::from(label.clone())));
+                body = body.child(div().pb_1().text_color(rgb(theme::p().fg)).child(SharedString::from(label.clone())));
                 for r in rows {
                     let mut row = div().pb_1().flex().flex_col().child(
                         div()
@@ -197,13 +195,13 @@ impl Render for HistoryPanel {
                             .gap_2()
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .child(div().text_color(rgb(0xe5c07b)).child(SharedString::from(r.change.clone())))
-                            .child(div().text_color(rgb(DIM)).child(SharedString::from(r.author.clone())))
-                            .child(div().text_color(rgb(FG)).child(SharedString::from(r.message.clone()))),
+                            .child(div().text_color(rgb(theme::p().yellow)).child(SharedString::from(r.change.clone())))
+                            .child(div().text_color(rgb(theme::p().dim)).child(SharedString::from(r.author.clone())))
+                            .child(div().text_color(rgb(theme::p().fg)).child(SharedString::from(r.message.clone()))),
                     );
                     for d in &r.details {
                         row = row.child(
-                            div().pl_2().whitespace_nowrap().overflow_hidden().text_color(rgb(DIM)).child(SharedString::from(d.clone())),
+                            div().pl_2().whitespace_nowrap().overflow_hidden().text_color(rgb(theme::p().dim)).child(SharedString::from(d.clone())),
                         );
                     }
                     body = body.child(row);
@@ -265,10 +263,10 @@ impl Default for ConflictPanel {
 
 fn side_column(title: &str, text: &str) -> gpui::Div {
     let mut col = div().flex().flex_col().flex_1().min_w_0().overflow_hidden();
-    col = col.child(div().text_color(rgb(DIM)).child(SharedString::from(title.to_string())));
+    col = col.child(div().text_color(rgb(theme::p().dim)).child(SharedString::from(title.to_string())));
     let body = if text.is_empty() { "(nothing)".to_string() } else { text.trim_end_matches('\n').to_string() };
     for line in body.lines() {
-        col = col.child(div().whitespace_nowrap().text_color(rgb(FG)).child(SharedString::from(line.to_string())));
+        col = col.child(div().whitespace_nowrap().text_color(rgb(theme::p().fg)).child(SharedString::from(line.to_string())));
     }
     col
 }
@@ -282,15 +280,15 @@ impl Render for ConflictPanel {
                 div()
                     .px_1()
                     .border_1()
-                    .border_color(rgb(0x3e4451))
-                    .text_color(rgb(ACCENT))
-                    .hover(|s| s.bg(rgb(0x2c313a)))
+                    .border_color(rgb(theme::p().border))
+                    .text_color(rgb(theme::p().accent))
+                    .hover(|s| s.bg(rgb(theme::p().hover)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(Resolve { index: i, choice })))
                     .child(label)
             };
             let title = div()
-                .text_color(rgb(0xe06c75))
-                .hover(|s| s.text_color(rgb(FG)))
+                .text_color(rgb(theme::p().red))
+                .hover(|s| s.text_color(rgb(theme::p().fg)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(JumpTo(start))))
                 .child(SharedString::from(format!("line {}", b.line + 1)));
             list = list.child(

@@ -14,6 +14,8 @@ use crate::outline::{outline, outline_from};
 use crate::panels::{ConflictPanel, HistoryPanel, JumpTo, OutlinePanel, Resolve};
 use crate::changes_panel::ChangesPanel;
 use crate::find;
+use crate::settings;
+use crate::theme;
 use crate::selections::{self, MultiEdit, Selection, Selections};
 use crate::input::{one_line, typed_text};
 use crate::reload::{self, FileStamp, Reaction};
@@ -38,7 +40,7 @@ actions!(
         PageDown, SelectPageUp, SelectPageDown, DeleteWordLeft, DeleteToLineStart, Dedent,
         ToggleComment, Find, FindNext, FindPrev, FindEnter, FindEnterPrev, FindTab, FindBackspace,
         FindClose, FindReplaceAll, FindToggleCase, FindPaste, AddNextOccurrence, SelectAllOccurrences,
-        AddCursorAbove, AddCursorBelow,
+        AddCursorAbove, AddCursorBelow, FontBigger, FontSmaller, FontReset,
     ]
 );
 
@@ -64,13 +66,32 @@ pub struct ViewStatus {
     pub indent: String,
     pub conflicts: usize,
     pub first_conflict: Option<usize>,
+    /// A transient message (format failure, bad settings file).
+    pub note: Option<String>,
 }
 
-const LINE_HEIGHT: f32 = 20.;
-const FONT_SIZE: f32 = 14.;
 const BAR_W: f32 = 4.;
-const NUM_W: f32 = 56.;
-const TEXT_LEFT: f32 = BAR_W + NUM_W;
+
+fn font_size() -> f32 {
+    settings::font_size()
+}
+/// Line height scales with the font (20px at 14px).
+pub fn line_height_for(font: f32) -> f32 {
+    (font * 20. / 14.).round()
+}
+fn line_height() -> f32 {
+    line_height_for(font_size())
+}
+/// Line-number column width (56px at 14px).
+pub fn num_w_for(font: f32) -> f32 {
+    (font * 4.).round()
+}
+fn num_w() -> f32 {
+    num_w_for(font_size())
+}
+fn text_left() -> f32 {
+    BAR_W + num_w()
+}
 const FONT: &str = "Menlo";
 const SIDEBAR_W: f32 = 320.;
 
@@ -144,6 +165,7 @@ pub struct EditorView {
     marks: Vec<GutterMark>,
     outline: Entity<OutlinePanel>,
     history: Entity<HistoryPanel>,
+    note: Option<String>,
     conflicts: Entity<ConflictPanel>,
     /// Tree kept across edits: highlighting and structural selection.
     syntax: Option<IncrementalParser>,
@@ -199,18 +221,19 @@ fn plan_typed(b: &Buffer, sel: Selection, ch: char, single_quote: bool, smart: b
 }
 
 fn class_color(c: HighlightClass) -> u32 {
+    let p = theme::p();
     match c {
-        HighlightClass::Keyword => 0xc678dd,
-        HighlightClass::String => 0x98c379,
-        HighlightClass::Number => 0xd19a66,
-        HighlightClass::Comment => 0x7f848e,
-        HighlightClass::Function => 0x61afef,
-        HighlightClass::Type => 0xe5c07b,
-        HighlightClass::Property => 0xe06c75,
-        HighlightClass::Constant => 0xd19a66,
-        HighlightClass::Operator => 0x56b6c2,
-        HighlightClass::Punctuation => 0xabb2bf,
-        HighlightClass::Variable => 0xdcdfe4,
+        HighlightClass::Keyword => p.syn_keyword,
+        HighlightClass::String => p.syn_string,
+        HighlightClass::Number => p.syn_number,
+        HighlightClass::Comment => p.syn_comment,
+        HighlightClass::Function => p.syn_function,
+        HighlightClass::Type => p.syn_type,
+        HighlightClass::Property => p.syn_property,
+        HighlightClass::Constant => p.syn_constant,
+        HighlightClass::Operator => p.syn_operator,
+        HighlightClass::Punctuation => p.syn_punctuation,
+        HighlightClass::Variable => p.syn_variable,
     }
 }
 
@@ -260,6 +283,7 @@ impl EditorView {
             marks: Vec::new(),
             outline,
             history,
+            note: None,
             conflicts,
             syntax: lang.map(IncrementalParser::new),
             generation: 0,
@@ -274,6 +298,7 @@ impl EditorView {
             changes: None,
             _subscriptions: subs,
         };
+        v.buffer.set_tab_size(settings::current().tab_size);
         v.recompute();
         v.marks = v.compute_marks(&v.buffer.text());
         v.text_changed(cx);
@@ -773,7 +798,7 @@ impl EditorView {
     }
     /// Lines per page: the viewport height from the last layout.
     fn page_lines(&self) -> isize {
-        let size = self.scroll.0.borrow().last_item_size.map(|s| s.item.height / px(LINE_HEIGHT));
+        let size = self.scroll.0.borrow().last_item_size.map(|s| s.item.height / px(line_height()));
         size.map_or(30, |n| (n as isize - 1).max(1))
     }
     fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -1169,6 +1194,50 @@ impl EditorView {
         self.save_now(cx);
     }
 
+    /// Run the language's format command over the buffer (settings). On any
+    /// failure the text is kept and the error goes to the status bar.
+    fn format_on_save(&mut self, cx: &mut Context<Self>) {
+        self.note = None;
+        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else { return };
+        let Some(cmd) = settings::format_command(&settings::current().format_on_save, &path) else { return };
+        let old = self.buffer.text();
+        match settings::run_format(&cmd, &old, settings::FORMAT_TIMEOUT) {
+            Ok(new) => {
+                if let Some((range, text)) = settings::minimal_edit(&old, &new) {
+                    let (cursor, anchor) = (self.cursor, self.anchor);
+                    self.buffer.break_undo_group();
+                    self.edit(range.clone(), &text, cx);
+                    self.buffer.break_undo_group();
+                    self.cursor = settings::map_offset(cursor, &range, text.len());
+                    self.anchor = settings::map_offset(anchor, &range, text.len());
+                }
+            }
+            Err(e) => {
+                eprintln!("nimt-editor: {e}");
+                self.note = Some(e);
+            }
+        }
+    }
+
+    /// Re-apply settings that live in the view (tab size).
+    pub fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        self.buffer.set_tab_size(settings::current().tab_size);
+        cx.notify();
+    }
+
+    fn font_bigger(&mut self, _: &FontBigger, _: &mut Window, cx: &mut Context<Self>) {
+        settings::adjust_font(Some(1.));
+        cx.notify();
+    }
+    fn font_smaller(&mut self, _: &FontSmaller, _: &mut Window, cx: &mut Context<Self>) {
+        settings::adjust_font(Some(-1.));
+        cx.notify();
+    }
+    fn font_reset(&mut self, _: &FontReset, _: &mut Window, cx: &mut Context<Self>) {
+        settings::adjust_font(None);
+        cx.notify();
+    }
+
     /// Write the buffer to disk; false (and a message) on failure.
     fn save_now(&mut self, cx: &mut Context<Self>) -> bool {
         // Never overwrite a newer file the user has not seen: ask first.
@@ -1181,6 +1250,7 @@ impl EditorView {
                 return false;
             }
         }
+        self.format_on_save(cx);
         let ok = match self.buffer.save() {
             Ok(()) => {
                 self.recompute();
@@ -1456,6 +1526,7 @@ impl EditorView {
             indent: status::indent_label(self.buffer.indent_unit()),
             conflicts: blocks.len(),
             first_conflict: blocks.first().map(|b| b.range.start),
+            note: self.note.clone().or_else(settings::note),
         }
     }
 
@@ -1506,6 +1577,7 @@ impl EditorView {
         };
         let (line, col) = self.buffer.line_col(self.cursor);
         self.buffer = nb;
+        self.buffer.set_tab_size(settings::current().tab_size);
         self.stamp = stamp;
         self.external = None;
         self.rename = None;
@@ -1540,7 +1612,7 @@ impl EditorView {
     // ---- mouse ----
 
     fn offset_for(&self, line: usize, x: Pixels, adv: Pixels) -> usize {
-        let col = ((x - px(TEXT_LEFT)) / adv).round().max(0.) as usize;
+        let col = ((x - px(text_left())) / adv).round().max(0.) as usize;
         self.buffer.offset_at(line, col)
     }
 
@@ -1645,7 +1717,7 @@ impl EditorView {
         for p in pair.into_iter().flat_map(|(a, b)| [a, b]) {
             if p >= line_start && p < end {
                 out = editing::overlay_runs(out, p - line_start..p - line_start + 1, |s| HighlightStyle {
-                    background_color: Some(rgba(0x3e86ff66).into()),
+                    background_color: Some(rgba(theme::p().find_selection_a).into()),
                     ..s.cloned().unwrap_or_default()
                 });
             }
@@ -1653,7 +1725,7 @@ impl EditorView {
         if let Some(f) = &self.find {
             let cur = self.selection();
             for m in find::in_range(&f.matches, line_start..end) {
-                let color = if *m == cur { 0xe5c07bcc } else { 0xe5c07b55 };
+                let color = if *m == cur { theme::p().find_current_a } else { theme::p().find_match_a };
                 out = editing::overlay_runs(
                     out,
                     m.start.max(line_start) - line_start..m.end.min(end) - line_start,
@@ -1674,9 +1746,9 @@ impl EditorView {
         div()
             .px_2()
             .border_1()
-            .border_color(rgb(if on { 0x61afef } else { 0x3e4451 }))
-            .text_color(rgb(0x61afef))
-            .hover(|s| s.bg(rgb(0x2c313a)))
+            .border_color(rgb(if on { theme::p().accent } else { theme::p().border }))
+            .text_color(rgb(theme::p().accent))
+            .hover(|s| s.bg(rgb(theme::p().hover)))
             .child(label)
     }
 
@@ -1689,9 +1761,9 @@ impl EditorView {
             .gap_2()
             .px_2()
             .h(px(26.))
-            .bg(rgb(0x3a3320))
+            .bg(rgb(theme::p().banner_bg))
             .border_b_1()
-            .border_color(rgb(0x5c4a1e))
+            .border_color(rgb(theme::p().banner_border))
             .text_size(px(12.))
             .child(div().flex_1().child("Changed on disk"))
             .child(Self::bar_button("Reload", false).on_mouse_down(
@@ -1719,10 +1791,10 @@ impl EditorView {
                 .min_w_0()
                 .px_1()
                 .border_1()
-                .border_color(rgb(if active { 0x61afef } else { 0x3e4451 }))
+                .border_color(rgb(if active { theme::p().accent } else { theme::p().border }))
                 .whitespace_nowrap()
                 .overflow_hidden()
-                .text_color(rgb(if text.is_empty() { 0x7f848e } else { 0xdcdfe4 }))
+                .text_color(rgb(if text.is_empty() { theme::p().dim } else { theme::p().fg }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -1755,13 +1827,13 @@ impl EditorView {
             .gap_1()
             .px_2()
             .h(px(28.))
-            .bg(rgb(0x21252b))
+            .bg(rgb(theme::p().panel))
             .border_b_1()
-            .border_color(rgb(if focused { 0x3e4451 } else { 0x2c313a }))
+            .border_color(rgb(if focused { theme::p().border } else { theme::p().line }))
             .text_size(px(12.))
             .child(field(&f.query, "Find", !f.in_replace, false))
             .child(field(&f.replace, "Replace", f.in_replace, true))
-            .child(div().w(px(64.)).flex_none().text_color(rgb(0x7f848e)).child(SharedString::from(count)))
+            .child(div().w(px(64.)).flex_none().text_color(rgb(theme::p().dim)).child(SharedString::from(count)))
             .child(Self::bar_button("Aa", f.case_sensitive).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.toggle_case(cx)),
@@ -1787,9 +1859,9 @@ impl EditorView {
             .iter()
             .find(|m| m.line == ix)
             .map(|m| match m.kind {
-                MarkKind::Added => 0x3fb950,
-                MarkKind::Modified => 0xd29922,
-                MarkKind::Deleted => 0xf85149,
+                MarkKind::Added => theme::p().added,
+                MarkKind::Modified => theme::p().modified,
+                MarkKind::Deleted => theme::p().deleted,
             });
 
         let near = sels.in_range(start, end);
@@ -1816,23 +1888,23 @@ impl EditorView {
             .overflow_hidden()
             .flex()
             .flex_row()
-            .h(px(LINE_HEIGHT))
+            .h(px(line_height()))
             .w_full()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e, w, cx| this.mouse_down(ix, adv, e, w, cx)),
             )
             .on_mouse_move(cx.listener(move |this, e, _, cx| this.mouse_move(ix, adv, e, cx)))
-            .child(div().flex_none().w(px(BAR_W)).h_full().bg(rgb(bar.unwrap_or(0x1e2227))))
+            .child(div().flex_none().w(px(BAR_W)).h_full().bg(rgb(bar.unwrap_or(theme::p().bg))))
             .child(
                 div()
                     .flex_none()
-                    .w(px(NUM_W))
+                    .w(px(num_w()))
                     .h_full()
                     .pr_2()
                     .flex()
                     .justify_end()
-                    .text_color(rgb(0x636d83))
+                    .text_color(rgb(theme::p().gutter_text))
                     .child(format!("{}", ix + 1)),
             );
         for (a, b) in sel_rects {
@@ -1840,10 +1912,10 @@ impl EditorView {
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(TEXT_LEFT) + adv * a as f32)
+                    .left(px(text_left()) + adv * a as f32)
                     .w(adv * (b - a) as f32)
-                    .h(px(LINE_HEIGHT))
-                    .bg(rgba(0x3e86ff55)),
+                    .h(px(line_height()))
+                    .bg(rgba(theme::p().selection_a)),
             );
         }
         if !text.is_empty() {
@@ -1852,14 +1924,14 @@ impl EditorView {
         let multi = sels.is_multi();
         for (c, primary) in cursors {
             // With several cursors the primary is the brighter one.
-            let color = if primary || !multi { rgb(0x528bff) } else { rgba(0x528bffaa) };
+            let color = if primary || !multi { rgb(theme::p().cursor) } else { rgba(theme::p().cursor_other_a) };
             row = row.child(
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(TEXT_LEFT) + adv * c as f32)
+                    .left(px(text_left()) + adv * c as f32)
                     .w(px(2.))
-                    .h(px(LINE_HEIGHT))
+                    .h(px(line_height()))
                     .bg(color),
             );
         }
@@ -2006,7 +2078,7 @@ impl Render for EditorView {
         let font_id = window.text_system().resolve_font(&font);
         let adv = window
             .text_system()
-            .em_advance(font_id, px(FONT_SIZE))
+            .em_advance(font_id, px(font_size()))
             .unwrap_or(px(8.4));
 
         let entity: Entity<EditorView> = cx.entity();
@@ -2066,6 +2138,9 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::font_bigger))
+            .on_action(cx.listener(Self::font_smaller))
+            .on_action(cx.listener(Self::font_reset))
             .on_action(cx.listener(Self::open_find))
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_prev))
@@ -2078,11 +2153,11 @@ impl Render for EditorView {
             .size_full()
             .flex()
             .flex_row()
-            .bg(rgb(0x1e2227))
-            .text_color(rgb(0xdcdfe4))
+            .bg(rgb(theme::p().bg))
+            .text_color(rgb(theme::p().fg))
             .font_family(SharedString::from(FONT))
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .text_size(px(font_size()))
+            .line_height(px(line_height()))
             .child(
                 div()
                     .flex_1()
@@ -2138,8 +2213,8 @@ impl Render for EditorView {
                     .flex()
                     .flex_col()
                     .border_l_1()
-                    .border_color(rgb(0x2c313a))
-                    .bg(rgb(0x21252b))
+                    .border_color(rgb(theme::p().line))
+                    .bg(rgb(theme::p().panel))
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .when(has_conflicts, |d| {
@@ -2150,7 +2225,7 @@ impl Render for EditorView {
                                 .h(gpui::relative(0.4))
                                 .min_h_0()
                                 .border_b_1()
-                                .border_color(rgb(0x2c313a))
+                                .border_color(rgb(theme::p().line))
                                 .child(self.conflicts.clone()),
                         )
                     })
@@ -2162,7 +2237,7 @@ impl Render for EditorView {
                             .h(gpui::relative(0.3))
                             .min_h_0()
                             .border_t_1()
-                            .border_color(rgb(0x2c313a))
+                            .border_color(rgb(theme::p().line))
                             .child(c)
                     }))
                     .child(
@@ -2172,7 +2247,7 @@ impl Render for EditorView {
                             .flex_1()
                             .min_h_0()
                             .border_t_1()
-                            .border_color(rgb(0x2c313a))
+                            .border_color(rgb(theme::p().line))
                             .child(self.history.clone()),
                     ),
             )

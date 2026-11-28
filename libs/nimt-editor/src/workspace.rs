@@ -1,6 +1,7 @@
 //! The window root: tabs of `EditorView`s plus the cmd-p file switcher.
 
 use crate::buffer::Buffer;
+use crate::theme;
 use crate::fuzzy::{list_files, rank};
 use crate::recent;
 use crate::changes_panel::{ChangesPanel, Committed, OpenChanged};
@@ -199,6 +200,12 @@ impl Workspace {
 
     /// Compare every tab with its file on disk (timer and window activation).
     fn check_external(&mut self, cx: &mut Context<Self>) {
+        if crate::settings::reload_if_changed() {
+            for t in &self.tabs {
+                t.view.update(cx, |v, cx| v.apply_settings(cx));
+            }
+            cx.notify();
+        }
         for t in &self.tabs {
             t.view.update(cx, |v, cx| v.check_external(cx));
         }
@@ -498,7 +505,7 @@ impl Workspace {
             div()
                 .px_3()
                 .py_1()
-                .when(row == sw.selected, |d| d.bg(rgb(0x2c313a)))
+                .when(row == sw.selected, |d| d.bg(rgb(theme::p().hover)))
                 .child(SharedString::from(names[i].clone()))
         });
         let hint = match sw.mode {
@@ -525,9 +532,9 @@ impl Workspace {
                     .w(px(560.))
                     .flex()
                     .flex_col()
-                    .bg(rgb(0x21252b))
+                    .bg(rgb(theme::p().panel))
                     .border_1()
-                    .border_color(rgb(0x3e4451))
+                    .border_color(rgb(theme::p().border))
                     .rounded_md()
                     .text_size(px(13.))
                     .child(
@@ -535,8 +542,8 @@ impl Workspace {
                             .px_3()
                             .py_2()
                             .border_b_1()
-                            .border_color(rgb(0x3e4451))
-                            .text_color(if sw.query.is_empty() { rgb(0x7f848e) } else { rgb(0xdcdfe4) })
+                            .border_color(rgb(theme::p().border))
+                            .text_color(if sw.query.is_empty() { rgb(theme::p().dim) } else { rgb(theme::p().fg) })
                             .child(query),
                     )
                     .children(rows),
@@ -589,9 +596,9 @@ impl Render for Workspace {
                     .items_center()
                     .h_full()
                     .border_r_1()
-                    .border_color(rgb(0x2c313a))
-                    .text_color(if ix == self.active { rgb(0xdcdfe4) } else { rgb(0x7f848e) })
-                    .when(ix == self.active, |d| d.bg(rgb(0x1e2227)))
+                    .border_color(rgb(theme::p().line))
+                    .text_color(if ix == self.active { rgb(theme::p().fg) } else { rgb(theme::p().dim) })
+                    .when(ix == self.active, |d| d.bg(rgb(theme::p().bg)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |ws, _, _, cx| ws.activate(ix, cx)),
@@ -604,9 +611,9 @@ impl Render for Workspace {
                 .flex_none()
                 .h(px(28.))
                 .w_full()
-                .bg(rgb(0x21252b))
+                .bg(rgb(theme::p().panel))
                 .border_b_1()
-                .border_color(rgb(0x2c313a))
+                .border_color(rgb(theme::p().line))
                 .text_size(px(12.))
                 .children(tabs)
         });
@@ -618,7 +625,7 @@ impl Render for Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(0x7f848e))
+                .text_color(rgb(theme::p().dim))
                 .child("cmd-o to open a file \u{b7} cmd-p to switch files"),
         };
 
@@ -629,8 +636,8 @@ impl Render for Workspace {
                 let first = st.first_conflict;
                 div()
                     .flex_none()
-                    .text_color(rgb(0xe06c75))
-                    .hover(|s| s.text_color(rgb(0xdcdfe4)))
+                    .text_color(rgb(theme::p().red))
+                    .hover(|s| s.text_color(rgb(theme::p().fg)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |ws, _, _, cx| {
@@ -650,14 +657,15 @@ impl Render for Workspace {
                 .px_3()
                 .h(px(22.))
                 .w_full()
-                .bg(rgb(0x21252b))
+                .bg(rgb(theme::p().panel))
                 .border_t_1()
-                .border_color(rgb(0x2c313a))
+                .border_color(rgb(theme::p().line))
                 .text_size(px(12.))
-                .text_color(rgb(0x7f848e))
+                .text_color(rgb(theme::p().dim))
                 .child(item(st.cursor))
                 .child(item(st.language.to_string()))
                 .child(item(st.indent))
+                .children(st.note.clone().map(|n| div().text_color(rgb(theme::p().red)).child(SharedString::from(n))))
                 .children(self.repo_info.as_ref().map(|r| item(r.text())))
                 .children(conflicts)
         });
@@ -682,8 +690,8 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x1e2227))
-            .text_color(rgb(0xdcdfe4))
+            .bg(rgb(theme::p().bg))
+            .text_color(rgb(theme::p().fg))
             .children(tab_bar)
             .child(content)
             .children(status_bar)

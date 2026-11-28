@@ -3769,6 +3769,8 @@ dependencies = [
  "nimt-diff",
  "nimt-store",
  "ropey",
+ "serde",
+ "serde_json",
  "streaming-iterator",
  "tempfile",
  "tree-sitter",

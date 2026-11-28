@@ -1,5 +1,6 @@
 //! Sidebar panel: working-copy changes against HEAD, and a commit box.
 
+use crate::theme;
 use crate::changes::{commit_all, load_changes, ChangedFile};
 use crate::input::{one_line, typed_text};
 use gpui::{
@@ -10,9 +11,6 @@ use std::path::PathBuf;
 
 actions!(nimt_changes, [CommitBackspace, CommitEnter, CommitPaste]);
 
-const DIM: u32 = 0x7f848e;
-const FG: u32 = 0xdcdfe4;
-const ACCENT: u32 = 0x61afef;
 
 /// Clicked a changed file: open this absolute path.
 pub struct OpenChanged(pub PathBuf);
@@ -151,14 +149,14 @@ impl Render for ChangesPanel {
         let mut list = div().id("changes").flex().flex_col().flex_1().overflow_y_scroll();
         if self.files.is_empty() {
             let t = if self.root.is_some() { "no changes" } else { "not in a nimt repo" };
-            list = list.child(div().px_2().text_color(rgb(DIM)).child(t));
+            list = list.child(div().px_2().text_color(rgb(theme::p().dim)).child(t));
         }
         for f in &self.files {
             let abs = self.root.as_ref().map(|r| r.join(&f.path));
             let color = match f.status {
-                'A' => 0x3fb950,
-                'D' => 0xf85149,
-                _ => 0xd29922,
+                'A' => theme::p().added,
+                'D' => theme::p().deleted,
+                _ => theme::p().modified,
             };
             let mut row = div().flex().flex_col().pb_1().child(
                 div()
@@ -168,7 +166,7 @@ impl Render for ChangesPanel {
                     .gap_2()
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .hover(|s| s.bg(rgb(0x2c313a)))
+                    .hover(|s| s.bg(rgb(theme::p().hover)))
                     .when_some(abs, |d, abs| {
                         d.on_mouse_down(
                             MouseButton::Left,
@@ -176,11 +174,11 @@ impl Render for ChangesPanel {
                         )
                     })
                     .child(div().text_color(rgb(color)).child(SharedString::from(f.status.to_string())))
-                    .child(div().text_color(rgb(FG)).child(SharedString::from(f.path.clone()))),
+                    .child(div().text_color(rgb(theme::p().fg)).child(SharedString::from(f.path.clone()))),
             );
             for l in &f.lines {
                 row = row.child(
-                    div().pl(px(24.)).whitespace_nowrap().overflow_hidden().text_color(rgb(DIM)).child(SharedString::from(l.clone())),
+                    div().pl(px(24.)).whitespace_nowrap().overflow_hidden().text_color(rgb(theme::p().dim)).child(SharedString::from(l.clone())),
                 );
             }
             list = list.child(row);
@@ -198,10 +196,10 @@ impl Render for ChangesPanel {
             .min_w_0()
             .px_1()
             .border_1()
-            .border_color(rgb(if focused { ACCENT } else { 0x3e4451 }))
+            .border_color(rgb(if focused { theme::p().accent } else { theme::p().border }))
             .whitespace_nowrap()
             .overflow_hidden()
-            .text_color(rgb(if self.message.is_empty() { DIM } else { FG }))
+            .text_color(rgb(if self.message.is_empty() { theme::p().dim } else { theme::p().fg }))
             .child(if self.message.is_empty() {
                 SharedString::from("commit message")
             } else {
@@ -210,9 +208,9 @@ impl Render for ChangesPanel {
         let button = div()
             .px_2()
             .border_1()
-            .border_color(rgb(0x3e4451))
-            .text_color(rgb(ACCENT))
-            .hover(|s| s.bg(rgb(0x2c313a)))
+            .border_color(rgb(theme::p().border))
+            .text_color(rgb(theme::p().accent))
+            .hover(|s| s.bg(rgb(theme::p().hover)))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.commit(cx)))
             .child("Commit");
         div()
@@ -221,10 +219,10 @@ impl Render for ChangesPanel {
             .flex_1()
             .min_h_0()
             .child(
-                div().px_2().py_1().text_color(rgb(DIM)).child(SharedString::from(format!("CHANGES ({})", self.files.len()))),
+                div().px_2().py_1().text_color(rgb(theme::p().dim)).child(SharedString::from(format!("CHANGES ({})", self.files.len()))),
             )
             .child(list)
-            .children(self.note.clone().map(|n| div().px_2().text_color(rgb(DIM)).child(SharedString::from(n))))
+            .children(self.note.clone().map(|n| div().px_2().text_color(rgb(theme::p().dim)).child(SharedString::from(n))))
             .child(div().flex().flex_row().gap_1().px_2().py_1().child(field).child(button))
     }
 }
