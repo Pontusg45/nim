@@ -53,7 +53,7 @@ pub fn replace_all_edit(text: &str, matches: &[Range<usize>], with: &str) -> Opt
 }
 
 /// Matches overlapping `range` (a line), given sorted non-overlapping matches.
-pub fn in_range<'a>(matches: &'a [Range<usize>], range: Range<usize>) -> &'a [Range<usize>] {
+pub fn in_range(matches: &[Range<usize>], range: Range<usize>) -> &[Range<usize>] {
     let lo = matches.partition_point(|m| m.end <= range.start);
     let hi = matches.partition_point(|m| m.start < range.end);
     &matches[lo..hi.max(lo)]

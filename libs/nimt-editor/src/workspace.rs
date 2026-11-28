@@ -1608,7 +1608,7 @@ impl Render for Workspace {
                 .child(item(st.cursor))
                 .child(item(st.language.to_string()))
                 .child(item(st.indent))
-                .children(st.lsp.clone().map(|t| item(t)))
+                .children(st.lsp.clone().map(item))
                 .children(st.diagnostics.clone().map(|(t, errors)| {
                     div()
                         .flex_none()

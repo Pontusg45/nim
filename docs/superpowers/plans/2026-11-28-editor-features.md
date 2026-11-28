@@ -38,5 +38,21 @@ rustfmt, node; not found: typescript-language-server, prettier.
    go to definition (F12/cmd-click, cross-file via workspace), hover, completion
    (ctrl-space + trigger chars). Tested against rust-analyzer.
 
-## Status
-(updated per slice)
+## Status (2026-11-28)
+All 8 slices done, plus soft wrap; three review rounds (after 3, 6, and a final
+review), each with one fix commit. 263 editor tests pass; UI interaction not
+exercised (no keystrokes from agents), only launch checks.
+
+Limitations kept:
+- Split panes open a second independent view of a file (edits sync on save via
+  reload); the language server document is owned by the first view.
+- LSP protocol types are hand-rolled on serde_json (no lsp-types crate).
+  rust-analyzer on this machine is a rustup shim without the component, so the
+  real-server integration test skips (`rustup component add rust-analyzer`);
+  TypeScript needs `typescript-language-server` on PATH.
+- Extract function: Rust needs annotated types for captured variables and
+  refuses non-Copy receivers / `&mut`; arrow-function bodies unsupported.
+- Soft wrap: tabs count as one column, wide chars as one; add-cursor above/
+  below, find-jump and goto move by buffer line.
+- Blame uses `Repo::last_touched`; hover on blame cells does nothing.
+- Project search: ASCII case folding; results arrive in one batch.
