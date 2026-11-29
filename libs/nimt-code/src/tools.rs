@@ -662,7 +662,8 @@ pub struct RefSite {
     pub line: usize,
     pub col: usize,
     pub text: String,
-    /// True for scope-resolved sites in the file; false for textual matches.
+    /// True for scope-resolved sites in the file and for other files' uses that
+    /// resolve through imports to the definition; false for textual matches.
     pub exact: bool,
 }
 
@@ -739,18 +740,25 @@ pub fn references(root: &Root, path: &str, target: RefTarget, max_results: usize
     for o in in_file {
         refs.push(site(&rel, &p.lines, &p.text, o, exact));
     }
+    // Uses in other files that resolve through imports to this top-level
+    // declaration are exact (aliases followed); other same-named hits stay textual.
+    let mut resolved = if p.decls.iter().any(|d| d.name == word) { crate::imports::exact_sites(root, &rel, &word) } else { HashMap::new() };
     for f in root.source_files() {
         if f == rel {
             continue;
         }
         let Ok((text, _)) = root.read(&f) else { continue };
-        let hits = word_matches(&text, &word);
-        if hits.is_empty() {
+        let ex = resolved.remove(&f).unwrap_or_default();
+        let mut offs: Vec<usize> = word_matches(&text, &word);
+        offs.extend(ex.iter().copied());
+        offs.sort_unstable();
+        offs.dedup();
+        if offs.is_empty() {
             continue;
         }
         let lines = Lines::new(&text);
-        for o in hits {
-            refs.push(site(&f, &lines, &text, o, false));
+        for o in offs {
+            refs.push(site(&f, &lines, &text, o, ex.contains(&o)));
         }
     }
     let truncated = refs.len() > max_results;

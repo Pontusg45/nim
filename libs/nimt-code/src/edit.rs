@@ -52,6 +52,9 @@ pub struct EditResult {
     pub intent_recorded: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// move_symbol: what was done to imports / `use` lines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub imports_updated: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -495,6 +498,7 @@ fn commit(root: &Root, changes: Vec<FileChange>, dry_run: bool, focus: Option<(&
         textual_matches: Vec::new(),
         intent_recorded: None,
         note: None,
+        imports_updated: Vec::new(),
     })
 }
 
@@ -549,6 +553,8 @@ struct FileState {
 #[derive(Default)]
 struct Work {
     files: Vec<FileState>,
+    /// What import rewriting did (move_symbol).
+    notes: Vec<String>,
 }
 
 impl Work {
@@ -581,6 +587,11 @@ impl Work {
         let text = to_lf(&text);
         self.files.push(FileState { rel: rel.to_string(), lang, orig: Some(text.clone()), cur: text, crlf });
         Ok(true)
+    }
+
+    /// Current text of a file: this working set's, else the disk's (LF).
+    fn text_of(&self, root: &Root, rel: &str) -> Option<String> {
+        self.get(rel).map(|f| f.cur.clone()).or_else(|| root.read(rel).ok().map(|(t, _)| to_lf(&t)))
     }
 
     fn set(&mut self, rel: &str, text: String) {
@@ -877,17 +888,22 @@ pub fn rename(root: &Root, path: &str, name: &str, new_name: &str, dry_run: bool
 /// Move a declaration (with its doc comment) after another declaration in the
 /// same file, or into `to_path` (after `after`, else appended). In a nimt repo
 /// the move is recorded as an intent so the next commit keeps its identity.
-pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, after: Option<&str>, dry_run: bool) -> Res<EditResult> {
+///
+/// Moving to another file also rewrites imports (`update_imports`, see
+/// `crate::imports`): TS `import`/`export` statements, Rust `use` paths.
+pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, after: Option<&str>, update_imports: bool, dry_run: bool) -> Res<EditResult> {
     let mut w = Work::default();
-    let (f, intent) = op_move(&mut w, root, path, name, to_path, after)?;
+    let (f, intent) = op_move(&mut w, root, path, name, to_path, after, update_imports)?;
+    let notes = std::mem::take(&mut w.notes);
     let mut res = finish(root, w, dry_run, Some(f))?;
+    res.imports_updated = notes;
     if let Some(i) = intent {
         res.intent_recorded = (!dry_run).then(|| nimt_store::Repo::open(root.dir()).and_then(|r| r.record_intent(i)).is_ok());
     }
     Ok(res)
 }
 
-fn op_move(w: &mut Work, root: &Root, path: &str, name: &str, to_path: Option<&str>, after: Option<&str>) -> Res<(Focus, Option<Intent>)> {
+fn op_move(w: &mut Work, root: &Root, path: &str, name: &str, to_path: Option<&str>, after: Option<&str>, update_imports: bool) -> Res<(Focus, Option<Intent>)> {
     let (rel, p) = w.open(root, path)?;
     let crlf = w.get(&rel).is_some_and(|f| f.crlf);
     let pristine = w.pristine(&rel);
@@ -950,6 +966,26 @@ fn op_move(w: &mut Work, root: &Root, path: &str, name: &str, to_path: Option<&s
                 (out, s..s + body.len())
             }
         };
+        let (mut removed, mut new, mut r) = (removed, new, r);
+        if update_imports && d.qname == d.name {
+            let mv = crate::imports::Move { src: &rel, dst: &to_rel, name: &d.name, kind: &d.kind, moved: &p.text[d.start..d.end], src_orig: &p.text };
+            let cur = |f: &str| w.text_of(root, f);
+            let rw = crate::imports::rewrite_move(root, &cur, &mv, removed, new)?;
+            w.notes.extend(rw.notes);
+            let mut it = rw.texts.into_iter();
+            removed = it.next().unwrap().1;
+            new = it.next().unwrap().1;
+            for (f, t) in it {
+                w.ensure(root, &f)?;
+                w.set(&f, t);
+            }
+            if let Some(pd) = parse_file(new.clone(), lang) {
+                let hits: Vec<&Decl> = find_decls(&pd, &d.name).into_iter().filter(|x| x.kind == d.kind && x.qname == x.name).collect();
+                if let [h] = hits.as_slice() {
+                    r = h.start..h.end;
+                }
+            }
+        }
         w.set(&rel, removed);
         if exists {
             w.set(&to_rel, new);
@@ -989,7 +1025,7 @@ pub enum Op {
     },
     DeleteSymbol { path: String, name: String },
     Rename { path: String, name: String, new_name: String },
-    MoveSymbol { path: String, name: String, to_path: Option<String>, after: Option<String> },
+    MoveSymbol { path: String, name: String, to_path: Option<String>, after: Option<String>, update_imports: Option<bool> },
 }
 
 impl Op {
@@ -1036,7 +1072,7 @@ pub fn apply_edits(root: &Root, ops: &[Op], dry_run: bool) -> Res<EditResult> {
                 words.push((f.0.clone(), word));
                 f.0
             }),
-            Op::MoveSymbol { path, name, to_path, after } => op_move(&mut w, root, path, name, to_path.as_deref(), after.as_deref()).map(|(f, intent)| {
+            Op::MoveSymbol { path, name, to_path, after, update_imports } => op_move(&mut w, root, path, name, to_path.as_deref(), after.as_deref(), update_imports.unwrap_or(true)).map(|(f, intent)| {
                 intents.extend(intent);
                 f.0
             }),
@@ -1049,6 +1085,7 @@ pub fn apply_edits(root: &Root, ops: &[Op], dry_run: bool) -> Res<EditResult> {
             }
         }
     }
+    let import_notes = std::mem::take(&mut w.notes);
     let mut res = commit(root, w.changes(), dry_run, None).map_err(|e| {
         let culprit: Vec<String> = touched
             .iter()
@@ -1070,6 +1107,7 @@ pub fn apply_edits(root: &Root, ops: &[Op], dry_run: bool) -> Res<EditResult> {
             Err(_) => false,
         });
     }
+    res.imports_updated = import_notes;
     let files = res.files.clone();
     for (_, word) in &words {
         other_file_matches(root, &|f| files.iter().any(|x| x == f), word, &mut res.textual_matches);

@@ -35,7 +35,7 @@ Edit (all take `dry_run`; they refuse and leave the file untouched if the result
 - `apply_edits(edits, dry_run?)`: several edits, possibly across files, as one atomic batch. Each edit is `{op, ...args}` with `op` one of `replace_symbol`, `edit_in_symbol`, `insert`, `delete_symbol`, `rename`, `move_symbol`. Ops apply in order on in-memory text (names are re-resolved, so later ops see earlier results); every touched file is validated once at the end; then all files are written together. On any failure nothing is written and the error names the op/file. One combined diff is returned.
 - `delete_symbol(path, name)`: remove a declaration with its doc comment.
 - `rename(path, name, new_name)`: scope-aware in-file rename; other-file matches are reported, not changed.
-- `move_symbol(path, name, to_path?, after?)`: reorder within a file or move to another file.
+- `move_symbol(path, name, to_path?, after?, update_imports?)`: reorder within a file or move to another file. Moving to another file rewrites imports (default): TS `import`/`export … from` retargeted, merged and re-added in the source, the moved code's own imports copied; Rust `use` paths (grouped, `super::`, globs) rewritten, `pub(crate)` added if private. Changes are listed in `imports_updated`. Rust needs the destination declared with `mod`. Not handled: namespace imports, trait-method imports, other source items the moved code uses.
 - `extract_function(path, start_line, end_line, name)`: pull whole statements into a new function.
 
 History (nimt repositories only; elsewhere they return an error saying to use git):
@@ -50,14 +50,14 @@ History (nimt repositories only; elsewhere they return an error saying to use gi
 - Small change: `symbol`, then `edit_in_symbol` (add `occurrence` if the text repeats).
 - Refactor across call sites: one `apply_edits` call, so a refusal leaves everything untouched.
 - Change one function wholesale: `symbol`, then `replace_symbol` with `dry_run=true`, then again without.
-- Restructure: `move_symbol` (same or other file), `extract_function`, `rename`; then fix imports and other-file references by hand.
+- Restructure: `move_symbol` (same or other file), `extract_function`, `rename`; imports are updated by `move_symbol`; fix other-file references of a renamed name by hand.
 - Why did this change: `history(path, name)`, then `blame` for line-level detail; `changes` for what is uncommitted.
 
 ## Limits
 
 - TypeScript, TSX and Rust only.
 - Cross-file references are textual identifier matches, not resolved symbols.
-- `move_symbol` does not update imports or `use` statements; `rename` only renames inside the file.
+- `rename` only renames inside the file; `references` marks cross-file uses `exact` when they resolve through relative TS imports / Rust `use` paths (bare packages ignored).
 - History tools need a nimt repository and committed files; blame granularity is the statement.
 
 ## Running manually

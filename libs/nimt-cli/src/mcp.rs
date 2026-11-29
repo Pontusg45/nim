@@ -207,7 +207,8 @@ fn edit_tools() -> Vec<Value> {
                     "old": {"type": "string", "description": "edit_in_symbol"}, "new": {"type": "string", "description": "edit_in_symbol"}, "occurrence": {"type": "integer", "description": "edit_in_symbol"},
                     "text": {"type": "string", "description": "insert"}, "after": {"type": "string", "description": "insert / move_symbol"}, "before": {"type": "string", "description": "insert"},
                     "inside": {"type": "string", "description": "insert"}, "contains": {"type": "string", "description": "insert"}, "position": {"type": "string", "enum": ["start", "end"], "description": "insert"},
-                    "new_name": {"type": "string", "description": "rename"}, "to_path": {"type": "string", "description": "move_symbol"}},
+                    "new_name": {"type": "string", "description": "rename"}, "to_path": {"type": "string", "description": "move_symbol"},
+                    "update_imports": {"type": "boolean", "description": "move_symbol (default true)"}},
                     "required": ["op", "path"]}},
                 "dry_run": dry}, "required": ["edits"]}
         }),
@@ -235,8 +236,8 @@ fn edit_tools() -> Vec<Value> {
         }),
         json!({
             "name": "move_symbol",
-            "description": d("Move a declaration with its doc comment: within the file behind another declaration (`after`), or to `to_path` (after `after`, else appended; created if missing). In a nimt repo the move is recorded so the next commit keeps the declaration's history. Imports are not updated."),
-            "inputSchema": {"type": "object", "properties": {"path": path, "name": name, "to_path": {"type": "string", "description": "Destination file (same language)"}, "after": name, "dry_run": dry}, "required": ["path", "name"]}
+            "description": d("Move a declaration with its doc comment: within the file behind another declaration (`after`), or to `to_path` (after `after`, else appended; created if missing). In a nimt repo the move is recorded so the next commit keeps the declaration's history. Imports are updated (TS `import`/`export … from`, Rust `use` paths, copied imports of the moved code; listed in `imports_updated`) unless `update_imports` is false."),
+            "inputSchema": {"type": "object", "properties": {"path": path, "name": name, "to_path": {"type": "string", "description": "Destination file (same language)"}, "after": name, "update_imports": {"type": "boolean", "description": "Rewrite imports / use paths of importers, source and destination (default true)"}, "dry_run": dry}, "required": ["path", "name"]}
         }),
         json!({
             "name": "extract_function",
@@ -461,6 +462,7 @@ fn call_tool_inner(root: &Root, index: &mut SymbolIndex, name: &str, a: &Value) 
             get_str(a, "name")?,
             a.get("to_path").and_then(Value::as_str),
             a.get("after").and_then(Value::as_str),
+            a.get("update_imports").and_then(Value::as_bool).unwrap_or(true),
             dry_run(a),
         )),
         "extract_function" => {

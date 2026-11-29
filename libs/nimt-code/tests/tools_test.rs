@@ -138,7 +138,8 @@ fn references_exact_in_file_textual_elsewhere() {
     assert!(r.references.iter().any(|s| s.path == "src/cart.ts" && s.exact));
     let other: Vec<_> = r.references.iter().filter(|s| s.path == "src/use.ts").collect();
     assert_eq!(other.len(), 2);
-    assert!(other.iter().all(|s| !s.exact));
+    // use.ts really imports it from ./cart, so its uses resolve exactly.
+    assert!(other.iter().all(|s| s.exact));
     assert!(r.references.iter().all(|s| s.path != "notes.txt"));
     // Position form: scope-aware, so the shadowed parameter `total` stays local.
     let p = references(&root, "src/cart.ts", RefTarget::Pos(9, 19), 50).unwrap();

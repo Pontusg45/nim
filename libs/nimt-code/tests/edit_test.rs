@@ -138,25 +138,26 @@ fn rename_is_scope_aware_and_reports_other_files() {
 #[test]
 fn move_within_file_and_across_files_keeps_docs() {
     let (d, r) = proj(&[("a.rs", RS), ("b.rs", "fn other() {}\n"), ("a.ts", TS), ("b.ts", "export const z = 1;\n")]);
-    move_symbol(&r, "a.rs", "double", None, Some("S#6"), false).unwrap();
+    move_symbol(&r, "a.rs", "double", None, Some("S#6"), true, false).unwrap();
     let t = read(&d, "a.rs");
     assert!(t.starts_with("struct S;\n\n/// Doubles.\nfn double"), "{t}");
     // Across files: appended.
-    let res = move_symbol(&r, "a.rs", "double", Some("b.rs"), None, false).unwrap();
+    let res = move_symbol(&r, "a.rs", "double", Some("b.rs"), None, true, false).unwrap();
     assert!(!read(&d, "a.rs").contains("double(x"));
     assert_eq!(read(&d, "b.rs"), "fn other() {}\n\n/// Doubles.\nfn double(x: i32) -> i32 {\n    x * 2\n}\n");
     assert_eq!(res.path, "b.rs");
     assert_eq!(res.files, ["a.rs", "b.rs"]);
     // A method cannot become a top-level statement: refused, nothing written.
     let before = read(&d, "a.ts");
-    assert!(move_symbol(&r, "a.ts", "Cart.total", Some("b.ts"), Some("z"), false).unwrap_err().contains("refused"));
+    assert!(move_symbol(&r, "a.ts", "Cart.total", Some("b.ts"), Some("z"), true, false).unwrap_err().contains("refused"));
     assert_eq!(read(&d, "a.ts"), before);
-    move_symbol(&r, "a.ts", "add", Some("b.ts"), Some("z"), false).unwrap();
+    move_symbol(&r, "a.ts", "add", Some("b.ts"), Some("z"), true, false).unwrap();
     let b = read(&d, "b.ts");
     assert!(b.contains("export const z = 1;\n\n/** Adds. */\nexport function add(a: number, b: number): number {\n  return a + b;\n}\n"), "{b}");
     // New destination file.
-    move_symbol(&r, "a.ts", "Cart", Some("new.ts"), None, false).unwrap();
-    assert!(read(&d, "new.ts").starts_with("export class Cart {"));
+    move_symbol(&r, "a.ts", "Cart", Some("new.ts"), None, true, false).unwrap();
+    // `add` now lives in b.ts: the moved class gets the import it needs.
+    assert!(read(&d, "new.ts").starts_with("import { add } from \"./b\";\n\nexport class Cart {"), "{}", read(&d, "new.ts"));
 }
 
 #[test]
@@ -167,10 +168,10 @@ fn move_records_intent_in_nimt_repo() {
     let repo = nimt_store::Repo::init(d.path()).unwrap();
     repo.commit("init", "t").unwrap();
     let r = Root::detect(Some(d.path())).unwrap();
-    let res = move_symbol(&r, "a.rs", "double", Some("b.rs"), None, true).unwrap();
+    let res = move_symbol(&r, "a.rs", "double", Some("b.rs"), None, true, true).unwrap();
     assert_eq!(res.intent_recorded, None, "dry run records nothing");
     assert!(repo.intents().unwrap().is_empty());
-    let res = move_symbol(&r, "a.rs", "double", Some("b.rs"), None, false).unwrap();
+    let res = move_symbol(&r, "a.rs", "double", Some("b.rs"), None, true, false).unwrap();
     assert_eq!(res.intent_recorded, Some(true));
     let intents = repo.intents().unwrap();
     assert_eq!(intents.len(), 1);
@@ -179,7 +180,7 @@ fn move_records_intent_in_nimt_repo() {
     assert!(res.diff.contains("double"), "{}", res.diff);
     // Not in a repo: no intent field.
     let (_d2, r2) = proj(&[("a.rs", RS), ("b.rs", "")]);
-    assert_eq!(move_symbol(&r2, "a.rs", "double", Some("b.rs"), None, false).unwrap().intent_recorded, None);
+    assert_eq!(move_symbol(&r2, "a.rs", "double", Some("b.rs"), None, true, false).unwrap().intent_recorded, None);
 }
 
 #[test]
@@ -235,7 +236,7 @@ fn crlf_files_keep_crlf() {
     let (d, r) = proj(&[("c.rs", src), ("dst.rs", "fn z() {}\r\n")]);
     replace_symbol(&r, "c.rs", "a", "fn a() {\n    9;\n}", false).unwrap();
     insert(&r, "c.rs", "fn m() {\n    3;\n}", InsertAt::After("b".into()), false).unwrap();
-    move_symbol(&r, "c.rs", "m", Some("dst.rs"), None, false).unwrap();
+    move_symbol(&r, "c.rs", "m", Some("dst.rs"), None, true, false).unwrap();
     for f in ["c.rs", "dst.rs"] {
         let t = read(&d, f);
         assert_eq!(t.matches('\n').count(), t.matches("\r\n").count(), "{f}: {t:?}");
