@@ -38,6 +38,7 @@ fn mcp_session_initialize_list_call() {
     assert_eq!(init["id"], 1);
     assert_eq!(init["result"]["serverInfo"]["name"], "nimt");
     assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("replace_symbol"));
     assert!(rpc(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
 
     assert_eq!(rpc(json!({"jsonrpc":"2.0","id":2,"method":"ping"})).unwrap()["result"], json!({}));
@@ -168,4 +169,14 @@ fn mcp_protocol_version_responses_ignored_and_truncation_hint() {
     assert!(v["hint"].as_str().unwrap().contains("narrow"));
     let huge = rpc(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"outline","arguments":{"path":"many.ts","max_results":4000000000u64}}}));
     assert_eq!(huge["result"]["isError"], false);
+}
+
+#[test]
+fn mcp_check_prints_version_and_tool_count() {
+    let out = Command::new(env!("CARGO_BIN_EXE_nimt")).args(["mcp", "--check"]).output().unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["name"], "nimt");
+    assert_eq!(v["tools"], 14);
+    assert!(v["version"].is_string());
 }

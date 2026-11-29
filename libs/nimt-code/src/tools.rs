@@ -362,6 +362,56 @@ pub(crate) fn find_decls<'a>(p: &'a Parsed, name: &str) -> Vec<&'a Decl> {
     all.into_iter().filter(|d| d.qname.ends_with(&suffix)).collect()
 }
 
+/// Up to 5 qualified names resembling `query`: same last segment or suffix
+/// matches first, then fuzzy matches, then close spellings.
+pub(crate) fn similar_names(query: &str, names: Vec<&str>) -> Vec<String> {
+    let mut names: Vec<&str> = names;
+    names.sort_unstable();
+    names.dedup();
+    let q = query.rsplit('.').next().unwrap_or(query).to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |n: &str| {
+        if out.len() < 5 && !out.iter().any(|o| o == n) {
+            out.push(n.to_string());
+        }
+    };
+    for n in &names {
+        let last = n.rsplit('.').next().unwrap_or(n).to_lowercase();
+        if last == q || n.to_lowercase().ends_with(&query.to_lowercase()) {
+            add(n);
+        }
+    }
+    let owned: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    for i in crate::fuzzy::rank(query, &owned, 5) {
+        add(&owned[i]);
+    }
+    let mut close: Vec<(f32, &str)> = names
+        .iter()
+        .filter_map(|n| {
+            let last = n.rsplit('.').next().unwrap_or(n).to_lowercase();
+            let r = similar::TextDiff::from_chars(q.as_str(), last.as_str()).ratio();
+            (r >= 0.6).then_some((r, *n))
+        })
+        .collect();
+    close.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(b.1)));
+    for (_, n) in close {
+        add(n);
+    }
+    out
+}
+
+/// `no declaration named X; did you mean A, B?` for a name lookup in `p`.
+pub(crate) fn not_found(p: &Parsed, rel: &str, name: &str) -> String {
+    let mut all = Vec::new();
+    flatten(&p.decls, &mut all);
+    let sug = similar_names(name, all.iter().map(|d| d.qname.as_str()).collect());
+    if sug.is_empty() {
+        format!("{rel}: no declaration named {name}")
+    } else {
+        format!("{rel}: no declaration named {name}; did you mean {}?", sug.join(", "))
+    }
+}
+
 pub(crate) fn candidate(p: &Parsed, d: &Decl) -> Candidate {
     Candidate { name: d.qname.clone(), kind: d.kind.clone(), start_line: p.lines.line(d.start), end_line: end_line(p, d) }
 }
@@ -382,7 +432,7 @@ pub fn symbol(root: &Root, path: &str, name: &str, max_lines: usize) -> Res<Symb
         candidates: Vec::new(),
     };
     match hits.as_slice() {
-        [] => return Err(format!("{}: no declaration named {name}", res.path)),
+        [] => return Err(not_found(&p, &res.path, name)),
         [d] => {
             let c = candidate(&p, d);
             let lines: Vec<&str> = p.text[d.start..d.end].lines().collect();
@@ -413,6 +463,9 @@ pub struct SymbolHit {
 pub struct FindResult {
     pub results: Vec<SymbolHit>,
     pub truncated: bool,
+    /// Only when `results` is empty: similar declaration names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub did_you_mean: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -512,12 +565,18 @@ impl SymbolIndex {
         }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)).then_with(|| a.2.line.cmp(&b.2.line)));
         let truncated = scored.len() > max_results;
-        let results = scored
+        let results: Vec<SymbolHit> = scored
             .into_iter()
             .take(max_results)
             .map(|(_, path, e)| SymbolHit { name: e.qname.clone(), kind: e.kind.clone(), path: path.clone(), line: e.line })
             .collect();
-        FindResult { results, truncated }
+        let did_you_mean = if results.is_empty() {
+            let names: Vec<&str> = self.files.values().flat_map(|(_, es)| es.iter().map(|e| e.qname.as_str())).collect();
+            similar_names(query, names)
+        } else {
+            Vec::new()
+        };
+        FindResult { results, truncated, did_you_mean }
     }
 }
 

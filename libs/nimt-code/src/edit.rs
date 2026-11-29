@@ -10,15 +10,19 @@
 //! span: its doc comments and attributes (and an `export` wrapper) are part
 //! of it, so `new_text` must contain them if they should survive.
 
+use std::collections::HashMap;
+use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 
 use nimt_core::Language;
+use nimt_diff::anchor::NodeId;
+use nimt_store::fmt::{label_of, write_edit};
 use nimt_store::{Intent, Locate};
 use serde::Serialize;
 
 use crate::commands::rename_at;
-use crate::tools::{find_decls, flatten, load, parse_file, site, word_matches, Decl, Lines, Parsed, RefSite, Root};
+use crate::tools::{find_decls, flatten, load, not_found, parse_file, site, word_matches, Decl, Lines, Parsed, RefSite, Root};
 
 type Res<T> = Result<T, String>;
 
@@ -36,7 +40,7 @@ pub struct EditResult {
     pub start_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_line: Option<usize>,
-    /// "structural" (nimt repo, vs HEAD) or "line" (unified diff of this edit).
+    /// "structural" (nimt repo; this edit only) or "line" (unified diff of this edit).
     pub diff_kind: String,
     pub diff: String,
     pub files: Vec<String>,
@@ -302,14 +306,40 @@ fn cap(s: String) -> String {
     out
 }
 
-fn structural_diff(root: &Root, rels: &[String]) -> Option<String> {
-    let repo = nimt_store::Repo::open(root.dir()).ok()?;
-    let head = repo.head().ok()??;
-    let paths: Vec<String> = rels.iter().filter_map(|r| repo.rel_path(&root.dir().join(r)).ok()).collect();
-    let diffs = repo.diff_paths(&head, None, &paths).ok()?;
+/// Structural diff of this edit only: the file text before vs after, matched
+/// with the same anchor machinery as commits. Only inside a nimt repository;
+/// None when any file is new, does not parse, or has no structural edits.
+fn structural_diff(root: &Root, changes: &[&FileChange]) -> Option<String> {
+    nimt_store::Repo::open(root.dir()).ok()?;
     let mut buf = Vec::new();
-    for fd in &diffs {
-        nimt_store::fmt::write_file_diff(&mut buf, fd).ok()?;
+    for c in changes {
+        let old = parse_file(c.old.clone()?, c.lang)?;
+        let new = parse_file(c.new.clone(), c.lang)?;
+        // Ids spread over the high bits so the short tags stay distinct.
+        let old_ids: Vec<NodeId> = (1..=old.tree.anchors.len() as u64).map(|i| NodeId(i << 32)).collect();
+        let mut next = old_ids.len() as u64;
+        let m = nimt_diff::anchor::match_trees(&old.tree, &new.tree);
+        let new_ids = nimt_diff::anchor::assign_ids(&old_ids, &m, || {
+            next += 1;
+            NodeId(next << 32)
+        });
+        let edits = nimt_diff::anchor::edits(&old.tree, &old_ids, &new.tree, &new_ids);
+        if edits.is_empty() {
+            return None;
+        }
+        let mut labels: HashMap<NodeId, (String, Option<String>)> = HashMap::new();
+        for (a, id) in new.tree.anchors.iter().zip(&new_ids) {
+            labels.insert(*id, (a.kind.clone(), a.name.clone()));
+        }
+        for (a, id) in old.tree.anchors.iter().zip(&old_ids) {
+            labels.entry(*id).or_insert((a.kind.clone(), a.name.clone()));
+        }
+        let label = |id: NodeId| label_of(labels.get(&id).map(|(k, n)| (k.as_str(), n.as_deref())));
+        let kind = |id: NodeId| labels.get(&id).map(|(k, _)| k.clone());
+        writeln!(buf, "M {}", c.rel).ok()?;
+        for e in &edits {
+            write_edit(&mut buf, e, &label, &kind).ok()?;
+        }
     }
     let s = String::from_utf8(buf).ok()?;
     (!s.trim().is_empty()).then_some(s)
@@ -434,8 +464,7 @@ fn commit(root: &Root, changes: Vec<FileChange>, dry_run: bool, focus: Option<(&
         let items: Vec<_> = changed.iter().map(|c| (root.dir().join(&c.rel), if c.crlf { to_crlf(&c.new) } else { c.new.clone() })).collect();
         write_all(&items)?;
     }
-    let rels: Vec<String> = changed.iter().map(|c| c.rel.clone()).collect();
-    let structural = (!dry_run).then(|| structural_diff(root, &rels)).flatten();
+    let structural = structural_diff(root, &changed);
     let (diff_kind, diff) = match structural {
         Some(s) => ("structural", s),
         None => ("line", changed.iter().map(|c| line_diff(c)).collect::<Vec<_>>().join("")),
@@ -479,7 +508,7 @@ fn unique<'a>(p: &'a Parsed, rel: &str, name: &str) -> Res<&'a Decl> {
         hits.retain(|d| p.lines.line(d.start) == l);
     }
     match hits.as_slice() {
-        [] => Err(format!("{rel}: no declaration named {name}")),
+        [] => Err(not_found(p, rel, name)),
         [d] => Ok(*d),
         many => Err(format!(
             "{rel}: `{name}` is ambiguous: {}; use a more specific dotted name or `{name}#LINE`",

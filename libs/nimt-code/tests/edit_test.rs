@@ -246,3 +246,27 @@ fn crlf_files_keep_crlf() {
     replace_symbol(&r, "l.rs", "a", "fn a() {\n    1;\n}", false).unwrap();
     assert!(!read(&d, "l.rs").contains('\r'));
 }
+
+#[test]
+fn unknown_name_suggests_close_names() {
+    let (_d, r) = proj(&[("a.ts", TS)]);
+    let e = replace_symbol(&r, "a.ts", "tota", "x", true).unwrap_err();
+    assert!(e.contains("no declaration named tota; did you mean") && e.contains("Cart.total"), "{e}");
+    let e = delete_symbol(&r, "a.ts", "zzzzqq", true).unwrap_err();
+    assert_eq!(e, "a.ts: no declaration named zzzzqq");
+}
+
+#[test]
+fn diff_covers_only_this_edit_in_nimt_repo() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("a.rs"), RS).unwrap();
+    let repo = nimt_store::Repo::init(d.path()).unwrap();
+    repo.commit("init", "t").unwrap();
+    let r = Root::detect(Some(d.path())).unwrap();
+    let first = replace_symbol(&r, "a.rs", "double", "fn double(x: i32) -> i32 {\n    x * 3\n}", false).unwrap();
+    assert_eq!(first.diff_kind, "structural", "{}", first.diff);
+    let second = replace_symbol(&r, "a.rs", "S.run", "fn run(&self) -> i32 {\n    double(5)\n}", false).unwrap();
+    assert_eq!(second.diff_kind, "structural", "{}", second.diff);
+    assert!(second.diff.contains("\"2\" → \"5\""), "{}", second.diff);
+    assert_eq!(second.diff.lines().count(), 2, "earlier edit leaked: {}", second.diff);
+}

@@ -8,11 +8,14 @@
 cargo install --path libs/nimt-cli     # installs the `nimt` binary
 ```
 
-The repo-root `.mcp.json` registers the server for this project (`nimt mcp`), so `nimt` must be on `PATH`. To register it for every project instead:
+This repo's `.mcp.json` runs `scripts/nimt-mcp`, which starts the server from this checkout's own build (`cargo run -q --release -p nimt-cli -- mcp`; the first start after a code change compiles, with build output on stderr only), so a stale installed `nimt` cannot break it. In other projects, install `nimt` and register it:
 
 ```bash
-claude mcp add --scope user nimt -- nimt mcp
+claude mcp add --scope user nimt -- nimt mcp     # every project
+# or a project-level .mcp.json: {"mcpServers": {"nimt": {"command": "nimt", "args": ["mcp"]}}}
 ```
+
+Troubleshooting: `nimt mcp --check` prints `{"name","version","tools"}` as JSON and exits 0; an installed binary that predates `nimt mcp` fails here (reinstall with the `cargo install` line above).
 
 ## Tools
 

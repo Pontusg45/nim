@@ -169,3 +169,16 @@ fn index_warms_in_background_and_skips_huge_files() {
     assert_eq!(idx.find("helper", 5).results[0].name, "helper");
     assert!(idx.find("hugeOne", 5).results.is_empty());
 }
+
+#[test]
+fn did_you_mean_for_symbol_and_find_symbol() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("a.ts"), TS).unwrap();
+    let root = Root::exact(d.path()).unwrap();
+    let e = symbol(&root, "a.ts", "chekout", 10).unwrap_err();
+    assert!(e.contains("no declaration named chekout; did you mean") && e.contains("Cart.checkout"), "{e}");
+    let found = find_symbol(&root, "zqxw", 10);
+    assert!(found.results.is_empty());
+    let found = find_symbol(&root, "chekcout", 10);
+    assert!(found.results.is_empty() && found.did_you_mean.contains(&"Cart.checkout".to_string()), "{:?}", found.did_you_mean);
+}

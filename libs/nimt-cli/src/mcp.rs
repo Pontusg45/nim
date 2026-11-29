@@ -23,6 +23,12 @@ pub fn mcp_command() -> Command {
     Command::new("mcp")
         .about("Run the nimt code-intelligence MCP server on stdio (newline-delimited JSON-RPC)")
         .arg(Arg::new("root").long("root").help("Project root (default: nimt repo root or working directory)"))
+        .arg(
+            Arg::new("check")
+                .long("check")
+                .action(clap::ArgAction::SetTrue)
+                .help("Print the version and tool count as JSON and exit (troubleshooting)"),
+        )
 }
 
 pub fn code_command() -> Command {
@@ -442,7 +448,7 @@ fn handle(root: &Root, index: &mut SymbolIndex, msg: &Value) -> Option<Value> {
                 "protocolVersion": SUPPORTED.iter().copied().find(|v| *v == asked).unwrap_or(PROTOCOL),
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "nimt", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Declaration-level code navigation for TypeScript, TSX and Rust. Prefer outline/symbol/find_symbol/context/references over reading whole files."
+                "instructions": INSTRUCTIONS
             }))
         }
         "ping" => reply(json!({})),
@@ -464,7 +470,18 @@ fn handle(root: &Root, index: &mut SymbolIndex, msg: &Value) -> Option<Value> {
     }
 }
 
+const INSTRUCTIONS: &str = "nimt: declaration-level tools for TypeScript, TSX and Rust. \
+1. Use outline (skeleton=true) and symbol to read code instead of whole files; find_symbol when you only know part of a name; context/references for stack traces and call sites. \
+2. Change code with replace_symbol/insert/delete_symbol/rename/move_symbol/extract_function rather than rewriting files; they refuse edits that would not parse. Use dry_run=true to preview. \
+3. Names are dotted (Cart.checkout); on a miss the error lists close names; name#LINE disambiguates. \
+4. In a nimt repository, history/blame explain why code changed and changes lists uncommitted declaration-level edits.";
+
 pub fn run_mcp(m: &ArgMatches) -> Result<()> {
+    if m.get_flag("check") {
+        let n = tool_list().as_array().map_or(0, |a| a.len());
+        println!("{}", json!({"name": "nimt", "version": env!("CARGO_PKG_VERSION"), "tools": n}));
+        return Ok(());
+    }
     let root = root_arg(m)?;
     let mut index = SymbolIndex::new(root.clone());
     eprintln!("nimt mcp: serving {}", root.dir().display());

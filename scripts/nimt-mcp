@@ -1,0 +1,9 @@
+#!/bin/sh
+# Start the nimt MCP server from this checkout's own build (always matches the
+# code; the first start after a change compiles). `cargo run -q` prints build
+# output on stderr only, so stdout carries just the JSON-RPC protocol.
+# Serves the directory it was started in unless arguments (e.g. --root) say otherwise.
+start="$PWD"
+cd "$(dirname "$0")/.." || exit 1
+[ "$#" -eq 0 ] && set -- --root "$start"
+exec cargo run -q --release -p nimt-cli -- mcp "$@"
