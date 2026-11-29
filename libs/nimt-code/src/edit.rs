@@ -221,7 +221,13 @@ fn ins_before_span(p: &Parsed, s: Range<usize>, d: Option<&Decl>, b: &Block) -> 
 }
 
 fn ins_inside(p: &Parsed, d: &Decl, lang: Language, b: &Block, at_end: bool) -> Res<Inserted> {
-    let (bs, be) = d.body.ok_or_else(|| format!("{} has no body to insert into", d.qname))?;
+    let (bs, be) = d.body.ok_or_else(|| {
+        if matches!(d.kind.as_str(), "lexical_declaration" | "variable_declaration") {
+            format!("{} has no block body to insert into (an expression-bodied arrow function or a plain value); use replace_symbol or edit_in_symbol", d.qname)
+        } else {
+            format!("{} has no body to insert into", d.qname)
+        }
+    })?;
     let t = &p.text;
     if !t[bs..be].starts_with('{') || !t[bs..be].ends_with('}') {
         return Err(format!("{}: body is not brace-delimited", d.qname));
@@ -315,43 +321,102 @@ fn cap(s: String) -> String {
     out
 }
 
-/// Structural diff of this edit only: the file text before vs after, matched
-/// with the same anchor machinery as commits. Only inside a nimt repository;
-/// None when any file is new, does not parse, or has no structural edits.
-fn structural_diff(root: &Root, changes: &[&FileChange]) -> Option<String> {
-    nimt_store::Repo::open(root.dir()).ok()?;
-    let mut buf = Vec::new();
-    for c in changes {
-        let old = parse_file(c.old.clone()?, c.lang)?;
-        let new = parse_file(c.new.clone(), c.lang)?;
-        // Ids spread over the high bits so the short tags stay distinct.
-        let old_ids: Vec<NodeId> = (1..=old.tree.anchors.len() as u64).map(|i| NodeId(i << 32)).collect();
-        let mut next = old_ids.len() as u64;
-        let m = nimt_diff::anchor::match_trees(&old.tree, &new.tree);
-        let new_ids = nimt_diff::anchor::assign_ids(&old_ids, &m, || {
-            next += 1;
-            NodeId(next << 32)
-        });
-        let edits = nimt_diff::anchor::edits(&old.tree, &old_ids, &new.tree, &new_ids);
-        if edits.is_empty() {
-            return None;
+/// Structural diff of this edit: the file texts before vs after, matched with
+/// the same change-wide matcher as commits (so a declaration moved between the
+/// files shows as a move). Only inside a nimt repository. Files that are new,
+/// do not parse or have no structural edits fall back to a line diff, per file.
+/// Returns the diff kind ("structural", "mixed", "line") and the text.
+fn structural_diff(root: &Root, changes: &[&FileChange]) -> (&'static str, String) {
+    let line_all = || ("line", changes.iter().map(|c| line_diff(c)).collect::<Vec<_>>().join(""));
+    if nimt_store::Repo::open(root.dir()).is_err() {
+        return line_all();
+    }
+    let parsed: Vec<(Option<Parsed>, Option<Parsed>)> = changes
+        .iter()
+        .map(|c| match parse_file(c.new.clone(), c.lang) {
+            Some(n) => (c.old.clone().and_then(|o| parse_file(o, c.lang)), Some(n)),
+            None => (None, None),
+        })
+        .collect();
+    // Ids spread over the high bits so the short tags stay distinct.
+    let mut next = 0u64;
+    let old_ids: Vec<Vec<NodeId>> = parsed
+        .iter()
+        .map(|(o, _)| {
+            o.as_ref()
+                .map(|o| {
+                    (0..o.tree.anchors.len())
+                        .map(|_| {
+                            next += 1;
+                            NodeId(next << 32)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let trees: Vec<_> = parsed.iter().map(|(o, n)| (o.as_ref().map(|p| &p.tree), n.as_ref().map(|p| &p.tree))).collect();
+    let cm = nimt_diff::anchor::match_change(&trees);
+    let refs: Vec<&[NodeId]> = old_ids.iter().map(|v| v.as_slice()).collect();
+    let new_ids = nimt_diff::anchor::assign_change_ids(&refs, &cm, || {
+        next += 1;
+        NodeId(next << 32)
+    });
+    let files: Vec<(&str, nimt_store::edits::Side, nimt_store::edits::Side)> = changes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let o = parsed[i].0.as_ref().map(|p| (&p.tree, old_ids[i].as_slice()));
+            let n = parsed[i].1.as_ref().map(|p| (&p.tree, new_ids[i].as_slice()));
+            (c.rel.as_str(), o, n)
+        })
+        .collect();
+    let all_edits = nimt_store::edits::change_edits(&files, false);
+    let mut labels: HashMap<NodeId, (String, Option<String>)> = HashMap::new();
+    for (i, (o, n)) in parsed.iter().enumerate() {
+        if let Some(n) = n {
+            for (a, id) in n.tree.anchors.iter().zip(&new_ids[i]) {
+                labels.insert(*id, (a.kind.clone(), a.name.clone()));
+            }
         }
-        let mut labels: HashMap<NodeId, (String, Option<String>)> = HashMap::new();
-        for (a, id) in new.tree.anchors.iter().zip(&new_ids) {
-            labels.insert(*id, (a.kind.clone(), a.name.clone()));
-        }
-        for (a, id) in old.tree.anchors.iter().zip(&old_ids) {
-            labels.entry(*id).or_insert((a.kind.clone(), a.name.clone()));
-        }
-        let label = |id: NodeId| label_of(labels.get(&id).map(|(k, n)| (k.as_str(), n.as_deref())));
-        let kind = |id: NodeId| labels.get(&id).map(|(k, _)| k.clone());
-        writeln!(buf, "M {}", c.rel).ok()?;
-        for e in &edits {
-            write_edit(&mut buf, e, &label, &kind).ok()?;
+        if let Some(o) = o {
+            for (a, id) in o.tree.anchors.iter().zip(&old_ids[i]) {
+                labels.entry(*id).or_insert((a.kind.clone(), a.name.clone()));
+            }
         }
     }
-    let s = String::from_utf8(buf).ok()?;
-    (!s.trim().is_empty()).then_some(s)
+    let label = |id: NodeId| label_of(labels.get(&id).map(|(k, n)| (k.as_str(), n.as_deref())));
+    let kind = |id: NodeId| labels.get(&id).map(|(k, _)| k.clone());
+    let (mut out, mut structural, mut lined) = (String::new(), 0, 0);
+    for (i, c) in changes.iter().enumerate() {
+        let edits = &all_edits[i];
+        let is_new = c.old.is_none();
+        let can = parsed[i].1.is_some() && (is_new || parsed[i].0.is_some());
+        let shown: Vec<&nimt_diff::anchor::Edit> =
+            edits.iter().filter(|e| !is_new || matches!(e, nimt_diff::anchor::Edit::Move { .. })).collect();
+        if !can || shown.is_empty() {
+            out.push_str(&line_diff(c));
+            lined += 1;
+            continue;
+        }
+        let mut buf = Vec::new();
+        let _ = writeln!(buf, "{} {}", if is_new { "A" } else { "M" }, c.rel);
+        for e in shown {
+            let _ = write_edit(&mut buf, e, &label, &kind);
+        }
+        out.push_str(&String::from_utf8_lossy(&buf));
+        if is_new {
+            // Only the moves are structural; show the file's content too.
+            out.push_str(&line_diff(c));
+        }
+        structural += 1;
+    }
+    let kind = match (structural, lined) {
+        (0, _) => "line",
+        (_, 0) => "structural",
+        _ => "mixed",
+    };
+    (kind, out)
 }
 
 fn tmp_path(abs: &Path) -> std::path::PathBuf {
@@ -473,11 +538,7 @@ fn commit(root: &Root, changes: Vec<FileChange>, dry_run: bool, focus: Option<(&
         let items: Vec<_> = changed.iter().map(|c| (root.dir().join(&c.rel), if c.crlf { to_crlf(&c.new) } else { c.new.clone() })).collect();
         write_all(&items)?;
     }
-    let structural = structural_diff(root, &changed);
-    let (diff_kind, diff) = match structural {
-        Some(s) => ("structural", s),
-        None => ("line", changed.iter().map(|c| line_diff(c)).collect::<Vec<_>>().join("")),
-    };
+    let (diff_kind, diff) = structural_diff(root, &changed);
     let (path, lines) = match focus {
         Some((f, r)) => {
             let c = changes.iter().find(|c| c.rel == f).unwrap();
@@ -555,6 +616,8 @@ struct Work {
     files: Vec<FileState>,
     /// What import rewriting did (move_symbol).
     notes: Vec<String>,
+    /// Anchoring remarks of statement selectors (blank / comment lines).
+    stmt_notes: Vec<String>,
 }
 
 impl Work {
@@ -671,8 +734,11 @@ enum Sel<'a> {
 
 /// Span of the statement selected inside `d` (the innermost anchor around the
 /// line, or around the first occurrence of the text, within the body).
-fn stmt_span(p: &Parsed, rel: &str, d: &Decl, sel: &Sel) -> Res<Range<usize>> {
+fn stmt_span(p: &Parsed, rel: &str, d: &Decl, sel: &Sel) -> Res<(Range<usize>, Option<String>)> {
     let (bs, be) = d.body.ok_or_else(|| format!("{rel}: {} has no body to find statements in", d.qname))?;
+    let a = &p.tree.anchors;
+    let is_comment = |i: usize| a[i].kind.contains("comment");
+    let mut note = None;
     let off = match sel {
         Sel::Line(l) => {
             let l = *l;
@@ -681,9 +747,35 @@ fn stmt_span(p: &Parsed, rel: &str, d: &Decl, sel: &Sel) -> Res<Range<usize>> {
             }
             let ls = p.lines.starts[l - 1];
             let le = p.lines.starts.get(l).copied().unwrap_or(p.text.len());
-            let off = ls + p.text[ls..le].len() - p.text[ls..le].trim_start().len();
+            let content_end = ls + p.text[ls..le].trim_end_matches(['\n', '\r']).len();
+            let line = &p.text[ls..content_end];
+            let off = ls + line.len() - line.trim_start().len();
             if off < bs || off >= be {
                 return Err(format!("{rel}: line {l} is not inside the body of {} (lines {}-{})", d.qname, p.lines.line(bs), p.lines.line(be.saturating_sub(1))));
+            }
+            // Blank or comment-only line: the nearest statement at the same depth.
+            let inside = |i: usize| a[i].span.0 as usize >= bs + 1 && a[i].span.1 as usize <= be;
+            let blank = line.trim().is_empty();
+            let at_comment = (0..a.len()).any(|i| inside(i) && is_comment(i) && a[i].span.0 as usize <= off && off < a[i].span.1 as usize);
+            if blank || at_comment {
+                // Innermost non-comment anchor enclosing the line (None: the body itself).
+                let encl = (0..a.len())
+                    .filter(|&i| inside(i) && !is_comment(i) && a[i].span.0 as usize <= ls && content_end <= a[i].span.1 as usize)
+                    .min_by_key(|&i| a[i].span.1 - a[i].span.0);
+                let sibs: Vec<usize> = match encl {
+                    Some(e) => a[e].children.iter().copied().filter(|&c| !is_comment(c)).collect(),
+                    None => (0..a.len()).filter(|&i| inside(i) && !is_comment(i) && a[i].parent.is_none_or(|pp| !inside(pp))).collect(),
+                };
+                let next = sibs.iter().copied().filter(|&c| a[c].span.0 as usize >= content_end).min_by_key(|&c| a[c].span.0);
+                let prev = sibs.iter().copied().filter(|&c| a[c].span.1 as usize <= ls).max_by_key(|&c| a[c].span.1);
+                let (pick, which) = match (next, prev) {
+                    (Some(n), _) => (n, "next"),
+                    (None, Some(pv)) => (pv, "previous"),
+                    _ => return Err(format!("{rel}: line {l} is blank or a comment and {} has no statement at that depth", d.qname)),
+                };
+                let sp = a[pick].span.0 as usize..a[pick].span.1 as usize;
+                note = Some(format!("line {l} is {}: anchored on the {which} statement (line {})", if blank { "blank" } else { "a comment" }, p.lines.line(sp.start)));
+                return Ok((sp, note));
             }
             off
         }
@@ -695,14 +787,13 @@ fn stmt_span(p: &Parsed, rel: &str, d: &Decl, sel: &Sel) -> Res<Range<usize>> {
             bs + 1 + p.text[bs + 1..be].find(t.as_str()).ok_or_else(|| format!("{rel}: no statement in {} contains `{t}`", d.qname))?
         }
     };
-    let a = &p.tree.anchors;
     (0..a.len())
         .filter(|&i| {
             let (s, e) = (a[i].span.0 as usize, a[i].span.1 as usize);
-            s >= bs + 1 && e <= be && s <= off && off < e
+            s >= bs + 1 && e <= be && s <= off && off < e && !is_comment(i)
         })
         .min_by_key(|&i| a[i].span.1 - a[i].span.0)
-        .map(|i| a[i].span.0 as usize..a[i].span.1 as usize)
+        .map(|i| (a[i].span.0 as usize..a[i].span.1 as usize, note.take()))
         .ok_or_else(|| format!("{rel}: no statement found at that position in {}", d.qname))
 }
 
@@ -719,7 +810,12 @@ fn op_insert(w: &mut Work, root: &Root, path: &str, text: &str, at: &InsertAt) -
     let lang = lang_of(&rel);
     let text = to_lf(text);
     let b = Block::Raw(&text);
-    let stmt = |name: &str, sel: Sel| -> Res<Range<usize>> { stmt_span(&p, &rel, unique(&p, &rel, name)?, &sel) };
+    let stmt_notes = std::cell::RefCell::new(Vec::<String>::new());
+    let stmt = |name: &str, sel: Sel| -> Res<Range<usize>> {
+        let (r, n) = stmt_span(&p, &rel, unique(&p, &rel, name)?, &sel)?;
+        stmt_notes.borrow_mut().extend(n);
+        Ok(r)
+    };
     let (new, r) = match at {
         InsertAt::After(n) | InsertAt::Before(n) if split_line_sel(n).1.is_some() => {
             let (name, line) = split_line_sel(n);
@@ -738,6 +834,7 @@ fn op_insert(w: &mut Work, root: &Root, path: &str, text: &str, at: &InsertAt) -
         InsertAt::BeforeText(n, t) => ins_before_span(&p, stmt(n, Sel::Contains(t))?, None, &b),
         InsertAt::Inside(n, end) => ins_inside(&p, unique(&p, &rel, n)?, lang, &b, *end).map_err(|e| format!("{rel}: {e}"))?,
     };
+    w.stmt_notes.extend(stmt_notes.into_inner());
     w.set(&rel, new);
     Ok((rel, r))
 }
@@ -856,7 +953,10 @@ pub enum InsertAt {
 pub fn insert(root: &Root, path: &str, text: &str, at: InsertAt, dry_run: bool) -> Res<EditResult> {
     let mut w = Work::default();
     let f = op_insert(&mut w, root, path, text, &at)?;
-    finish(root, w, dry_run, Some(f))
+    let notes = std::mem::take(&mut w.stmt_notes);
+    let mut res = finish(root, w, dry_run, Some(f))?;
+    res.note = (!notes.is_empty()).then(|| notes.join("; "));
+    Ok(res)
 }
 
 /// Delete a declaration with its doc comments, whole lines like the editor.
@@ -968,7 +1068,7 @@ fn op_move(w: &mut Work, root: &Root, path: &str, name: &str, to_path: Option<&s
         };
         let (mut removed, mut new, mut r) = (removed, new, r);
         if update_imports && d.qname == d.name {
-            let mv = crate::imports::Move { src: &rel, dst: &to_rel, name: &d.name, kind: &d.kind, moved: &p.text[d.start..d.end], src_orig: &p.text };
+            let mv = crate::imports::Move { src: &rel, dst: &to_rel, name: &d.name, kind: &d.kind, moved: &p.text[d.start..d.end], src_orig: &p.text, moved_range: d.start..d.end };
             let cur = |f: &str| w.text_of(root, f);
             let rw = crate::imports::rewrite_move(root, &cur, &mv, removed, new)?;
             w.notes.extend(rw.notes);
@@ -1086,6 +1186,7 @@ pub fn apply_edits(root: &Root, ops: &[Op], dry_run: bool) -> Res<EditResult> {
         }
     }
     let import_notes = std::mem::take(&mut w.notes);
+    let stmt_notes = std::mem::take(&mut w.stmt_notes);
     let mut res = commit(root, w.changes(), dry_run, None).map_err(|e| {
         let culprit: Vec<String> = touched
             .iter()
@@ -1116,6 +1217,10 @@ pub fn apply_edits(root: &Root, ops: &[Op], dry_run: bool) -> Res<EditResult> {
     if !res.textual_matches.is_empty() {
         note.push_str("; ");
         note.push_str(OTHER_FILES_NOTE);
+    }
+    for n in stmt_notes {
+        note.push_str("; ");
+        note.push_str(&n);
     }
     res.note = Some(note);
     Ok(res)

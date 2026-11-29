@@ -8,7 +8,7 @@
 cargo install --path libs/nimt-cli     # installs the `nimt` binary
 ```
 
-This repo's `.mcp.json` runs `scripts/nimt-mcp`, which starts the server from this checkout's own build (`cargo run -q --release -p nimt-cli -- mcp`; the first start after a code change compiles, with build output on stderr only), so a stale installed `nimt` cannot break it. In other projects, install `nimt` and register it:
+This repo's `.mcp.json` runs `scripts/nimt-mcp`, which starts the server from this checkout's own release build (`target/release/nimt`, used directly when newer than every `libs/*/src` file and `Cargo.lock`; otherwise it first runs `cargo build -q --release -p nimt-cli`, output on stderr only). The first start after a fresh clone or a code change therefore compiles, which takes a few minutes; later starts are instant. cargo is found via `$CARGO`, `~/.cargo/bin/cargo`, then `PATH`; the repo root comes from the script's own location, and the server discovers the project root from its cwd unless `--root` is given. So a stale installed `nimt` cannot break it. In other projects, install `nimt` and register it:
 
 ```bash
 claude mcp add --scope user nimt -- nimt mcp     # every project

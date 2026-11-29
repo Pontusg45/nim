@@ -15,7 +15,7 @@ use std::rc::Rc;
 use nimt_core::Language;
 use tree_sitter::{Node, Parser};
 
-use crate::scope::rename_sites;
+use crate::scope::{external_refs, rename_sites};
 use crate::tools::{find_decls, is_ident, parse_file, word_matches, Root};
 
 type Res<T> = Result<T, String>;
@@ -932,6 +932,40 @@ fn js_requires(text: &str, lang: Language) -> Vec<Require> {
     out
 }
 
+/// `ns.word` member accesses: (start of `ns`, end of `word`).
+fn ns_word_sites(text: &str, ns: &str, word: &str) -> Vec<(usize, usize)> {
+    word_matches(text, ns)
+        .into_iter()
+        .filter_map(|o| {
+            let after = &text[o + ns.len()..];
+            let rest = after.strip_prefix('.')?.strip_prefix(word)?;
+            (!rest.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$')).then_some((o, o + ns.len() + 1 + word.len()))
+        })
+        .collect()
+}
+
+/// Dynamic `import("<spec>")` calls: (specifier, offset).
+fn dyn_imports(text: &str, lang: Language) -> Vec<(String, usize)> {
+    let Some(tree) = parse(text, lang) else { return vec![] };
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+        if n.kind() != "call_expression" || !n.child_by_field_name("function").is_some_and(|f| f.kind() == "import") {
+            continue;
+        }
+        let Some(args) = n.child_by_field_name("arguments") else { continue };
+        let mut q = args.walk();
+        let first = args.named_children(&mut q).next();
+        if let Some(lit) = first.filter(|l| l.kind() == "string") {
+            let t = txt(text, lit);
+            out.push((t.get(1..t.len().saturating_sub(1)).unwrap_or("").to_string(), n.start_byte()));
+        }
+    }
+    out
+}
+
 fn ts_exact(files: &Files, def_rel: &str, name: &str) -> HashMap<String, Vec<usize>> {
     let mut texts: Vec<(String, String, Language, Vec<TsImport>)> = Vec::new();
     for f in files.root.source_files() {
@@ -949,6 +983,8 @@ fn ts_exact(files: &Files, def_rel: &str, name: &str) -> HashMap<String, Vec<usi
             set.insert((def_rel.to_string(), "default".into()));
         }
     }
+    // `export * as NS from "./m"`: (file, NS) -> m.
+    let mut nsmap: HashMap<(String, String), String> = HashMap::new();
     let resolved: Vec<Vec<Option<String>>> = texts.iter().map(|(f, _, _, imps)| imps.iter().map(|i| resolve_ts(files, f, &i.spec)).collect()).collect();
     loop {
         let before = set.len();
@@ -956,6 +992,14 @@ fn ts_exact(files: &Files, def_rel: &str, name: &str) -> HashMap<String, Vec<usi
             for (ii, imp) in imps.iter().enumerate() {
                 let Some(g) = &resolved[fi][ii] else { continue };
                 if imp.is_export {
+                    if let Some((nsn, _)) = &imp.ns {
+                        nsmap.insert((f.clone(), nsn.clone()), g.clone());
+                    }
+                    for n in &imp.named {
+                        if let Some(t) = nsmap.get(&(g.clone(), n.imported.clone())).cloned() {
+                            nsmap.insert((f.clone(), n.local.clone()), t);
+                        }
+                    }
                     if imp.star {
                         let add: Vec<String> = set.iter().filter(|(gf, n)| gf == g && n != "default").map(|(_, n)| n.clone()).collect();
                         for n in add {
@@ -991,6 +1035,11 @@ fn ts_exact(files: &Files, def_rel: &str, name: &str) -> HashMap<String, Vec<usi
             for n in imp.named.iter().filter(|n| set.contains(&(g.clone(), n.imported.clone()))) {
                 sites.push(n.name_range.start);
                 sites.extend(binding_sites(text, *lang, &n.local, n.local_range.start));
+            }
+            for n in &imp.named {
+                if let Some(t) = nsmap.get(&(g.clone(), n.imported.clone())) {
+                    ns_member_sites(text, &n.local, &set, t, &mut sites);
+                }
             }
             if let Some((d, r)) = &imp.default {
                 if set.contains(&(g.clone(), "default".into())) {
@@ -1090,6 +1139,8 @@ pub(crate) struct Move<'a> {
     /// The declaration's text as it was in the source (docs, `export` included).
     pub moved: &'a str,
     pub src_orig: &'a str,
+    /// Where `moved` sits in `src_orig`.
+    pub moved_range: Range<usize>,
 }
 
 pub(crate) struct Rewrite {
@@ -1165,6 +1216,64 @@ fn rewrite_ts(files: &Files, cur: &dyn Fn(&str) -> Option<String>, mv: &Move, la
             };
             importers = true;
         }
+        // `import * as ns from "<src>"` users: `ns.word`.
+        let mut done: Vec<String> = Vec::new();
+        loop {
+            let imps = ts_imports(&text, fl);
+            let Some((imp, ns)) = imps.iter().find_map(|i| {
+                let ns = i.ns.as_ref()?.0.clone();
+                (!i.is_export && !done.contains(&ns) && resolve_ts(files, &f, &i.spec).as_deref() == Some(src_f)).then(|| (i.clone(), ns))
+            }) else { break };
+            done.push(ns.clone());
+            let sites = ns_word_sites(&text, &ns, word);
+            if sites.is_empty() {
+                continue;
+            }
+            let lines: Vec<String> = sites.iter().map(|(s, _)| (text[..*s].matches('\n').count() + 1).to_string()).collect();
+            let inside = |o: usize| sites.iter().any(|(s, e)| o >= *s && o < *e);
+            let clash = word_matches(&text, word).into_iter().any(|o| !inside(o));
+            if clash && f != dst_f {
+                rw.notes.push(format!("{f}: `{ns}.{word}` (line {}) needs manual update: `{word}` is already used in this file; import it from \"{}\"", lines.join(", "), rel_spec(&f, dst_f, true)));
+                continue;
+            }
+            for (s, e) in sites.iter().rev() {
+                text.replace_range(*s..*e, word);
+            }
+            if f != dst_f {
+                let spec = rel_spec(&f, dst_f, true);
+                let t = Target { spec: &spec, file: Some(dst_f), type_only: imp.type_only, is_export: false };
+                text = ts_add(files, &text, fl, &f, &t, &Bind::Named { text: word.to_string(), local: word.to_string() }, None);
+            }
+            let bare = word_matches(&text, &ns).into_iter().any(|o| !text[o + ns.len()..].starts_with('.') && !in_any(&ts_imports(&text, fl).iter().map(|i| i.stmt.clone()).collect::<Vec<_>>(), o));
+            rw.notes.push(format!("{f}: `{ns}.{word}` (line {}) rewritten to `{word}`{}", lines.join(", "), if f == dst_f { "" } else { " with an import from the destination" }));
+            if bare {
+                rw.notes.push(format!("{f}: `{ns}` is also used as a whole value: needs manual update if it reaches `{word}`"));
+            }
+            importers = true;
+        }
+        // Dynamic `import("<src>")` / `require("<src>")`: report, never rewrite.
+        if f != dst_f {
+            for (spec, off) in dyn_imports(&text, fl) {
+                if resolve_ts(files, &f, &spec).as_deref() == Some(src_f) {
+                    rw.notes.push(format!("{f}: dynamic import of \"{spec}\" (line {}) may use `{word}`: needs manual update", text[..off].matches('\n').count() + 1));
+                }
+            }
+            if fl == Language::JavaScript {
+                for rq in js_requires(&text, fl) {
+                    if resolve_ts(files, &f, &rq.spec).as_deref() != Some(src_f) {
+                        continue;
+                    }
+                    let (hit, at) = match &rq.binding {
+                        ReqBinding::Whole(n, r) => (!ns_word_sites(&text, n, word).is_empty(), r.start),
+                        ReqBinding::Destructured(items) => (items.iter().any(|i| i.0 == word), items.first().map_or(0, |i| i.1.start)),
+                        ReqBinding::Member(n, r) => (n == word, r.start),
+                    };
+                    if hit {
+                        rw.notes.push(format!("{f}: require(\"{}\") (line {}) uses `{word}`: needs manual update", rq.spec, text[..at].matches('\n').count() + 1));
+                    }
+                }
+            }
+        }
         if text != orig {
             rw.notes.push(format!("{f}: import of `{word}` {}", if f == dst_f { "removed (now local)" } else { "retargeted to the destination" }));
             if f == dst_f {
@@ -1176,6 +1285,8 @@ fn rewrite_ts(files: &Files, cur: &dyn Fn(&str) -> Option<String>, mv: &Move, la
     }
 
     // Moved code's own imports.
+    let refs = external_refs(mv.src_orig, lang, mv.moved_range.clone());
+    let uses = |n: &str| refs.as_ref().map_or_else(|| !word_matches(mv.moved, n).is_empty(), |r| r.iter().any(|e| e.name == n));
     let src_imps = ts_imports(mv.src_orig, lang);
     let mut to_drop: Vec<(String, String)> = Vec::new(); // (spec, local) used by the moved code
     for imp in src_imps.iter().filter(|i| !i.is_export && !i.star) {
@@ -1190,17 +1301,17 @@ fn rewrite_ts(files: &Files, cur: &dyn Fn(&str) -> Option<String>, mv: &Move, la
         };
         let mut binds: Vec<Bind> = Vec::new();
         if let Some((d, _)) = &imp.default {
-            if !word_matches(mv.moved, d).is_empty() {
+            if uses(d) {
                 binds.push(Bind::Default(d.clone()));
             }
         }
         if let Some((n, _)) = &imp.ns {
-            if !word_matches(mv.moved, n).is_empty() {
+            if uses(n) {
                 binds.push(Bind::Ns(n.clone()));
             }
         }
         for n in &imp.named {
-            if !word_matches(mv.moved, &n.local).is_empty() {
+            if uses(&n.local) {
                 binds.push(Bind::Named { text: mv.src_orig[n.range.clone()].to_string(), local: n.local.clone() });
             }
         }
@@ -1217,6 +1328,43 @@ fn rewrite_ts(files: &Files, cur: &dyn Fn(&str) -> Option<String>, mv: &Move, la
                 dst = nd;
             }
             to_drop.push((imp.spec.clone(), local));
+        }
+    }
+    // Top-level declarations of the source the moved code uses: export them
+    // from the source and import them into the destination.
+    if let Some(refs) = &refs {
+        let dst_decls = parse_file(dst.clone(), lang).map(|p| flatten_names(&p)).unwrap_or_default();
+        for e in refs.iter().filter(|e| e.top_level && e.name != word) {
+            let n = &e.name;
+            let dst_imps = ts_imports(&dst, lang);
+            if dst_decls.contains(n) || dst_imps.iter().any(|i| !i.is_export && (i.default.as_ref().is_some_and(|d| d.0 == *n) || i.ns.as_ref().is_some_and(|d| d.0 == *n) || i.named.iter().any(|x| x.local == *n))) {
+                continue;
+            }
+            let Some(sp) = parse_file(src.clone(), lang) else { continue };
+            let hits: Vec<_> = find_decls(&sp, n).into_iter().filter(|d| d.qname == d.name).collect();
+            let [sd] = hits.as_slice() else {
+                rw.notes.push(format!("{src_f}: `{n}` (used by the moved code) is declared more than once: needs manual update in {dst_f}"));
+                continue;
+            };
+            let kind = sd.kind.clone();
+            let exported = src[sd.start + head_offset(&src[sd.start..sd.end])..sd.end].starts_with("export");
+            if !exported {
+                match prefix_decl(&src, lang, n, &kind, "export ") {
+                    Some(t) => {
+                        src = t;
+                        rw.notes.push(format!("{src_f}: `{n}` is now exported (the moved code uses it)"));
+                    }
+                    None => {
+                        rw.notes.push(format!("{src_f}: could not export `{n}`: needs manual update"));
+                        continue;
+                    }
+                }
+            }
+            let spec = rel_spec(dst_f, src_f, true);
+            let type_only = matches!(kind.as_str(), "interface_declaration" | "type_alias_declaration");
+            let t = Target { spec: &spec, file: Some(src_f), type_only, is_export: false };
+            dst = ts_add(files, &dst, lang, dst_f, &t, &Bind::Named { text: n.clone(), local: n.clone() }, None);
+            rw.notes.push(format!("{dst_f}: imports `{n}` from \"{spec}\" (the moved code uses it)"));
         }
     }
     // Drop from the source what the moved code used and nothing else does.
@@ -1258,6 +1406,10 @@ fn rewrite_ts(files: &Files, cur: &dyn Fn(&str) -> Option<String>, mv: &Move, la
         rw.notes.push(format!("{src_f}: imports `{word}` from \"{spec}\""));
     }
     Ok((src, dst))
+}
+
+fn flatten_names(p: &crate::tools::Parsed) -> HashSet<String> {
+    p.decls.iter().map(|d| d.name.clone()).collect()
 }
 
 fn module_expr(m: &[String], name: &str) -> String {
@@ -1379,13 +1531,30 @@ fn rewrite_rust(files: &Files, cur: &dyn Fn(&str) -> Option<String>, mv: &Move, 
                 text = add_use_line(&text, &format!("use {new_path};"));
             }
         }
-        // Qualified paths in code.
-        let (decls, _) = rust_uses(&text);
+        // Qualified paths in code (also through `use a::{self as aa}` / `use crate::a;`).
+        let (decls, leaves) = rust_uses(&text);
         let skip: Vec<Range<usize>> = decls.iter().map(|d| d.range.clone()).collect();
+        let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
+        for l in leaves.iter().filter(|l| l.modctx.is_empty() && !l.glob) {
+            let mut path = l.path.clone();
+            if l.self_leaf || path.last().map(String::as_str) == Some("self") && path.len() > 1 {
+                if path.last().map(String::as_str) == Some("self") {
+                    path.pop();
+                }
+            }
+            let (Some(local), Some(abs)) = (l.local().map(str::to_string), abs_path(&c, &fm, &path)) else { continue };
+            if c.mods.contains_key(&abs) {
+                aliases.insert(local, abs);
+            }
+        }
         let mut qs = qualified(&text, name, &skip);
         qs.sort_by_key(|q| std::cmp::Reverse(q.0));
         for (start, off, segs) in qs {
-            if abs_path(&c, &fm, &segs).is_some_and(|a| a == ms) {
+            let resolved = match aliases.get(&segs[0]) {
+                Some(m) => Some(m.iter().chain(&segs[1..]).cloned().collect::<Vec<_>>()),
+                None => abs_path(&c, &fm, &segs),
+            };
+            if resolved.is_some_and(|a| a == ms) {
                 text.replace_range(start..off, &if is_dst { String::new() } else { format!("{}::", module_expr(&md, "").trim_end_matches("::")) });
             }
         }
@@ -1410,10 +1579,12 @@ fn rewrite_rust(files: &Files, cur: &dyn Fn(&str) -> Option<String>, mv: &Move, 
     }
 
     // `use` lines the moved code relies on.
+    let refs = external_refs(mv.src_orig, Language::Rust, mv.moved_range.clone());
+    let uses = |n: &str| refs.as_ref().map_or_else(|| !word_matches(mv.moved, n).is_empty(), |r| r.iter().any(|e| e.name == n));
     let (_, src_leaves) = rust_uses(mv.src_orig);
     for l in src_leaves.iter().filter(|l| l.modctx.is_empty()) {
         let Some(local) = l.local() else { continue };
-        if word_matches(mv.moved, local).is_empty() {
+        if !uses(local) {
             continue;
         }
         let path = if matches!(l.path[0].as_str(), "crate" | "self" | "super") || c.mods.contains_key(&{ let mut k = ms.clone(); k.push(l.path[0].clone()); k }) {
@@ -1436,6 +1607,37 @@ fn rewrite_rust(files: &Files, cur: &dyn Fn(&str) -> Option<String>, mv: &Move, 
             rw.notes.push(format!("{dst_f}: added `{line}` for the moved code"));
         }
         drop_unused_leaf(&mut src, local, &l.path, &l.alias, rw, src_f);
+    }
+
+    // Items of the source module the moved code uses: make them reachable
+    // (`pub(crate)` when private) and `use` them from the destination.
+    if let Some(refs) = &refs {
+        for e in refs.iter().filter(|e| e.top_level && e.name != name) {
+            let n = &e.name;
+            let (_, dl) = rust_uses(&dst);
+            if rust_defs(&dst).contains(n) || dl.iter().any(|x| x.local() == Some(n.as_str())) {
+                continue;
+            }
+            let Some(sp) = parse_file(src.clone(), Language::Rust) else { continue };
+            let hits: Vec<_> = find_decls(&sp, n).into_iter().filter(|d| d.qname == d.name).collect();
+            let [sd] = hits.as_slice() else { continue };
+            let kind = sd.kind.clone();
+            if !src[sd.start + head_offset(&src[sd.start..sd.end])..sd.end].starts_with("pub") {
+                match prefix_decl(&src, Language::Rust, n, &kind, "pub(crate) ") {
+                    Some(t) => {
+                        src = t;
+                        rw.notes.push(format!("{src_f}: `{n}` was private: made pub(crate) (the moved code uses it)"));
+                    }
+                    None => {
+                        rw.notes.push(format!("{src_f}: could not make `{n}` pub(crate): needs manual update"));
+                        continue;
+                    }
+                }
+            }
+            let line = format!("use {};", module_expr(&ms, n));
+            dst = add_use_line(&dst, &line);
+            rw.notes.push(format!("{dst_f}: added `{line}` for the moved code"));
+        }
     }
     Ok((src, dst))
 }

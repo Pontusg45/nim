@@ -410,3 +410,49 @@ fn apply_edits_move_symbol_across_files() {
     apply_edits(&r, &ops(serde_json::json!([{"op": "move_symbol", "path": "a.rs", "name": "double", "to_path": "b.rs"}])), false).unwrap();
     assert!(read(&d, "b.rs").contains("/// Doubles.\nfn double") && !read(&d, "a.rs").contains("fn double"));
 }
+
+#[test]
+fn line_anchor_on_blank_or_comment_line_stays_at_depth() {
+    let src = "export function f() {\n  const a = 1;\n\n  // note\n  const b = 2;\n  if (a) {\n    log(a);\n\n  }\n}\n";
+    let (d, r) = proj(&[("a.ts", src)]);
+    // Blank line 3: the next statement at the same depth (`const b`), not a parent.
+    let res = insert(&r, "a.ts", "x();", InsertAt::Before("f:3".into()), true).unwrap();
+    assert!(res.note.as_deref().is_some_and(|n| n.contains("blank") && n.contains("next")), "{:?}", res.note);
+    insert(&r, "a.ts", "x();", InsertAt::Before("f:3".into()), false).unwrap();
+    assert!(read(&d, "a.ts").contains("  x();\n  // note\n  const b") || read(&d, "a.ts").contains("  x();\n  const b"), "{}", read(&d, "a.ts"));
+    // Blank line inside the nested block with nothing after it: previous statement there.
+    let (d2, r2) = proj(&[("a.ts", src)]);
+    let res = insert(&r2, "a.ts", "y();", InsertAt::After("f:8".into()), false).unwrap();
+    assert!(res.note.as_deref().is_some_and(|n| n.contains("previous")), "{:?}", res.note);
+    assert!(read(&d2, "a.ts").contains("    log(a);\n    y();"), "{}", read(&d2, "a.ts"));
+}
+
+#[test]
+fn statement_anchors_and_inside_work_for_arrow_and_function_expressions() {
+    let src = "export const f = (x: number) => {\n  const a = x;\n  return a;\n};\nconst g = function () {\n  return 1;\n};\nconst h = (x: number) => x + 1;\n";
+    let (d, r) = proj(&[("a.ts", src)]);
+    insert(&r, "a.ts", "log(a);", InsertAt::After("f:2".into()), false).unwrap();
+    insert(&r, "a.ts", "log(0);", InsertAt::Inside("g".into(), false), false).unwrap();
+    let t = read(&d, "a.ts");
+    assert!(t.contains("const a = x;\n  log(a);\n  return a;") && t.contains("function () {\n  log(0);\n  return 1;"), "{t}");
+    let e = insert(&r, "a.ts", "z();", InsertAt::Inside("h".into(), true), false).unwrap_err();
+    assert!(e.contains("expression-bodied"), "{e}");
+}
+
+#[test]
+fn cross_file_move_diff_shows_a_move_and_falls_back_per_file() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("a.rs"), RS).unwrap();
+    fs::write(d.path().join("b.rs"), "fn other() {}\n").unwrap();
+    let repo = nimt_store::Repo::init(d.path()).unwrap();
+    repo.commit("init", "t").unwrap();
+    let r = Root::detect(Some(d.path())).unwrap();
+    // Move into an existing file: a structural move edit, not delete + insert.
+    let res = move_symbol(&r, "a.rs", "double", Some("b.rs"), None, true, true).unwrap();
+    assert_eq!(res.diff_kind, "structural", "{}", res.diff);
+    assert!(res.diff.contains("> ") && res.diff.contains("in b.rs"), "{}", res.diff);
+    // Move into a new file: the new file keeps its line diff, the move is still reported.
+    let res = move_symbol(&r, "a.rs", "double", Some("fresh.rs"), None, true, true).unwrap();
+    assert!(res.diff.contains("> ") && res.diff.contains("+fn double"), "{}", res.diff);
+    assert!(res.diff_kind == "structural" || res.diff_kind == "mixed", "{}", res.diff_kind);
+}

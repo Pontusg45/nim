@@ -171,10 +171,27 @@ impl Walker<'_> {
                     end = end.max(a[p].span.1 as usize);
                 }
             }
-            let body = self.ast.children(a[i].node).find_map(|c| {
-                let n = &self.ast.nodes[c as usize];
-                self.ast.kind_str(n).filter(|k| BODY_KINDS.contains(k)).map(|_| (n.span_start as usize, n.span_end as usize))
-            });
+            let body_of = |node: u32| {
+                self.ast.children(node).find_map(|c| {
+                    let n = &self.ast.nodes[c as usize];
+                    self.ast.kind_str(n).filter(|k| BODY_KINDS.contains(k)).map(|_| (n.span_start as usize, n.span_end as usize))
+                })
+            };
+            let mut body = body_of(a[i].node);
+            // `const f = (x) => {…}` / `const f = function () {…}`: the function's block is the body.
+            if body.is_none() && matches!(a[i].kind.as_str(), "lexical_declaration" | "variable_declaration") {
+                body = self.ast.children(a[i].node).find_map(|vd| {
+                    let vn = &self.ast.nodes[vd as usize];
+                    if self.ast.kind_str(vn) != Some("variable_declarator") {
+                        return None;
+                    }
+                    self.ast.children(vd).find_map(|f| {
+                        let fnode = &self.ast.nodes[f as usize];
+                        let k = self.ast.kind_str(fnode)?;
+                        matches!(k, "arrow_function" | "function_expression" | "function" | "generator_function").then(|| body_of(f)).flatten()
+                    })
+                });
+            }
             let mut children = Vec::new();
             self.walk(&a[i].children, &qname, &a[i].kind, &mut children);
             out.push(Decl { name, qname, kind: a[i].kind.clone(), start, end, body, children });

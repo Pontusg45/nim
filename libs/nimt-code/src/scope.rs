@@ -420,3 +420,48 @@ fn loop_body_around(root: Node, sel: &Range<usize>) -> Option<Range<usize>> {
         n = n.parent()?;
     }
 }
+
+/// A name referenced inside a selection that is not local to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtRef {
+    pub name: String,
+    /// Resolves to a module-level declaration outside the selection (vs. an
+    /// import, a global or something unresolved).
+    pub top_level: bool,
+}
+
+/// Non-local identifiers referenced inside `sel`: module-level declarations
+/// outside it and names nothing in the file declares (imports, globals).
+/// Locals of the selection and enclosing locals are excluded. Unique, in
+/// order of first use. `None`: the file does not analyse.
+pub fn external_refs(text: &str, lang: Language, sel: Range<usize>) -> Option<Vec<ExtRef>> {
+    let an = analyze(text, lang)?;
+    let mut out: Vec<ExtRef> = Vec::new();
+    for (r, k) in &an.tokens {
+        if *k != Kind::Ref || r.start < sel.start || r.end > sel.end {
+            continue;
+        }
+        // Rust: the tail of `a::b` is not a standalone reference.
+        if lang == Language::Rust && text[..r.start].ends_with("::") {
+            continue;
+        }
+        let name = &text[r.clone()];
+        let top_level = match an.binding(text, r) {
+            Some(d) => {
+                let def = &an.defs[d];
+                if sel.start <= def.range.start && def.range.end <= sel.end {
+                    continue;
+                }
+                if def.scope != 0 {
+                    continue;
+                }
+                true
+            }
+            None => false,
+        };
+        if !out.iter().any(|e| e.name == name && e.top_level == top_level) {
+            out.push(ExtRef { name: name.to_string(), top_level });
+        }
+    }
+    Some(out)
+}

@@ -1,9 +1,35 @@
 #!/bin/sh
-# Start the nimt MCP server from this checkout's own build (always matches the
-# code; the first start after a change compiles). `cargo run -q` prints build
-# output on stderr only, so stdout carries just the JSON-RPC protocol.
-# Serves the directory it was started in unless arguments (e.g. --root) say otherwise.
-start="$PWD"
-cd "$(dirname "$0")/.." || exit 1
-[ "$#" -eq 0 ] && set -- --root "$start"
-exec cargo run -q --release -p nimt-cli -- mcp "$@"
+# Start the nimt MCP server from this checkout's own build.
+#
+# Uses ./target/release/nimt when it is newer than every source file
+# (libs/*/src) and Cargo.lock (fast start); otherwise builds it first with
+# `cargo build -q --release -p nimt-cli` (build output on stderr only, so
+# stdout carries just the JSON-RPC protocol). Works from any directory and
+# with a minimal PATH. The server discovers the repo root from its cwd unless
+# the caller passes `--root`.
+repo="$(cd "$(dirname "$(realpath "$0")")/.." && pwd)" || exit 1
+bin="$repo/target/release/nimt"
+
+fresh() {
+  [ -x "$bin" ] || return 1
+  [ ! "$repo/Cargo.lock" -nt "$bin" ] || return 1
+  # Any source file newer than the binary?
+  [ -z "$(find "$repo"/libs/*/src "$repo"/Cargo.toml "$repo"/libs/*/Cargo.toml -type f -newer "$bin" 2>/dev/null | head -n 1)" ]
+}
+
+if ! fresh; then
+  cargo_bin=""
+  if [ -n "$CARGO" ] && [ -x "$CARGO" ]; then
+    cargo_bin="$CARGO"
+  elif [ -x "$HOME/.cargo/bin/cargo" ]; then
+    cargo_bin="$HOME/.cargo/bin/cargo"
+  else
+    cargo_bin="$(command -v cargo)"
+  fi
+  if [ -z "$cargo_bin" ]; then
+    echo "nimt-mcp: cargo not found (set \$CARGO or install rustup)" >&2
+    exit 1
+  fi
+  (cd "$repo" && "$cargo_bin" build -q --release -p nimt-cli) >&2 || exit 1
+fi
+exec "$bin" mcp "$@"

@@ -243,3 +243,78 @@ fn rust_move_rolls_back_atomically() {
     assert_eq!(read(&d, "src/a.rs"), before);
     assert_eq!(read(&d, "src/b.rs"), "pub fn z() {}\n");
 }
+
+// ---------------------------------------------------------------------------
+// review fixes
+
+#[test]
+fn ts_move_carries_dependencies_of_the_moved_code() {
+    let (d, r) = proj(&[
+        ("src.ts", "import { fmt as f } from \"./util/fmt\";\n\nconst LIMIT = 3;\nfunction local(x: number) { return x + LIMIT; }\n\nexport function moved(x: number) {\n  const LIMIT2 = 1;\n  return f(local(x) + LIMIT2);\n}\n\nexport const keep = LIMIT;\n"),
+        ("util/fmt.ts", "export function fmt(x: number) { return String(x); }\n"),
+        ("dest/d.ts", "export const z = 1;\n"),
+    ]);
+    let res = move_symbol(&r, "src.ts", "moved", Some("dest/d.ts"), None, true, false).unwrap();
+    let dst = read(&d, "dest/d.ts");
+    assert!(dst.contains("fmt as f") && dst.contains("\"../util/fmt\""), "{dst}");
+    assert!(dst.contains("import { local } from \"../src\""), "{dst}");
+    let src = read(&d, "src.ts");
+    assert!(src.contains("export function local"), "{src}");
+    assert!(res.imports_updated.iter().any(|n| n.contains("`local`")), "{:?}", res.imports_updated);
+}
+
+#[test]
+fn ts_move_rewrites_namespace_users_and_reports_dynamic_imports() {
+    let (d, r) = proj(&[
+        ("src.ts", "export function moved() { return 1; }\nexport const other = 2;\n"),
+        ("dest.ts", "export const z = 1;\n"),
+        ("ns.ts", "import * as S from \"./src\";\nexport const a = S.moved() + S.other;\n"),
+        ("clash.ts", "import * as S from \"./src\";\nconst moved = 5;\nexport const a = S.moved() + moved;\n"),
+        ("dyn.ts", "export async function g() {\n  const m = await import(\"./src\");\n  return m.moved();\n}\n"),
+    ]);
+    let res = move_symbol(&r, "src.ts", "moved", Some("dest.ts"), None, true, false).unwrap();
+    let ns = read(&d, "ns.ts");
+    assert!(ns.contains("import { moved } from \"./dest\"") && ns.contains("= moved() + S.other"), "{ns}");
+    let n = &res.imports_updated;
+    assert!(n.iter().any(|x| x.contains("clash.ts") && x.contains("needs manual update")), "{n:?}");
+    assert!(n.iter().any(|x| x.contains("dyn.ts") && x.contains("dynamic import") && x.contains("line 2")), "{n:?}");
+}
+
+#[test]
+fn rust_move_rewrites_aliased_and_qualified_module_paths() {
+    let (d, r) = proj(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n"),
+        ("src/a.rs", "pub fn bar() {}\npub fn keep() {}\n"),
+        ("src/b.rs", "pub fn nothing() {}\n"),
+        ("src/c.rs", "use crate::a::{self as aa};\npub fn go() { aa::bar(); }\n"),
+        ("src/d.rs", "use crate::a;\npub fn go() { a::bar(); crate::a::keep(); }\n"),
+    ]);
+    move_symbol(&r, "src/a.rs", "bar", Some("src/b.rs"), None, true, false).unwrap();
+    assert!(read(&d, "src/c.rs").contains("crate::b::bar()"), "{}", read(&d, "src/c.rs"));
+    let dd = read(&d, "src/d.rs");
+    assert!(dd.contains("crate::b::bar()") && dd.contains("crate::a::keep()"), "{dd}");
+}
+
+#[test]
+fn rust_move_exports_private_dependencies() {
+    let (d, r) = proj(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/a.rs", "fn helper() -> i32 { 1 }\n\npub fn moved() -> i32 { helper() }\n"),
+        ("src/b.rs", "pub fn nothing() {}\n"),
+    ]);
+    let res = move_symbol(&r, "src/a.rs", "moved", Some("src/b.rs"), None, true, false).unwrap();
+    assert!(read(&d, "src/a.rs").contains("pub(crate) fn helper"), "{}", read(&d, "src/a.rs"));
+    assert!(read(&d, "src/b.rs").contains("use crate::a::helper;"), "{}", read(&d, "src/b.rs"));
+    assert!(res.imports_updated.iter().any(|n| n.contains("`helper`") && n.contains("pub(crate)")), "{:?}", res.imports_updated);
+}
+
+#[test]
+fn references_follow_export_star_as_namespace() {
+    let (_d, r) = proj(&[
+        ("lib.ts", "export function helper() {}\n"),
+        ("index.ts", "export * as LL from \"./lib\";\n"),
+        ("use.ts", "import { LL } from \"./index\";\nLL.helper();\n"),
+    ]);
+    let res = references(&r, "lib.ts", RefTarget::Name("helper".into()), 100).unwrap();
+    assert!(res.references.iter().any(|s| s.path == "use.ts" && s.exact), "{:?}", res.references);
+}
