@@ -40,7 +40,7 @@ fn main() -> Result<()> {
 
 fn cli() -> Command {
     Command::new("nimt")
-        .about("Version control and tools on syntax trees (TypeScript, TSX, Rust)")
+        .about("Version control and tools on syntax trees (TypeScript, TSX, JavaScript, Rust)")
         .version(concat!(env!("CARGO_PKG_VERSION"), " (", env!("NIMT_GIT_SHA"), ")"))
         .subcommand_required(true)
         .subcommand(vcs::command())
@@ -59,7 +59,7 @@ fn cli() -> Command {
         .subcommand(Command::new("man").about("Print the man page (roff); e.g. `nimt man > nimt.1`"))
         .subcommand(
             Command::new("parse")
-                .about("Parse a source file (TypeScript, TSX or Rust) into .ast format")
+                .about("Parse a source file (TypeScript, TSX, JavaScript or Rust) into .ast format")
                 .arg(Arg::new("input").required(true).help("Source file"))
                 .arg(
                     Arg::new("output")

@@ -86,6 +86,7 @@ pub fn language_ids(lang: Language) -> (&'static str, &'static str) {
     match lang {
         Language::TypeScript => ("ts", "typescript"),
         Language::Tsx => ("tsx", "typescriptreact"),
+        Language::JavaScript => ("js", "javascript"),
         Language::Rust => ("rs", "rust"),
     }
 }

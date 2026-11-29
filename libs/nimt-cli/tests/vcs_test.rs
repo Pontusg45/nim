@@ -649,3 +649,20 @@ fn path_filters_for_diff_status_log() {
     let msgs: Vec<&str> = log.lines().map(|l| l.rsplit(' ').next().unwrap()).collect();
     assert_eq!(msgs, ["both", "base"], "{log}");
 }
+
+#[test]
+fn javascript_is_structural_in_vcs() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    nimt(p).args(["vcs", "init"]).assert().success();
+    let f = "function greet(n) {\n  log(n);\n  return n;\n}\nexport const el = <b>{greet(1)}</b>;\n";
+    fs::write(p.join("a.jsx"), f).unwrap();
+    commit_as(p, "ann", "one");
+    fs::write(p.join("a.jsx"), f.replace("greet(n)", "hello(n)").replace("log(n);", "log(n, 1);")).unwrap();
+    let out = stdout_of(nimt(p).args(["vcs", "diff"]));
+    assert!(out.starts_with("M a.jsx"), "{out}");
+    assert!(out.contains("function_declaration greet → hello"), "{out}");
+    commit_as(p, "bob", "edit");
+    assert_eq!(blame_authors(p, &["a.jsx"]), ["bob", "bob", "ann", "bob", "ann"]);
+    assert_eq!(stdout_of(nimt(p).args(["vcs", "cat", "a.jsx"])), f.replace("greet(n)", "hello(n)").replace("log(n);", "log(n, 1);"));
+}

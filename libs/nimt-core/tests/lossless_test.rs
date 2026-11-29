@@ -95,6 +95,28 @@ fn detect_language() {
     assert_eq!(Language::detect(Path::new("a.tsx")), Some(Language::Tsx));
     assert_eq!(Language::detect(Path::new("a.mts")), Some(Language::TypeScript));
     assert_eq!(Language::detect(Path::new("a.cts")), Some(Language::TypeScript));
-    assert_eq!(Language::detect(Path::new("a.js")), None);
+    assert_eq!(Language::detect(Path::new("a.js")), Some(Language::JavaScript));
+    assert_eq!(Language::detect(Path::new("a.py")), None);
     assert_eq!(Language::detect(Path::new("Makefile")), None);
+}
+
+#[test]
+fn round_trip_javascript() {
+    rt(include_str!("../../../fixtures/sample.jsx"), Language::JavaScript);
+    for src in [
+        "",
+        "const a = 1;\r\nconst b = 2;\r\n",
+        "let x = 1",
+        "/* a */ let /* b */ y = 2 /* c */;\n",
+        "const e = <div a=\"b\">{x} text</div>;\n",
+        "function (\nconst = ;\n",
+        "export * from './a.mjs';\nconst { a, b: c } = require('./m.cjs');\n",
+    ] {
+        rt(src, Language::JavaScript);
+    }
+    for f in ["a.js", "a.jsx", "a.mjs", "a.cjs"] {
+        assert_eq!(Language::detect(Path::new(f)), Some(Language::JavaScript));
+    }
+    assert_eq!(Language::JavaScript.id(), 4);
+    assert!(matches!(Language::from_id(4), Ok(Language::JavaScript)));
 }

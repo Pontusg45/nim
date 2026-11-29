@@ -285,7 +285,7 @@ fn tool_list() -> Value {
     let mut tools = json!([
         {
             "name": "outline",
-            "description": "Declaration tree (classes, functions, methods, structs, impls, ...) of a TypeScript/TSX/Rust file or of every such file under a directory, with start/end lines. Prefer this over reading a file or running ls/grep when you need to learn what a file or module contains. Set skeleton=true to also get each declaration's signature with bodies elided (`{ … }`): a compact API overview of a whole directory.",
+            "description": "Declaration tree (classes, functions, methods, structs, impls, ...) of a TypeScript/TSX/JavaScript/JSX/Rust file or of every such file under a directory, with start/end lines. Prefer this over reading a file or running ls/grep when you need to learn what a file or module contains. Set skeleton=true to also get each declaration's signature with bodies elided (`{ … }`): a compact API overview of a whole directory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -521,7 +521,7 @@ fn handle(root: &Root, index: &mut SymbolIndex, msg: &Value) -> Option<Value> {
     }
 }
 
-const INSTRUCTIONS: &str = "nimt: declaration-level tools for TypeScript, TSX and Rust. \
+const INSTRUCTIONS: &str = "nimt: declaration-level tools for TypeScript, TSX, JavaScript/JSX and Rust. \
 1. Use outline (skeleton=true) and symbol to read code instead of whole files; find_symbol when you only know part of a name; context/references for stack traces and call sites. \
 2. Change code with edit_in_symbol (small changes), apply_edits (several edits, atomic), replace_symbol/insert/delete_symbol/rename/move_symbol/extract_function rather than rewriting files; they refuse edits that would not parse. Use dry_run=true to preview. \
 3. Names are dotted (Cart.checkout); on a miss the error lists close names; name#LINE disambiguates. \

@@ -119,6 +119,39 @@ pub static TSX: LanguageSpec = LanguageSpec {
     attached_prefix_kinds: &[],
 };
 
+const JS_DECLS: &[&str] = &[
+    "function_declaration",
+    "generator_function_declaration",
+    "class_declaration",
+    "method_definition",
+    "field_definition",
+    "lexical_declaration",
+    "variable_declaration",
+    "import_statement",
+    "export_statement",
+    "pair",
+];
+
+const JS_CONTAINERS: &[&str] = &["program", "statement_block", "class_body", "switch_case", "switch_default"];
+
+fn js_language() -> tree_sitter::Language {
+    tree_sitter_javascript::LANGUAGE.into()
+}
+
+pub static JAVASCRIPT: LanguageSpec = LanguageSpec {
+    id: 4,
+    name: "js",
+    ts_language: js_language,
+    extensions: &["js", "jsx", "mjs", "cjs"],
+    decl_anchor_kinds: JS_DECLS,
+    stmt_container_kinds: JS_CONTAINERS,
+    name_field: "name",
+    name_field_overrides: TS_NAME_OVERRIDES,
+    name_via_child_kinds: TS_NAME_VIA_CHILD,
+    doc_comment_kinds: &["comment"],
+    attached_prefix_kinds: &[],
+};
+
 const RUST_DECLS: &[&str] = &[
     "function_item",
     "function_signature_item",
@@ -163,7 +196,7 @@ pub static RUST: LanguageSpec = LanguageSpec {
 };
 
 /// All registered languages.
-pub static REGISTRY: &[&LanguageSpec] = &[&TYPESCRIPT, &TSX, &RUST];
+pub static REGISTRY: &[&LanguageSpec] = &[&TYPESCRIPT, &TSX, &RUST, &JAVASCRIPT];
 
 /// The grammar's numeric id for a node kind (stable for a grammar version),
 /// or `None` when the grammar does not know it.
@@ -187,6 +220,7 @@ impl Language {
             Language::TypeScript => &TYPESCRIPT,
             Language::Tsx => &TSX,
             Language::Rust => &RUST,
+            Language::JavaScript => &JAVASCRIPT,
         }
     }
 }

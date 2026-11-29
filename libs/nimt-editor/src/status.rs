@@ -19,6 +19,7 @@ pub fn language_name(lang: Option<Language>) -> &'static str {
     match lang {
         Some(Language::TypeScript) => "TypeScript",
         Some(Language::Tsx) => "TSX",
+        Some(Language::JavaScript) => "JavaScript",
         Some(Language::Rust) => "Rust",
         None => "Plain Text",
     }

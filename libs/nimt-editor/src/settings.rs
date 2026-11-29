@@ -33,6 +33,7 @@ impl Default for Settings {
         let lsp = [
             ("ts", "typescript-language-server --stdio"),
             ("tsx", "typescript-language-server --stdio"),
+            ("js", "typescript-language-server --stdio"),
             ("rs", "rust-analyzer"),
         ]
         .into_iter()

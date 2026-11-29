@@ -29,6 +29,21 @@ const TS_LOCALS: &str = r#"
 (for_in_statement left: (_) @local.pattern)
 "#;
 
+const JS_LOCALS: &str = r#"
+[(statement_block) (function_declaration) (generator_function_declaration)
+ (function_expression) (generator_function) (arrow_function) (method_definition)
+ (for_statement) (for_in_statement) (catch_clause)] @local.scope
+(function_declaration name: (identifier) @local.definition)
+(generator_function_declaration name: (identifier) @local.definition)
+(function_expression name: (identifier) @local.definition)
+(class_declaration name: (identifier) @local.definition)
+(variable_declarator name: (_) @local.pattern)
+(formal_parameters (_) @local.pattern)
+(arrow_function parameter: (identifier) @local.definition)
+(catch_clause parameter: (_) @local.pattern)
+(for_in_statement left: (_) @local.pattern)
+"#;
+
 const RUST_LOCALS: &str = r#"
 [(block) (function_item) (closure_expression) (match_arm) (if_expression)
  (while_expression) (for_expression)] @local.scope
@@ -152,6 +167,7 @@ fn analyze(text: &str, lang: Language) -> Option<Analysis> {
     let root = tree.root_node();
     let src = match lang {
         Language::TypeScript | Language::Tsx => TS_LOCALS,
+        Language::JavaScript => JS_LOCALS,
         Language::Rust => RUST_LOCALS,
     };
     let query = Query::new(&ts_lang, src).ok()?;

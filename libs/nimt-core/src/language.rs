@@ -8,6 +8,7 @@ pub enum Language {
     TypeScript,
     Tsx,
     Rust,
+    JavaScript,
 }
 
 impl Language {
@@ -17,6 +18,7 @@ impl Language {
             Language::TypeScript => 1,
             Language::Tsx => 2,
             Language::Rust => 3,
+            Language::JavaScript => 4,
         }
     }
 
@@ -26,6 +28,7 @@ impl Language {
             1 => Ok(Language::TypeScript),
             2 => Ok(Language::Tsx),
             3 => Ok(Language::Rust),
+            4 => Ok(Language::JavaScript),
             _ => Err(crate::Error::UnsupportedLanguage(format!(
                 "language id {id}"
             ))),
@@ -38,6 +41,7 @@ impl Language {
             "ts" | "mts" | "cts" => Some(Language::TypeScript),
             "tsx" => Some(Language::Tsx),
             "rs" => Some(Language::Rust),
+            "js" | "jsx" | "mjs" | "cjs" => Some(Language::JavaScript),
             _ => None,
         }
     }
@@ -50,6 +54,7 @@ impl Language {
         match path.extension().and_then(|e| e.to_str()) {
             Some("tsx") => Language::Tsx,
             Some("rs") => Language::Rust,
+            Some("js" | "jsx" | "mjs" | "cjs") => Language::JavaScript,
             _ => Language::TypeScript,
         }
     }
@@ -63,6 +68,7 @@ impl FromStr for Language {
             "ts" | "typescript" => Ok(Language::TypeScript),
             "tsx" => Ok(Language::Tsx),
             "rs" | "rust" => Ok(Language::Rust),
+            "js" | "jsx" | "javascript" => Ok(Language::JavaScript),
             _ => Err(crate::Error::UnsupportedLanguage(format!(
                 "unknown language: {s}"
             ))),
@@ -76,6 +82,7 @@ impl fmt::Display for Language {
             Language::TypeScript => write!(f, "ts"),
             Language::Tsx => write!(f, "tsx"),
             Language::Rust => write!(f, "rs"),
+            Language::JavaScript => write!(f, "js"),
         }
     }
 }

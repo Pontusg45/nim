@@ -177,3 +177,23 @@ fn own_items_render_the_source() {
         assert_eq!(render_anchor_tree(&tree(src)), src, "{src:?}");
     }
 }
+
+#[test]
+fn javascript_anchors() {
+    let src = "/** Doc. */\nexport function f(a) {\n  const x = a + 1;\n  return x;\n}\nclass C {\n  y = 1;\n  m() {}\n}\nconst o = { k: 1 };\n";
+    let t = anchor_tree(&parse(src, Language::JavaScript).unwrap());
+    let got: Vec<(&str, Option<&str>)> = t.anchors.iter().map(|a| (a.kind.as_str(), a.name.as_deref())).collect();
+    for want in [
+        ("export_statement", Some("f")),
+        ("function_declaration", Some("f")),
+        ("lexical_declaration", Some("x")),
+        ("return_statement", None),
+        ("class_declaration", Some("C")),
+        ("field_definition", None),
+        ("method_definition", Some("m")),
+        ("lexical_declaration", Some("o")),
+        ("pair", Some("k")),
+    ] {
+        assert!(got.contains(&want), "{want:?} missing in {got:?}");
+    }
+}

@@ -1,4 +1,4 @@
-//! Import resolution for TypeScript / TSX (relative specifiers only) and Rust
+//! Import resolution for TypeScript / TSX / JavaScript (relative specifiers only) and Rust
 //! (the `mod` tree of a crate plus `use` paths).
 //!
 //! Two consumers: `references` marks cross-file uses `exact` when they resolve
@@ -46,7 +46,7 @@ fn lang_of(rel: &str) -> Option<Language> {
 }
 
 fn is_ts(rel: &str) -> bool {
-    matches!(lang_of(rel), Some(Language::TypeScript | Language::Tsx))
+    matches!(lang_of(rel), Some(Language::TypeScript | Language::Tsx | Language::JavaScript))
 }
 
 fn txt<'a>(text: &'a str, n: Node) -> &'a str {
@@ -313,18 +313,19 @@ pub(crate) fn resolve_ts(files: &Files, from: &str, spec: &str) -> Option<String
     }
     let base = normalize(&join(parent_dir(from), spec))?;
     let stem = ["js", "jsx", "mjs", "cjs"].iter().find_map(|e| base.strip_suffix(&format!(".{e}"))).map(str::to_string);
+    const EXTS: [&str; 6] = ["ts", "tsx", "js", "jsx", "mjs", "cjs"];
     let mut cands = vec![];
-    if base.ends_with(".ts") || base.ends_with(".tsx") {
+    if EXTS.iter().any(|e| base.ends_with(&format!(".{e}"))) {
         cands.push(base.clone());
     }
     if let Some(s) = &stem {
         cands.push(format!("{s}.ts"));
         cands.push(format!("{s}.tsx"));
     }
-    for ext in ["ts", "tsx"] {
+    for ext in EXTS {
         cands.push(format!("{base}.{ext}"));
     }
-    for ext in ["ts", "tsx"] {
+    for ext in EXTS {
         cands.push(join(&base, &format!("index.{ext}")));
     }
     cands.into_iter().find(|c| files.exists(c))
@@ -831,7 +832,7 @@ pub(crate) fn exact_sites(root: &Root, def_rel: &str, name: &str) -> HashMap<Str
     let none = |_: &str| None;
     let files = Files { root, cur: &none };
     match lang_of(def_rel) {
-        Some(Language::TypeScript | Language::Tsx) => ts_exact(&files, def_rel, name),
+        Some(Language::TypeScript | Language::Tsx | Language::JavaScript) => ts_exact(&files, def_rel, name),
         Some(Language::Rust) => rust_exact(&files, def_rel, name),
         None => HashMap::new(),
     }
@@ -842,6 +843,93 @@ fn binding_sites(text: &str, lang: Language, local: &str, at: usize) -> Vec<usiz
         Some(s) if !s.is_empty() => s.into_iter().map(|r| r.start).collect(),
         _ => word_matches(text, local),
     }
+}
+
+/// `ns.name` member accesses of `ns` for names exported by `g` in `set`.
+fn ns_member_sites(text: &str, ns: &str, set: &HashSet<(String, String)>, g: &str, sites: &mut Vec<usize>) {
+    for n in set.iter().filter(|(gf, _)| gf == g).map(|(_, n)| n.clone()).collect::<Vec<_>>() {
+        for o in word_matches(text, ns) {
+            let after = &text[o + ns.len()..];
+            if after.starts_with('.') && after[1..].starts_with(&n) && word_matches(&after[1..1 + n.len()], &n).len() == 1 && !after[1 + n.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                sites.push(o + ns.len() + 1);
+            }
+        }
+    }
+}
+
+enum ReqBinding {
+    /// `const x = require("./m")`: the whole module bound to `x`.
+    Whole(String, Range<usize>),
+    /// `const { a, b: c } = require("./m")`: (imported, its range, local, local range).
+    Destructured(Vec<(String, Range<usize>, String, Range<usize>)>),
+    /// `require("./m").name`
+    Member(String, Range<usize>),
+}
+
+struct Require {
+    spec: String,
+    binding: ReqBinding,
+}
+
+/// CommonJS `require("<relative spec>")` calls with a recognisable binding
+/// (report-only: `move_symbol` never rewrites them).
+fn js_requires(text: &str, lang: Language) -> Vec<Require> {
+    let Some(tree) = parse(text, lang) else { return vec![] };
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+        if n.kind() != "call_expression" {
+            continue;
+        }
+        let is_require = n.child_by_field_name("function").is_some_and(|f| f.kind() == "identifier" && txt(text, f) == "require");
+        let Some(args) = n.child_by_field_name("arguments").filter(|_| is_require) else { continue };
+        let mut q = args.walk();
+        let a: Vec<Node> = args.named_children(&mut q).collect();
+        let [lit] = a.as_slice() else { continue };
+        if lit.kind() != "string" {
+            continue;
+        }
+        let t = txt(text, *lit);
+        let spec = t.get(1..t.len().saturating_sub(1)).unwrap_or("").to_string();
+        let Some(parent) = n.parent() else { continue };
+        let binding = match parent.kind() {
+            "variable_declarator" if parent.child_by_field_name("value").is_some_and(|v| v.id() == n.id()) => {
+                let Some(name) = parent.child_by_field_name("name") else { continue };
+                match name.kind() {
+                    "identifier" => ReqBinding::Whole(txt(text, name).to_string(), rng(name)),
+                    "object_pattern" => {
+                        let mut items = Vec::new();
+                        let mut q = name.walk();
+                        for p in name.named_children(&mut q) {
+                            match p.kind() {
+                                "shorthand_property_identifier_pattern" => {
+                                    items.push((txt(text, p).to_string(), rng(p), txt(text, p).to_string(), rng(p)));
+                                }
+                                "pair_pattern" => {
+                                    let (Some(k), Some(v)) = (p.child_by_field_name("key"), p.child_by_field_name("value")) else { continue };
+                                    if v.kind() == "identifier" {
+                                        items.push((txt(text, k).to_string(), rng(k), txt(text, v).to_string(), rng(v)));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        ReqBinding::Destructured(items)
+                    }
+                    _ => continue,
+                }
+            }
+            "member_expression" if parent.child_by_field_name("object").is_some_and(|v| v.id() == n.id()) => {
+                let Some(p) = parent.child_by_field_name("property") else { continue };
+                ReqBinding::Member(txt(text, p).to_string(), rng(p))
+            }
+            _ => continue,
+        };
+        out.push(Require { spec, binding });
+    }
+    out
 }
 
 fn ts_exact(files: &Files, def_rel: &str, name: &str) -> HashMap<String, Vec<usize>> {
@@ -910,11 +998,30 @@ fn ts_exact(files: &Files, def_rel: &str, name: &str) -> HashMap<String, Vec<usi
                 }
             }
             if let Some((ns, _)) = &imp.ns {
-                for n in set.iter().filter(|(gf, _)| gf == g).map(|(_, n)| n.clone()).collect::<Vec<_>>() {
-                    for o in word_matches(text, ns) {
-                        let after = &text[o + ns.len()..];
-                        if after.starts_with('.') && after[1..].starts_with(&n) && word_matches(&after[1..1 + n.len()], &n).len() == 1 && !after[1 + n.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
-                            sites.push(o + ns.len() + 1);
+                ns_member_sites(text, ns, &set, g, &mut sites);
+            }
+        }
+        if *lang == Language::JavaScript {
+            for rq in js_requires(text, *lang) {
+                let Some(g) = resolve_ts(files, f, &rq.spec) else { continue };
+                match rq.binding {
+                    ReqBinding::Whole(name, r) => {
+                        if set.contains(&(g.clone(), "default".into())) {
+                            sites.extend(binding_sites(text, *lang, &name, r.start));
+                        }
+                        ns_member_sites(text, &name, &set, &g, &mut sites);
+                    }
+                    ReqBinding::Destructured(items) => {
+                        for (imported, ir, local, lr) in items {
+                            if set.contains(&(g.clone(), imported)) {
+                                sites.push(ir.start);
+                                sites.extend(binding_sites(text, *lang, &local, lr.start));
+                            }
+                        }
+                    }
+                    ReqBinding::Member(name, r) => {
+                        if set.contains(&(g.clone(), name)) {
+                            sites.push(r.start);
                         }
                     }
                 }

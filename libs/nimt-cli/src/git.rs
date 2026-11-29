@@ -46,7 +46,7 @@ pub fn changed_files(
     for delta in diff.deltas() {
         if let Some(path) = delta.new_file().path() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if ext == "ts" || ext == "tsx" {
+            if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") {
                 paths.push(path.to_path_buf());
             }
         }

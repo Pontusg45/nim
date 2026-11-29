@@ -70,6 +70,7 @@ impl Highlighter {
                 tree_sitter_typescript::HIGHLIGHTS_QUERY,
                 tree_sitter_javascript::HIGHLIGHT_QUERY
             ),
+            Language::JavaScript => tree_sitter_javascript::HIGHLIGHT_QUERY.to_string(),
             Language::Rust => tree_sitter_rust::HIGHLIGHTS_QUERY.to_string(),
         };
         let query = Query::new(&ts_lang, &src)

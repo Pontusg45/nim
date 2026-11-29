@@ -81,7 +81,7 @@ impl Root {
 
     pub(crate) fn read(&self, rel: &str) -> Res<(String, Language)> {
         let abs = self.dir.join(rel);
-        let lang = Language::detect(&abs).ok_or_else(|| format!("{rel}: unsupported file type (TypeScript, TSX, Rust only)"))?;
+        let lang = Language::detect(&abs).ok_or_else(|| format!("{rel}: unsupported file type (TypeScript, TSX, JavaScript, JSX, Rust only)"))?;
         let text = std::fs::read_to_string(&abs).map_err(|e| format!("{rel}: {e}"))?;
         Ok((text, lang))
     }
@@ -285,7 +285,7 @@ fn to_node(p: &Parsed, d: &Decl, skeleton: bool, budget: &mut usize) -> Option<O
     })
 }
 
-/// Declarations tree of a file, or of every TS/TSX/Rust file under a directory.
+/// Declarations tree of a file, or of every TS/TSX/JS/Rust file under a directory.
 pub fn outline(root: &Root, path_or_dir: &str, skeleton: bool, max_results: usize) -> Res<OutlineResult> {
     let (abs, rel) = root.resolve(path_or_dir)?;
     let is_dir = abs.is_dir();

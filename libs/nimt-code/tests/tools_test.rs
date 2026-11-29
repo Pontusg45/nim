@@ -183,3 +183,25 @@ fn did_you_mean_for_symbol_and_find_symbol() {
     let found = find_symbol(&root, "chekcout", 10);
     assert!(found.results.is_empty() && found.did_you_mean.contains(&"Cart.checkout".to_string()), "{:?}", found.did_you_mean);
 }
+
+#[test]
+fn javascript_tools() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("lib.js"), "export function helper(a) {\n  return a * 2;\n}\nexport class K {\n  run(x) {\n    return helper(x);\n  }\n}\n").unwrap();
+    fs::write(d.path().join("use.jsx"), "import { helper } from './lib';\nexport const v = <i>{helper(2)}</i>;\n").unwrap();
+    fs::write(d.path().join("cjs.js"), "const { helper: h } = require('./lib.js');\nconst lib = require('./lib');\nmodule.exports = [h(1), lib.helper(2), require('./lib').helper(3)];\n").unwrap();
+    let root = Root::exact(d.path()).unwrap();
+    let o = outline(&root, "lib.js", false, 50).unwrap();
+    assert_eq!(names(&o.files[0].declarations), ["helper", "K"]);
+    let s = symbol(&root, "lib.js", "K.run", 50).unwrap();
+    assert!(s.text.as_deref().unwrap_or("").contains("return helper(x)"), "{s:?}");
+    let e = nimt_code::edit::edit_in_symbol(&root, "lib.js", "helper", "a * 2", "a * 3", None, false).unwrap();
+    assert!(fs::read_to_string(d.path().join("lib.js")).unwrap().contains("a * 3"), "{e:?}");
+    let r = references(&root, "lib.js", RefTarget::Name("helper".into()), 50).unwrap();
+    let in_use = r.references.iter().filter(|s| s.path == "use.jsx").count();
+    assert_eq!(in_use, 2);
+    assert!(r.references.iter().filter(|s| s.path == "use.jsx").all(|s| s.exact));
+    let cjs: Vec<_> = r.references.iter().filter(|s| s.path == "cjs.js").collect();
+    assert!(cjs.len() >= 4 && cjs.iter().all(|s| s.exact), "{cjs:?}");
+    assert_eq!(outline(&root, ".", false, 50).unwrap().files.len(), 3);
+}
