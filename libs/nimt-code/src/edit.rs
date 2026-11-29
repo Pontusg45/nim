@@ -181,13 +181,19 @@ fn gap_blank(p: &Parsed, d: &Decl, multiline: bool) -> bool {
 type Inserted = (String, Range<usize>);
 
 fn ins_after(p: &Parsed, d: &Decl, b: &Block) -> Inserted {
-    let indent = indent_at(&p.text, d.start);
+    ins_after_span(p, d.start..d.end, Some(d), b)
+}
+
+/// After the span `s`; `d` (a declaration) decides on a separating blank line,
+/// statements (None) get none.
+fn ins_after_span(p: &Parsed, s: Range<usize>, d: Option<&Decl>, b: &Block) -> Inserted {
+    let indent = indent_at(&p.text, s.start);
     let body = place(b, &indent);
-    let blank = gap_blank(p, d, body.contains('\n'));
-    let e = eol(&p.text, d.end);
-    let rest = p.text[d.end..e].trim_start_matches([' ', '\t']);
+    let blank = d.is_some_and(|d| gap_blank(p, d, body.contains('\n')));
+    let e = eol(&p.text, s.end);
+    let rest = p.text[s.end..e].trim_start_matches([' ', '\t']);
     let rest = rest.strip_prefix(',').unwrap_or(rest);
-    let pos = if is_blank(rest) { e } else { d.end };
+    let pos = if is_blank(rest) { e } else { s.end };
     let ins = format!("\n{}{indent}{body}", if blank { "\n" } else { "" });
     let start = pos + 1 + usize::from(blank) + indent.len();
     let mut out = p.text.clone();
@@ -195,19 +201,19 @@ fn ins_after(p: &Parsed, d: &Decl, b: &Block) -> Inserted {
     (out, start..start + body.len())
 }
 
-fn ins_before(p: &Parsed, d: &Decl, b: &Block) -> Inserted {
-    let indent = indent_at(&p.text, d.start);
+fn ins_before_span(p: &Parsed, s: Range<usize>, d: Option<&Decl>, b: &Block) -> Inserted {
+    let indent = indent_at(&p.text, s.start);
     let body = place(b, &indent);
-    let blank = gap_blank(p, d, body.contains('\n'));
-    let ls = line_start(&p.text, d.start);
+    let blank = d.is_some_and(|d| gap_blank(p, d, body.contains('\n')));
+    let ls = line_start(&p.text, s.start);
     let sep = if blank { "\n\n" } else { "\n" };
     let mut out = p.text.clone();
-    if is_blank(&p.text[ls..d.start]) {
+    if is_blank(&p.text[ls..s.start]) {
         out.insert_str(ls, &format!("{indent}{body}{sep}"));
         (out, ls + indent.len()..ls + indent.len() + body.len())
     } else {
-        out.insert_str(d.start, &format!("{body}{sep}{indent}"));
-        (out, d.start..d.start + body.len())
+        out.insert_str(s.start, &format!("{body}{sep}{indent}"));
+        (out, s.start..s.start + body.len())
     }
 }
 
@@ -529,49 +535,222 @@ fn simple(root: &Root, rel: &str, lang: Language, old: String, new: String, crlf
 }
 
 // ---------------------------------------------------------------------------
-// Tools
+// Working set: files edited in memory, validated and written once.
 
-/// Replace a declaration. The replaced range is its full anchor span (doc
-/// comments, attributes and `export` included): `new_text` must contain them
-/// to keep them. Indentation is adapted to the declaration's position.
-pub fn replace_symbol(root: &Root, path: &str, name: &str, new_text: &str, dry_run: bool) -> Res<EditResult> {
-    let (rel, p, crlf) = load_eol(root, path)?;
+struct FileState {
+    rel: String,
+    lang: Language,
+    orig: Option<String>,
+    cur: String,
+    crlf: bool,
+}
+
+/// The files an operation (or a batch) touches, as LF-normalised texts.
+#[derive(Default)]
+struct Work {
+    files: Vec<FileState>,
+}
+
+impl Work {
+    fn get(&self, rel: &str) -> Option<&FileState> {
+        self.files.iter().find(|f| f.rel == rel)
+    }
+
+    /// The current text of `path` (loaded from disk on first use), parsed.
+    fn open(&mut self, root: &Root, path: &str) -> Res<(String, Parsed)> {
+        let (_, rel) = root.resolve(path)?;
+        if let Some(f) = self.get(&rel) {
+            let p = parse_file(f.cur.clone(), f.lang).ok_or_else(|| format!("{rel}: could not parse (after the earlier edits)"))?;
+            return Ok((rel, p));
+        }
+        let (rel, p, crlf) = load_eol(root, path)?;
+        self.files.push(FileState { rel: rel.clone(), lang: lang_of(&rel), orig: Some(p.text.clone()), cur: p.text.clone(), crlf });
+        Ok((rel, p))
+    }
+
+    /// Register `rel` if it exists on disk; false when it does not.
+    fn ensure(&mut self, root: &Root, rel: &str) -> Res<bool> {
+        if self.get(rel).is_some() {
+            return Ok(true);
+        }
+        if !root.dir().join(rel).exists() {
+            return Ok(false);
+        }
+        let (text, lang) = root.read(rel)?;
+        let crlf = is_crlf(&text);
+        let text = to_lf(&text);
+        self.files.push(FileState { rel: rel.to_string(), lang, orig: Some(text.clone()), cur: text, crlf });
+        Ok(true)
+    }
+
+    fn set(&mut self, rel: &str, text: String) {
+        if let Some(f) = self.files.iter_mut().find(|f| f.rel == rel) {
+            f.cur = text;
+        }
+    }
+
+    fn create(&mut self, rel: &str, lang: Language, text: String, crlf: bool) {
+        self.files.push(FileState { rel: rel.to_string(), lang, orig: None, cur: text, crlf });
+    }
+
+    /// Untouched so far (its text equals what is on disk).
+    fn pristine(&self, rel: &str) -> bool {
+        self.get(rel).is_some_and(|f| f.orig.as_deref() == Some(f.cur.as_str()))
+    }
+
+    fn changes(self) -> Vec<FileChange> {
+        self.files.into_iter().map(|f| FileChange { rel: f.rel, lang: f.lang, old: f.orig, new: f.cur, crlf: f.crlf }).collect()
+    }
+}
+
+fn finish(root: &Root, w: Work, dry_run: bool, focus: Option<(String, Range<usize>)>) -> Res<EditResult> {
+    commit(root, w.changes(), dry_run, focus.as_ref().map(|(f, r)| (f.as_str(), r.clone())))
+}
+
+// ---------------------------------------------------------------------------
+// Operations (shared by the single tools and `apply_edits`)
+
+type Focus = (String, Range<usize>);
+
+fn op_replace(w: &mut Work, root: &Root, path: &str, name: &str, new_text: &str) -> Res<Focus> {
+    let (rel, p) = w.open(root, path)?;
     let d = unique(&p, &rel, name)?;
     let new_text = to_lf(new_text);
     let body = place(&Block::Raw(&new_text), &indent_at(&p.text, d.start));
     let mut new = p.text.clone();
     new.replace_range(d.start..d.end, &body);
-    simple(root, &rel, lang_of(&rel), p.text.clone(), new, crlf, dry_run, Some(d.start..d.start + body.len()))
+    let r = d.start..d.start + body.len();
+    w.set(&rel, new);
+    Ok((rel, r))
 }
 
-/// Where `insert` puts its text.
-#[derive(Debug, Clone)]
-pub enum InsertAt {
-    After(String),
-    Before(String),
-    /// Into the body of the named declaration, at the end (true) or start.
-    Inside(String, bool),
+fn op_edit_in(w: &mut Work, root: &Root, path: &str, name: &str, old: &str, new: &str, occurrence: Option<usize>) -> Res<Focus> {
+    let (rel, p) = w.open(root, path)?;
+    let d = unique(&p, &rel, name)?;
+    let (old, new) = (to_lf(old), to_lf(new));
+    if old.is_empty() {
+        return Err(format!("{rel}: `old` must not be empty"));
+    }
+    let span = &p.text[d.start..d.end];
+    let hits: Vec<usize> = span.match_indices(old.as_str()).map(|(i, _)| d.start + i).collect();
+    let (l0, l1) = (p.lines.line(d.start), p.lines.line(d.end.saturating_sub(1).max(d.start)));
+    let at = match (hits.as_slice(), occurrence) {
+        ([], _) => return Err(format!("{rel}: `old` not found in {} (lines {l0}-{l1}); it must match the source text exactly, including whitespace", d.qname)),
+        (_, Some(0)) => return Err("occurrence is 1-based".to_string()),
+        (h, Some(n)) if n > h.len() => return Err(format!("{rel}: occurrence {n} requested but `old` occurs {} time(s) in {}", h.len(), d.qname)),
+        (h, Some(n)) => h[n - 1],
+        ([one], None) => *one,
+        (h, None) => {
+            let lines: Vec<String> = h.iter().enumerate().map(|(i, &o)| format!("#{} line {}", i + 1, p.lines.line(o))).collect();
+            return Err(format!("{rel}: `old` is ambiguous: {} matches in {} ({}); pass occurrence=N or a longer `old`", h.len(), d.qname, lines.join(", ")));
+        }
+    };
+    let mut text = p.text.clone();
+    text.replace_range(at..at + old.len(), &new);
+    let end = (d.end + new.len()).saturating_sub(old.len());
+    w.set(&rel, text);
+    Ok((rel, d.start..end))
 }
 
-pub fn insert(root: &Root, path: &str, text: &str, at: InsertAt, dry_run: bool) -> Res<EditResult> {
-    let (rel, p, crlf) = load_eol(root, path)?;
+/// Statement selector inside a declaration.
+enum Sel<'a> {
+    Line(usize),
+    Contains(&'a str),
+}
+
+/// Span of the statement selected inside `d` (the innermost anchor around the
+/// line, or around the first occurrence of the text, within the body).
+fn stmt_span(p: &Parsed, rel: &str, d: &Decl, sel: &Sel) -> Res<Range<usize>> {
+    let (bs, be) = d.body.ok_or_else(|| format!("{rel}: {} has no body to find statements in", d.qname))?;
+    let off = match sel {
+        Sel::Line(l) => {
+            let l = *l;
+            if l == 0 || l > p.lines.starts.len() {
+                return Err(format!("{rel}: line {l} out of range"));
+            }
+            let ls = p.lines.starts[l - 1];
+            let le = p.lines.starts.get(l).copied().unwrap_or(p.text.len());
+            let off = ls + p.text[ls..le].len() - p.text[ls..le].trim_start().len();
+            if off < bs || off >= be {
+                return Err(format!("{rel}: line {l} is not inside the body of {} (lines {}-{})", d.qname, p.lines.line(bs), p.lines.line(be.saturating_sub(1))));
+            }
+            off
+        }
+        Sel::Contains(t) => {
+            let t = to_lf(t);
+            if t.is_empty() {
+                return Err(format!("{rel}: `contains` must not be empty"));
+            }
+            bs + 1 + p.text[bs + 1..be].find(t.as_str()).ok_or_else(|| format!("{rel}: no statement in {} contains `{t}`", d.qname))?
+        }
+    };
+    let a = &p.tree.anchors;
+    (0..a.len())
+        .filter(|&i| {
+            let (s, e) = (a[i].span.0 as usize, a[i].span.1 as usize);
+            s >= bs + 1 && e <= be && s <= off && off < e
+        })
+        .min_by_key(|&i| a[i].span.1 - a[i].span.0)
+        .map(|i| a[i].span.0 as usize..a[i].span.1 as usize)
+        .ok_or_else(|| format!("{rel}: no statement found at that position in {}", d.qname))
+}
+
+/// `name:LINE` -> (name, Some(LINE)); anything else unchanged.
+fn split_line_sel(s: &str) -> (&str, Option<usize>) {
+    match s.rsplit_once(':') {
+        Some((n, l)) if !n.is_empty() && !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()) => (n, l.parse().ok()),
+        _ => (s, None),
+    }
+}
+
+fn op_insert(w: &mut Work, root: &Root, path: &str, text: &str, at: &InsertAt) -> Res<Focus> {
+    let (rel, p) = w.open(root, path)?;
     let lang = lang_of(&rel);
     let text = to_lf(text);
     let b = Block::Raw(&text);
-    let (new, r) = match &at {
-        InsertAt::After(n) => ins_after(&p, unique(&p, &rel, n)?, &b),
-        InsertAt::Before(n) => ins_before(&p, unique(&p, &rel, n)?, &b),
+    let stmt = |name: &str, sel: Sel| -> Res<Range<usize>> { stmt_span(&p, &rel, unique(&p, &rel, name)?, &sel) };
+    let (new, r) = match at {
+        InsertAt::After(n) | InsertAt::Before(n) if split_line_sel(n).1.is_some() => {
+            let (name, line) = split_line_sel(n);
+            let s = stmt(name, Sel::Line(line.unwrap()))?;
+            if matches!(at, InsertAt::After(_)) { ins_after_span(&p, s, None, &b) } else { ins_before_span(&p, s, None, &b) }
+        }
+        InsertAt::After(n) => {
+            let d = unique(&p, &rel, n)?;
+            ins_after_span(&p, d.start..d.end, Some(d), &b)
+        }
+        InsertAt::Before(n) => {
+            let d = unique(&p, &rel, n)?;
+            ins_before_span(&p, d.start..d.end, Some(d), &b)
+        }
+        InsertAt::AfterText(n, t) => ins_after_span(&p, stmt(n, Sel::Contains(t))?, None, &b),
+        InsertAt::BeforeText(n, t) => ins_before_span(&p, stmt(n, Sel::Contains(t))?, None, &b),
         InsertAt::Inside(n, end) => ins_inside(&p, unique(&p, &rel, n)?, lang, &b, *end).map_err(|e| format!("{rel}: {e}"))?,
     };
-    simple(root, &rel, lang, p.text.clone(), new, crlf, dry_run, Some(r))
+    w.set(&rel, new);
+    Ok((rel, r))
 }
 
-/// Delete a declaration with its doc comments, whole lines like the editor.
-pub fn delete_symbol(root: &Root, path: &str, name: &str, dry_run: bool) -> Res<EditResult> {
-    let (rel, p, crlf) = load_eol(root, path)?;
+/// Build an `InsertAt` from the tool arguments.
+pub fn insert_at(after: Option<&str>, before: Option<&str>, inside: Option<&str>, contains: Option<&str>, position_end: bool) -> Res<InsertAt> {
+    let s = |x: Option<&str>| x.map(str::to_string);
+    match (s(after), s(before), s(inside), s(contains)) {
+        (Some(n), None, None, None) => Ok(InsertAt::After(n)),
+        (None, Some(n), None, None) => Ok(InsertAt::Before(n)),
+        (None, None, Some(n), None) => Ok(InsertAt::Inside(n, position_end)),
+        (Some(n), None, None, Some(t)) if split_line_sel(&n).1.is_none() => Ok(InsertAt::AfterText(n, t)),
+        (None, Some(n), None, Some(t)) if split_line_sel(&n).1.is_none() => Ok(InsertAt::BeforeText(n, t)),
+        (_, _, _, Some(_)) => Err("`contains` goes with exactly one of `after`/`before` holding a plain declaration name (not name:LINE, not `inside`)".to_string()),
+        _ => Err("give exactly one of `after`, `before`, `inside`".to_string()),
+    }
+}
+
+fn op_delete(w: &mut Work, root: &Root, path: &str, name: &str) -> Res<()> {
+    let (rel, p) = w.open(root, path)?;
     let d = unique(&p, &rel, name)?;
     let (new, _) = remove_range(&p.text, d.start..d.end);
-    simple(root, &rel, lang_of(&rel), p.text.clone(), new, crlf, dry_run, None)
+    w.set(&rel, new);
+    Ok(())
 }
 
 fn apply_ranges(text: &str, hits: &[Range<usize>], new: &str) -> String {
@@ -586,11 +765,10 @@ fn apply_ranges(text: &str, hits: &[Range<usize>], new: &str) -> String {
     out
 }
 
-/// Scope-aware in-file rename of a declaration; same-named identifiers in
-/// other files are reported (`textual_matches`), not changed.
-pub fn rename(root: &Root, path: &str, name: &str, new_name: &str, dry_run: bool) -> Res<EditResult> {
+/// (focus, identifier renamed, whether the rename was scope-resolved)
+fn op_rename(w: &mut Work, root: &Root, path: &str, name: &str, new_name: &str) -> Res<(Focus, String, bool)> {
     check_ident(new_name)?;
-    let (rel, p, crlf) = load_eol(root, path)?;
+    let (rel, p) = w.open(root, path)?;
     let lang = lang_of(&rel);
     let d = unique(&p, &rel, name)?;
     let base = name.rsplit_once('#').map_or(name, |x| x.0);
@@ -607,26 +785,90 @@ pub fn rename(root: &Root, path: &str, name: &str, new_name: &str, dry_run: bool
     let delta = new_name.len() as isize - word.len() as isize;
     let moved = |pos: usize| (pos as isize + delta * hits.iter().filter(|r| r.end <= pos).count() as isize) as usize;
     let focus = moved(d.start)..moved(d.end);
-    let mut res = simple(root, &rel, lang, p.text.clone(), new, crlf, dry_run, Some(focus))?;
+    w.set(&rel, new);
+    Ok(((rel, focus), word.to_string(), scoped))
+}
+
+/// Same-named identifiers in files other than `skip` (not changed).
+fn other_file_matches(root: &Root, skip: &dyn Fn(&str) -> bool, word: &str, out: &mut Vec<RefSite>) {
     for f in root.source_files() {
-        if f == rel {
+        if skip(&f) {
             continue;
         }
         let Ok((text, _)) = root.read(&f) else { continue };
         let ls = Lines::new(&text);
         for o in word_matches(&text, word) {
-            if res.textual_matches.len() >= MATCH_CAP {
-                break;
+            if out.len() >= MATCH_CAP {
+                return;
             }
-            res.textual_matches.push(site(&f, &ls, &text, o, false));
+            out.push(site(&f, &ls, &text, o, false));
         }
     }
+}
+
+const OTHER_FILES_NOTE: &str = "textual_matches in other files were NOT changed; review them";
+
+// ---------------------------------------------------------------------------
+// Tools
+
+/// Replace a declaration. The replaced range is its full anchor span (doc
+/// comments, attributes and `export` included): `new_text` must contain them
+/// to keep them. Indentation is adapted to the declaration's position.
+pub fn replace_symbol(root: &Root, path: &str, name: &str, new_text: &str, dry_run: bool) -> Res<EditResult> {
+    let mut w = Work::default();
+    let f = op_replace(&mut w, root, path, name, new_text)?;
+    finish(root, w, dry_run, Some(f))
+}
+
+/// Exact-substring replace inside one declaration's span: the default tool for
+/// small changes. `old` must occur once (or pick `occurrence`, 1-based).
+pub fn edit_in_symbol(root: &Root, path: &str, name: &str, old: &str, new: &str, occurrence: Option<usize>, dry_run: bool) -> Res<EditResult> {
+    let mut w = Work::default();
+    let f = op_edit_in(&mut w, root, path, name, old, new, occurrence)?;
+    finish(root, w, dry_run, Some(f))
+}
+
+/// Where `insert` puts its text.
+#[derive(Debug, Clone)]
+pub enum InsertAt {
+    /// After a declaration (`name`), or after the statement on a line inside
+    /// one (`name:LINE`).
+    After(String),
+    Before(String),
+    /// After / before the first statement of the declaration containing the text.
+    AfterText(String, String),
+    BeforeText(String, String),
+    /// Into the body of the named declaration, at the end (true) or start.
+    Inside(String, bool),
+}
+
+pub fn insert(root: &Root, path: &str, text: &str, at: InsertAt, dry_run: bool) -> Res<EditResult> {
+    let mut w = Work::default();
+    let f = op_insert(&mut w, root, path, text, &at)?;
+    finish(root, w, dry_run, Some(f))
+}
+
+/// Delete a declaration with its doc comments, whole lines like the editor.
+pub fn delete_symbol(root: &Root, path: &str, name: &str, dry_run: bool) -> Res<EditResult> {
+    let mut w = Work::default();
+    op_delete(&mut w, root, path, name)?;
+    finish(root, w, dry_run, None)
+}
+
+/// Scope-aware in-file rename of a declaration; same-named identifiers in
+/// other files are reported (`textual_matches`), not changed.
+pub fn rename(root: &Root, path: &str, name: &str, new_name: &str, dry_run: bool) -> Res<EditResult> {
+    let mut w = Work::default();
+    let (f, word, scoped) = op_rename(&mut w, root, path, name, new_name)?;
+    let rel = f.0.clone();
+    let mut res = finish(root, w, dry_run, Some(f))?;
+    other_file_matches(root, &|f| f == rel, &word, &mut res.textual_matches);
     let mut notes = Vec::new();
     if !scoped {
         notes.push("not scope-resolvable: renamed every same-named identifier in the file".to_string());
     }
     if !res.textual_matches.is_empty() {
-        notes.push("textual_matches in other files were NOT changed; review them".to_string());
+        notes.push(OTHER_FILES_NOTE.to_string());
     }
     res.note = (!notes.is_empty()).then(|| notes.join("; "));
     Ok(res)
@@ -636,7 +878,19 @@ pub fn rename(root: &Root, path: &str, name: &str, new_name: &str, dry_run: bool
 /// same file, or into `to_path` (after `after`, else appended). In a nimt repo
 /// the move is recorded as an intent so the next commit keeps its identity.
 pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, after: Option<&str>, dry_run: bool) -> Res<EditResult> {
-    let (rel, p, crlf) = load_eol(root, path)?;
+    let mut w = Work::default();
+    let (f, intent) = op_move(&mut w, root, path, name, to_path, after)?;
+    let mut res = finish(root, w, dry_run, Some(f))?;
+    if let Some(i) = intent {
+        res.intent_recorded = (!dry_run).then(|| nimt_store::Repo::open(root.dir()).and_then(|r| r.record_intent(i)).is_ok());
+    }
+    Ok(res)
+}
+
+fn op_move(w: &mut Work, root: &Root, path: &str, name: &str, to_path: Option<&str>, after: Option<&str>) -> Res<(Focus, Option<Intent>)> {
+    let (rel, p) = w.open(root, path)?;
+    let crlf = w.get(&rel).is_some_and(|f| f.crlf);
+    let pristine = w.pristine(&rel);
     let lang = lang_of(&rel);
     let d = unique(&p, &rel, name)?;
     let src_indent = indent_at(&p.text, d.start);
@@ -647,7 +901,6 @@ pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, a
         None => None,
     };
     let same = to_rel.as_ref().is_none_or(|t| *t == rel);
-    let mut changes;
     let focus_file;
     let focus;
     if same {
@@ -665,7 +918,7 @@ pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, a
             _ => return Err(format!("{rel}: `{after}` is ambiguous after removing {name}")),
         };
         let (new, r) = ins_after(&p1, a1, &block);
-        changes = vec![FileChange { rel: rel.clone(), lang, old: Some(p.text.clone()), new, crlf }];
+        w.set(&rel, new);
         focus_file = rel.clone();
         focus = r;
     } else {
@@ -674,10 +927,11 @@ pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, a
         if dlang != lang {
             return Err(format!("{to_rel}: cannot move between different languages"));
         }
-        let dabs = root.dir().join(&to_rel);
-        let dtext = if dabs.exists() { Some(root.read(&to_rel)?.0) } else { None };
-        let dcrlf = dtext.as_deref().map_or(crlf, |t| if t.contains('\n') { is_crlf(t) } else { crlf });
-        let dtext = dtext.map(|t| to_lf(&t));
+        let exists = w.ensure(root, &to_rel)?;
+        let (dtext, dcrlf) = match w.get(&to_rel).filter(|_| exists) {
+            Some(f) => (Some(f.cur.clone()), if f.cur.contains('\n') { f.crlf } else { crlf }),
+            None => (None, crlf),
+        };
         let (new, r) = match (&dtext, after) {
             (Some(t), Some(a)) => {
                 let pd = parse_file(t.clone(), lang).ok_or_else(|| format!("{to_rel}: could not parse"))?;
@@ -696,20 +950,139 @@ pub fn move_symbol(root: &Root, path: &str, name: &str, to_path: Option<&str>, a
                 (out, s..s + body.len())
             }
         };
-        changes = vec![
-            FileChange { rel: rel.clone(), lang, old: Some(p.text.clone()), new: removed, crlf },
-            FileChange { rel: to_rel.clone(), lang, old: dtext, new, crlf: dcrlf },
-        ];
+        w.set(&rel, removed);
+        if exists {
+            w.set(&to_rel, new);
+            if let Some(f) = w.files.iter_mut().find(|f| f.rel == to_rel) {
+                f.crlf = dcrlf;
+            }
+        } else {
+            w.create(&to_rel, lang, new, dcrlf);
+        }
         focus_file = to_rel;
         focus = r;
     }
-    let intent = move_intent(root, &rel, &p, d, &focus_file);
-    let mut res = commit(root, std::mem::take(&mut changes), dry_run, Some((&focus_file, focus)))?;
-    if let Some(i) = intent {
-        res.intent_recorded = (!dry_run).then(|| nimt_store::Repo::open(root.dir()).and_then(|r| r.record_intent(i)).is_ok());
+    // The intent pins HEAD identity of the anchor as it is on disk: only
+    // meaningful when this file was not edited earlier in the batch.
+    let intent = if pristine { move_intent(root, &rel, &p, d, &focus_file) } else { None };
+    Ok(((focus_file, focus), intent))
+}
+
+// ---------------------------------------------------------------------------
+// apply_edits
+
+/// One step of `apply_edits`; `op` selects the tool and the other fields are
+/// that tool's arguments.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Op {
+    ReplaceSymbol { path: String, name: String, new_text: String },
+    EditInSymbol { path: String, name: String, old: String, new: String, occurrence: Option<usize> },
+    Insert {
+        path: String,
+        text: String,
+        after: Option<String>,
+        before: Option<String>,
+        inside: Option<String>,
+        contains: Option<String>,
+        position: Option<String>,
+    },
+    DeleteSymbol { path: String, name: String },
+    Rename { path: String, name: String, new_name: String },
+    MoveSymbol { path: String, name: String, to_path: Option<String>, after: Option<String> },
+}
+
+impl Op {
+    fn label(&self) -> &'static str {
+        match self {
+            Op::ReplaceSymbol { .. } => "replace_symbol",
+            Op::EditInSymbol { .. } => "edit_in_symbol",
+            Op::Insert { .. } => "insert",
+            Op::DeleteSymbol { .. } => "delete_symbol",
+            Op::Rename { .. } => "rename",
+            Op::MoveSymbol { .. } => "move_symbol",
+        }
     }
+}
+
+/// Apply `ops` in order on in-memory texts (names are re-resolved against the
+/// evolving text), validate every touched file once against its original, then
+/// write all files together. Any failure leaves every file untouched.
+pub fn apply_edits(root: &Root, ops: &[Op], dry_run: bool) -> Res<EditResult> {
+    if ops.is_empty() {
+        return Err("apply_edits: `edits` is empty".to_string());
+    }
+    let mut w = Work::default();
+    let mut intents = Vec::new();
+    let mut words: Vec<(String, String)> = Vec::new(); // (file, renamed identifier)
+    let mut touched: Vec<(usize, String)> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        let fail = |e: String| format!("apply_edits refused at op {} ({}): {e}; nothing was written", i + 1, op.label());
+        let rel = match op {
+            Op::ReplaceSymbol { path, name, new_text } => op_replace(&mut w, root, path, name, new_text).map(|f| f.0),
+            Op::EditInSymbol { path, name, old, new, occurrence } => op_edit_in(&mut w, root, path, name, old, new, *occurrence).map(|f| f.0),
+            Op::Insert { path, text, after, before, inside, contains, position } => {
+                let end = match position.as_deref() {
+                    None | Some("end") => true,
+                    Some("start") => false,
+                    Some(o) => return Err(fail(format!("position must be \"start\" or \"end\", got `{o}`"))),
+                };
+                insert_at(after.as_deref(), before.as_deref(), inside.as_deref(), contains.as_deref(), end)
+                    .and_then(|at| op_insert(&mut w, root, path, text, &at))
+                    .map(|f| f.0)
+            }
+            Op::DeleteSymbol { path, name } => op_delete(&mut w, root, path, name).and_then(|_| root.resolve(path).map(|x| x.1)),
+            Op::Rename { path, name, new_name } => op_rename(&mut w, root, path, name, new_name).map(|(f, word, _)| {
+                words.push((f.0.clone(), word));
+                f.0
+            }),
+            Op::MoveSymbol { path, name, to_path, after } => op_move(&mut w, root, path, name, to_path.as_deref(), after.as_deref()).map(|(f, intent)| {
+                intents.extend(intent);
+                f.0
+            }),
+        }
+        .map_err(fail)?;
+        touched.push((i + 1, rel));
+        if let Op::MoveSymbol { path, .. } = op {
+            if let Ok((_, src)) = root.resolve(path) {
+                touched.push((i + 1, src));
+            }
+        }
+    }
+    let mut res = commit(root, w.changes(), dry_run, None).map_err(|e| {
+        let culprit: Vec<String> = touched
+            .iter()
+            .filter(|(_, rel)| e.starts_with(&format!("{rel}:")))
+            .map(|(i, _)| format!("#{i} ({})", ops[i - 1].label()))
+            .collect();
+        if culprit.is_empty() {
+            format!("apply_edits refused: {e}")
+        } else {
+            let mut seen = culprit;
+            seen.dedup();
+            format!("apply_edits refused: {e}; ops touching that file: {}; nothing was written", seen.join(", "))
+        }
+    })?;
+    if !dry_run && !intents.is_empty() {
+        let repo = nimt_store::Repo::open(root.dir());
+        res.intent_recorded = Some(match repo {
+            Ok(r) => intents.into_iter().all(|i| r.record_intent(i).is_ok()),
+            Err(_) => false,
+        });
+    }
+    let files = res.files.clone();
+    for (_, word) in &words {
+        other_file_matches(root, &|f| files.iter().any(|x| x == f), word, &mut res.textual_matches);
+    }
+    let mut note = format!("{} op(s) applied{}", ops.len(), if dry_run { " (dry run)" } else { "" });
+    if !res.textual_matches.is_empty() {
+        note.push_str("; ");
+        note.push_str(OTHER_FILES_NOTE);
+    }
+    res.note = Some(note);
     Ok(res)
 }
+
 
 fn resolve_dest(root: &Root, to: &str) -> Res<String> {
     if let Ok((_, rel)) = root.resolve(to) {

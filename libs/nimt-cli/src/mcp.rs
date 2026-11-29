@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use nimt_code::edit::{self, InsertAt};
+use nimt_code::edit;
 use nimt_code::history;
 use nimt_code::tools::{self, RefTarget, Root, SymbolIndex};
 use serde_json::{json, Value};
@@ -103,6 +103,22 @@ pub fn code_command() -> Command {
                 .arg(dry()),
         )
         .subcommand(
+            Command::new("edit-in-symbol")
+                .about("Replace an exact substring inside one declaration (default for small changes)")
+                .arg(Arg::new("path").required(true))
+                .arg(Arg::new("name").required(true))
+                .arg(Arg::new("old").required(true))
+                .arg(Arg::new("new").required(true))
+                .arg(Arg::new("occurrence").long("occurrence").value_parser(clap::value_parser!(usize)))
+                .arg(dry()),
+        )
+        .subcommand(
+            Command::new("apply-edits")
+                .about("Apply a JSON array of edit ops atomically (from --edits JSON or stdin)")
+                .arg(Arg::new("edits").long("edits").help("JSON array of {op, ...} objects (default: read stdin)"))
+                .arg(dry()),
+        )
+        .subcommand(
             Command::new("insert")
                 .about("Insert text after/before/inside a declaration")
                 .arg(Arg::new("path").required(true))
@@ -111,6 +127,7 @@ pub fn code_command() -> Command {
                 .arg(Arg::new("after").long("after").conflicts_with_all(["before", "inside"]))
                 .arg(Arg::new("before").long("before").conflicts_with("inside"))
                 .arg(Arg::new("inside").long("inside"))
+                .arg(Arg::new("contains").long("contains").help("With --after/--before NAME: anchor on the first statement containing this text (or use NAME:LINE)"))
                 .arg(Arg::new("position").long("position").value_parser(["start", "end"]))
                 .arg(dry()),
         )
@@ -175,11 +192,34 @@ fn edit_tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {"path": path, "name": name, "new_text": {"type": "string", "description": "Complete replacement declaration, incl. doc comment/attributes"}, "dry_run": dry}, "required": ["path", "name", "new_text"]}
         }),
         json!({
+            "name": "edit_in_symbol",
+            "description": d("DEFAULT for small changes: replace the exact substring `old` with `new` inside one declaration's span (whitespace must match the source; copy it from `symbol`). Errors if `old` is missing, or if it occurs more than once without `occurrence` (the error lists each match's line; occurrence is 1-based). Prefer this over replace_symbol, which needs the whole declaration."),
+            "inputSchema": {"type": "object", "properties": {"path": path, "name": name, "old": {"type": "string", "description": "Exact text to replace, found within the declaration"}, "new": {"type": "string", "description": "Replacement text"}, "occurrence": {"type": "integer", "description": "1-based match to replace when `old` occurs several times"}, "dry_run": dry}, "required": ["path", "name", "old", "new"]}
+        }),
+        json!({
+            "name": "apply_edits",
+            "description": d("Apply several edits across one or more files as one atomic batch. Ops run in order on in-memory text (names are re-resolved after each op, so later ops see earlier results); each touched file is validated once at the end, then all files are written together. If any op fails or a file would get new syntax errors, NOTHING is written and the error names the op. Returns one combined diff. Each edit is an object with `op` = replace_symbol | edit_in_symbol | insert | delete_symbol | rename | move_symbol plus that tool's arguments (path, name, ...)."),
+            "inputSchema": {"type": "object", "properties": {
+                "edits": {"type": "array", "minItems": 1, "description": "Operations in order", "items": {"type": "object", "properties": {
+                    "op": {"type": "string", "enum": ["replace_symbol", "edit_in_symbol", "insert", "delete_symbol", "rename", "move_symbol"]},
+                    "path": path, "name": name,
+                    "new_text": {"type": "string", "description": "replace_symbol"},
+                    "old": {"type": "string", "description": "edit_in_symbol"}, "new": {"type": "string", "description": "edit_in_symbol"}, "occurrence": {"type": "integer", "description": "edit_in_symbol"},
+                    "text": {"type": "string", "description": "insert"}, "after": {"type": "string", "description": "insert / move_symbol"}, "before": {"type": "string", "description": "insert"},
+                    "inside": {"type": "string", "description": "insert"}, "contains": {"type": "string", "description": "insert"}, "position": {"type": "string", "enum": ["start", "end"], "description": "insert"},
+                    "new_name": {"type": "string", "description": "rename"}, "to_path": {"type": "string", "description": "move_symbol"}},
+                    "required": ["op", "path"]}},
+                "dry_run": dry}, "required": ["edits"]}
+        }),
+        json!({
             "name": "insert",
-            "description": d("Insert a declaration or statement relative to a named declaration: exactly one of `after`, `before`, or `inside` (into its class/impl/function body, at `position` end (default) or start). Indentation and blank-line conventions of the surroundings are matched; new_text needs no indentation."),
+            "description": d("Insert a declaration or statement: exactly one of `after`, `before`, or `inside` (into a class/impl/function body, at `position` end (default) or start). `after`/`before` take a declaration name (`Cart.checkout`) or, to anchor on a statement, `Cart.checkout:LINE` (the statement on that line inside it) or a plain name plus `contains` (the first statement inside it containing that text). Indentation and blank-line conventions of the surroundings are matched; text needs no indentation."),
             "inputSchema": {"type": "object", "properties": {
                 "path": path, "text": {"type": "string", "description": "Text to insert (one or more declarations/statements)"},
-                "after": name, "before": name, "inside": name,
+                "after": {"type": "string", "description": "Declaration name, or `name:LINE` to insert after the statement on that line inside the declaration"},
+                "before": {"type": "string", "description": "Declaration name, or `name:LINE` to insert before the statement on that line inside the declaration"},
+                "contains": {"type": "string", "description": "With after/before and a plain name: anchor on the first statement inside that declaration containing this text"},
+                "inside": name,
                 "position": {"type": "string", "enum": ["start", "end"], "description": "With `inside`: where in the body (default end)"},
                 "dry_run": dry}, "required": ["path", "text"]}
         }),
@@ -395,14 +435,23 @@ fn call_tool_inner(root: &Root, index: &mut SymbolIndex, name: &str, a: &Value) 
                 Some("start") => false,
                 Some(o) => return Err(anyhow!("position must be \"start\" or \"end\", got `{o}`")),
             };
-            let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
-            let at = match (s("after"), s("before"), s("inside")) {
-                (Some(n), None, None) => InsertAt::After(n),
-                (None, Some(n), None) => InsertAt::Before(n),
-                (None, None, Some(n)) => InsertAt::Inside(n, end),
-                _ => return Err(anyhow!("give exactly one of `after`, `before`, `inside`")),
-            };
+            let s = |k: &str| a.get(k).and_then(Value::as_str);
+            let at = edit::insert_at(s("after"), s("before"), s("inside"), s("contains"), end).map_err(|e| anyhow!(e))?;
             to_json(edit::insert(root, get_str(a, "path")?, get_str(a, "text")?, at, dry_run(a)))
+        }
+        "edit_in_symbol" => to_json(edit::edit_in_symbol(
+            root,
+            get_str(a, "path")?,
+            get_str(a, "name")?,
+            get_str(a, "old")?,
+            get_str(a, "new")?,
+            get_usize(a, "occurrence")?,
+            dry_run(a),
+        )),
+        "apply_edits" => {
+            let ops: Vec<edit::Op> = serde_json::from_value(a.get("edits").cloned().ok_or_else(|| anyhow!("missing argument `edits`"))?)
+                .map_err(|e| anyhow!("invalid `edits`: {e}"))?;
+            to_json(edit::apply_edits(root, &ops, dry_run(a)))
         }
         "delete_symbol" => to_json(edit::delete_symbol(root, get_str(a, "path")?, get_str(a, "name")?, dry_run(a))),
         "rename" => to_json(edit::rename(root, get_str(a, "path")?, get_str(a, "name")?, get_str(a, "new_name")?, dry_run(a))),
@@ -472,7 +521,7 @@ fn handle(root: &Root, index: &mut SymbolIndex, msg: &Value) -> Option<Value> {
 
 const INSTRUCTIONS: &str = "nimt: declaration-level tools for TypeScript, TSX and Rust. \
 1. Use outline (skeleton=true) and symbol to read code instead of whole files; find_symbol when you only know part of a name; context/references for stack traces and call sites. \
-2. Change code with replace_symbol/insert/delete_symbol/rename/move_symbol/extract_function rather than rewriting files; they refuse edits that would not parse. Use dry_run=true to preview. \
+2. Change code with edit_in_symbol (small changes), apply_edits (several edits, atomic), replace_symbol/insert/delete_symbol/rename/move_symbol/extract_function rather than rewriting files; they refuse edits that would not parse. Use dry_run=true to preview. \
 3. Names are dotted (Cart.checkout); on a miss the error lists close names; name#LINE disambiguates. \
 4. In a nimt repository, history/blame explain why code changed and changes lists uncommitted declaration-level edits.";
 
@@ -510,12 +559,12 @@ pub fn run_code(m: &ArgMatches) -> Result<()> {
     let mut index = SymbolIndex::new(root.clone());
     let (tool, sub) = m.subcommand().expect("required");
     let mut a = serde_json::Map::new();
-    for key in ["path", "name", "query", "new_name", "to_path", "after", "before", "inside", "position", "text", "new_text"] {
+    for key in ["path", "name", "query", "new_name", "to_path", "after", "before", "inside", "position", "text", "new_text", "contains", "old", "new"] {
         if let Ok(Some(v)) = sub.try_get_one::<String>(key) {
             a.insert(key.into(), json!(v));
         }
     }
-    for key in ["line", "col", "max_lines", "start_line", "end_line"] {
+    for key in ["line", "col", "max_lines", "start_line", "end_line", "occurrence"] {
         if let Ok(Some(v)) = sub.try_get_one::<usize>(key) {
             a.insert(key.into(), json!(v));
         }
@@ -530,6 +579,17 @@ pub fn run_code(m: &ArgMatches) -> Result<()> {
         if let Ok(Some(true)) = sub.try_get_one::<bool>(key).map(|v| v.copied()) {
             a.insert(key.into(), json!(true));
         }
+    }
+    if tool == "apply-edits" {
+        let s = match sub.get_one::<String>("edits") {
+            Some(s) => s.clone(),
+            None => {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                s
+            }
+        };
+        a.insert("edits".into(), serde_json::from_str(&s).map_err(|e| anyhow!("invalid edits JSON: {e}"))?);
     }
     if let Ok(Some(true)) = sub.try_get_one::<bool>("stdin").map(|v| v.copied()) {
         let mut s = String::new();

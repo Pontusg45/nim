@@ -45,7 +45,7 @@ fn mcp_session_initialize_list_call() {
 
     let list = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).unwrap();
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["outline", "symbol", "find_symbol", "context", "references", "replace_symbol", "insert", "delete_symbol", "rename", "move_symbol", "extract_function", "history", "blame", "changes"]);
+    assert_eq!(names, ["outline", "symbol", "find_symbol", "context", "references", "replace_symbol", "edit_in_symbol", "apply_edits", "insert", "delete_symbol", "rename", "move_symbol", "extract_function", "history", "blame", "changes"]);
     for t in list["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
         assert!(t["description"].as_str().unwrap().len() > 40);
@@ -177,6 +177,32 @@ fn mcp_check_prints_version_and_tool_count() {
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["name"], "nimt");
-    assert_eq!(v["tools"], 14);
+    assert_eq!(v["tools"], 16);
     assert!(v["version"].is_string());
+}
+
+#[test]
+fn code_cli_edit_in_symbol_and_apply_edits() {
+    let d = project();
+    let run = |args: &[&str], stdin: Option<&str>| {
+        use std::io::Write;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_nimt"))
+            .arg("code")
+            .args(["--root", d.path().to_str().unwrap()])
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(stdin.unwrap_or("").as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    let v = run(&["edit-in-symbol", "cart.ts", "Cart.checkout", "total + 1", "total + 2"], None);
+    assert_eq!(v["changed"], true);
+    let v = run(&["apply-edits"], Some(r#"[{"op":"edit_in_symbol","path":"cart.ts","name":"Cart.checkout","old":"total + 2","new":"total + 3"}]"#));
+    assert_eq!(v["changed"], true);
+    assert!(std::fs::read_to_string(d.path().join("cart.ts")).unwrap().contains("total + 3"));
 }

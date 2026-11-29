@@ -29,8 +29,10 @@ Read:
 - `references(path, name | line+col, max_results?)`: use to find call sites; in-file results are scope-aware, other files are textual matches.
 
 Edit (all take `dry_run`; they refuse and leave the file untouched if the result would not parse, and return a compact diff):
-- `replace_symbol(path, name, new_text)`: rewrite one declaration (its doc comment/attributes are part of it).
-- `insert(path, text, after|before|inside, position?)`: add a declaration or statement relative to another.
+- `edit_in_symbol(path, name, old, new, occurrence?)`: **the default for small changes.** Exact-substring replace inside one declaration (copy `old` from `symbol`, whitespace included). Errors if `old` is missing, or ambiguous without `occurrence` (1-based; the error lists the line of each match).
+- `replace_symbol(path, name, new_text)`: rewrite a whole declaration (its doc comment/attributes are part of it); use when most of it changes.
+- `insert(path, text, after|before|inside, position?, contains?)`: add a declaration or statement. `after`/`before` take a declaration name, or `name:LINE` (the statement on that line inside the declaration), or a plain name plus `contains` (the first statement inside it containing that text). Plain names behave as before.
+- `apply_edits(edits, dry_run?)`: several edits, possibly across files, as one atomic batch. Each edit is `{op, ...args}` with `op` one of `replace_symbol`, `edit_in_symbol`, `insert`, `delete_symbol`, `rename`, `move_symbol`. Ops apply in order on in-memory text (names are re-resolved, so later ops see earlier results); every touched file is validated once at the end; then all files are written together. On any failure nothing is written and the error names the op/file. One combined diff is returned.
 - `delete_symbol(path, name)`: remove a declaration with its doc comment.
 - `rename(path, name, new_name)`: scope-aware in-file rename; other-file matches are reported, not changed.
 - `move_symbol(path, name, to_path?, after?)`: reorder within a file or move to another file.
@@ -45,7 +47,9 @@ History (nimt repositories only; elsewhere they return an error saying to use gi
 
 - Understand a file: `outline(path, skeleton=true)`, then `symbol` for the parts you need.
 - Find code: `find_symbol(query)`, then `symbol`.
-- Change one function: `symbol`, then `replace_symbol` with `dry_run=true`, then again without.
+- Small change: `symbol`, then `edit_in_symbol` (add `occurrence` if the text repeats).
+- Refactor across call sites: one `apply_edits` call, so a refusal leaves everything untouched.
+- Change one function wholesale: `symbol`, then `replace_symbol` with `dry_run=true`, then again without.
 - Restructure: `move_symbol` (same or other file), `extract_function`, `rename`; then fix imports and other-file references by hand.
 - Why did this change: `history(path, name)`, then `blame` for line-level detail; `changes` for what is uncommitted.
 

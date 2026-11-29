@@ -270,3 +270,142 @@ fn diff_covers_only_this_edit_in_nimt_repo() {
     assert!(second.diff.contains("\"2\" → \"5\""), "{}", second.diff);
     assert_eq!(second.diff.lines().count(), 2, "earlier edit leaked: {}", second.diff);
 }
+
+const CART: &str = "export function checkout(items: number[]): number {
+  const base = items.length;
+  const total = base * 2;
+  if (total > 10) {
+    return total - 1;
+  }
+  return total;
+}
+";
+
+#[test]
+fn edit_in_symbol_replaces_and_reports_ambiguity() {
+    let (d, r) = proj(&[("a.ts", CART), ("a.rs", RS), ("c.ts", "export function a() {\n  return 1;\n}\n\nexport function b() {\n  return 1;\n}\n")]);
+    let res = edit_in_symbol(&r, "a.ts", "checkout", "base * 2", "base * 3", None, false).unwrap();
+    assert!(res.changed && res.diff.contains("base * 3"), "{}", res.diff);
+    assert!(read(&d, "a.ts").contains("const total = base * 3;"));
+    // Ambiguous: reports count and lines; nothing changed.
+    let e = edit_in_symbol(&r, "a.ts", "checkout", "total", "t", None, false).unwrap_err();
+    assert!(e.contains("ambiguous") && e.contains("4 matches") && e.contains("line 3") && e.contains("line 7"), "{e}");
+    edit_in_symbol(&r, "a.ts", "checkout", "return total", "return base", Some(2), false).unwrap();
+    assert!(read(&d, "a.ts").contains("return total - 1;") && read(&d, "a.ts").contains("  return base;"), "{}", read(&d, "a.ts"));
+    // Missing / out-of-range occurrence.
+    assert!(edit_in_symbol(&r, "a.ts", "checkout", "nope", "x", None, false).unwrap_err().contains("not found"));
+    assert!(edit_in_symbol(&r, "a.ts", "checkout", "return", "x", Some(9), false).unwrap_err().contains("occurrence 9"));
+    // Scoped to the declaration: `return 1` exists in both a and b, only b changes.
+    edit_in_symbol(&r, "c.ts", "b", "return 1", "return 2", None, false).unwrap();
+    assert_eq!(read(&d, "c.ts"), "export function a() {\n  return 1;\n}\n\nexport function b() {\n  return 2;\n}\n");
+    // Rust, and the syntax refusal leaves the file alone.
+    edit_in_symbol(&r, "a.rs", "double", "x * 2", "x * 4", None, false).unwrap();
+    let before = read(&d, "a.rs");
+    let e = edit_in_symbol(&r, "a.rs", "double", "x * 4", "x * (", None, false).unwrap_err();
+    assert!(e.contains("refused"), "{e}");
+    assert_eq!(read(&d, "a.rs"), before);
+}
+
+#[test]
+fn edit_in_symbol_keeps_crlf() {
+    let (d, r) = proj(&[("a.rs", "fn a() {\r\n    1;\r\n}\r\n")]);
+    edit_in_symbol(&r, "a.rs", "a", "1;\n}", "2;\n}", None, false).unwrap();
+    assert_eq!(read(&d, "a.rs"), "fn a() {\r\n    2;\r\n}\r\n");
+}
+
+#[test]
+fn insert_after_statement_by_line_and_text_ts() {
+    let (d, r) = proj(&[("a.ts", CART)]);
+    insert(&r, "a.ts", "log(total);", InsertAt::After("checkout:3".into()), false).unwrap();
+    assert!(read(&d, "a.ts").contains("  const total = base * 2;\n  log(total);\n  if (total > 10) {"), "{}", read(&d, "a.ts"));
+    insert(&r, "a.ts", "audit();", InsertAt::BeforeText("checkout".into(), "const base".into()), false).unwrap();
+    assert!(read(&d, "a.ts").contains("{\n  audit();\n  const base"), "{}", read(&d, "a.ts"));
+    // A line inside a nested block anchors on the inner statement.
+    insert(&r, "a.ts", "log(1);", InsertAt::Before("checkout:7".into()), false).unwrap();
+    assert!(read(&d, "a.ts").contains("    log(1);\n    return total - 1;"), "{}", read(&d, "a.ts"));
+    // Errors: line outside the declaration, text missing, plain names unchanged.
+    assert!(insert(&r, "a.ts", "x;", InsertAt::After("checkout:99".into()), false).is_err());
+    assert!(insert(&r, "a.ts", "x;", InsertAt::AfterText("checkout".into(), "zzz".into()), false).unwrap_err().contains("contains"));
+    insert(&r, "a.ts", "export const k = 1;", InsertAt::After("checkout".into()), false).unwrap();
+    assert!(read(&d, "a.ts").ends_with("}\n\nexport const k = 1;\n"), "{}", read(&d, "a.ts"));
+}
+
+#[test]
+fn insert_after_statement_rust() {
+    let src = "fn calc(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 2;\n    b\n}\n";
+    let (d, r) = proj(&[("a.rs", src)]);
+    insert(&r, "a.rs", "let c = b + 1;", InsertAt::After("calc:3".into()), false).unwrap();
+    assert!(read(&d, "a.rs").contains("    let b = a * 2;\n    let c = b + 1;\n    b\n"), "{}", read(&d, "a.rs"));
+    insert(&r, "a.rs", "dbg!(a);", InsertAt::AfterText("calc".into(), "x + 1".into()), false).unwrap();
+    assert!(read(&d, "a.rs").contains("    let a = x + 1;\n    dbg!(a);\n"), "{}", read(&d, "a.rs"));
+}
+
+fn ops(v: serde_json::Value) -> Vec<Op> {
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn apply_edits_multi_file_success_with_evolving_names() {
+    let (d, r) = proj(&[("a.ts", CART), ("b.rs", RS)]);
+    let res = apply_edits(
+        &r,
+        &ops(serde_json::json!([
+            {"op": "rename", "path": "a.ts", "name": "checkout", "new_name": "pay"},
+            {"op": "edit_in_symbol", "path": "a.ts", "name": "pay", "old": "base * 2", "new": "base * 5"},
+            {"op": "insert", "path": "a.ts", "text": "log(total);", "after": "pay:3"},
+            {"op": "replace_symbol", "path": "b.rs", "name": "double", "new_text": "fn double(x: i32) -> i32 {\n    x * 3\n}"},
+            {"op": "delete_symbol", "path": "b.rs", "name": "S.run"}
+        ])),
+        false,
+    )
+    .unwrap();
+    assert!(res.changed && res.files.len() == 2, "{res:?}");
+    assert!(res.diff.contains("a/a.ts") || res.diff.contains("a.ts"), "{}", res.diff);
+    let a = read(&d, "a.ts");
+    assert!(a.contains("function pay(") && a.contains("base * 5;\n  log(total);"), "{a}");
+    let b = read(&d, "b.rs");
+    assert!(b.contains("x * 3") && !b.contains("fn run"), "{b}");
+    // dry run writes nothing.
+    let before = read(&d, "a.ts");
+    let res = apply_edits(&r, &ops(serde_json::json!([{"op": "rename", "path": "a.ts", "name": "pay", "new_name": "cash"}])), true).unwrap();
+    assert!(!res.changed && read(&d, "a.ts") == before);
+}
+
+#[test]
+fn apply_edits_rolls_back_when_last_op_breaks_syntax() {
+    let (d, r) = proj(&[("a.ts", CART), ("b.rs", RS)]);
+    let e = apply_edits(
+        &r,
+        &ops(serde_json::json!([
+            {"op": "edit_in_symbol", "path": "a.ts", "name": "checkout", "old": "base * 2", "new": "base * 7"},
+            {"op": "replace_symbol", "path": "b.rs", "name": "double", "new_text": "fn double(x: i32) -> i32 { x }"},
+            {"op": "edit_in_symbol", "path": "b.rs", "name": "double", "old": "{ x }", "new": "{ x +"}
+        ])),
+        false,
+    )
+    .unwrap_err();
+    assert!(e.contains("b.rs") && e.contains("#2") && e.contains("#3") && e.contains("nothing was written"), "{e}");
+    assert_eq!(read(&d, "a.ts"), CART);
+    assert_eq!(read(&d, "b.rs"), RS);
+    // A failing op names itself and also writes nothing.
+    let e = apply_edits(
+        &r,
+        &ops(serde_json::json!([
+            {"op": "edit_in_symbol", "path": "a.ts", "name": "checkout", "old": "base * 2", "new": "base * 7"},
+            {"op": "edit_in_symbol", "path": "a.ts", "name": "checkout", "old": "base * 2", "new": "x"}
+        ])),
+        false,
+    )
+    .unwrap_err();
+    assert!(e.contains("op 2 (edit_in_symbol)") && e.contains("not found"), "{e}");
+    assert_eq!(read(&d, "a.ts"), CART);
+    assert!(apply_edits(&r, &[], false).is_err());
+    assert!(serde_json::from_value::<Vec<Op>>(serde_json::json!([{"op": "bogus"}])).is_err());
+}
+
+#[test]
+fn apply_edits_move_symbol_across_files() {
+    let (d, r) = proj(&[("a.rs", RS), ("b.rs", "fn other() {}\n")]);
+    apply_edits(&r, &ops(serde_json::json!([{"op": "move_symbol", "path": "a.rs", "name": "double", "to_path": "b.rs"}])), false).unwrap();
+    assert!(read(&d, "b.rs").contains("/// Doubles.\nfn double") && !read(&d, "a.rs").contains("fn double"));
+}
