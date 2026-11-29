@@ -48,13 +48,19 @@ impl OutlinePanel {
     }
 }
 
+/// A scrolling list area: `content` keeps its natural height (rows never
+/// shrink to fit) and scrolls inside the remaining space.
+pub(crate) fn scroll(id: &'static str, content: gpui::Div) -> gpui::Stateful<gpui::Div> {
+    div().id(id).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().child(content)
+}
+
 fn header(title: &str) -> gpui::Div {
     div().px_2().py_1().text_color(rgb(theme::p().dim)).child(SharedString::from(title.to_string()))
 }
 
 impl Render for OutlinePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div().id("outline").flex().flex_col().flex_1().overflow_y_scroll();
+        let mut list = div().flex().flex_col().flex_none();
         if self.items.is_empty() {
             list = list.child(div().px_2().text_color(rgb(theme::p().dim)).child("no declarations"));
         }
@@ -75,7 +81,7 @@ impl Render for OutlinePanel {
                     .child(div().text_color(rgb(theme::p().dim)).child(SharedString::from(item.kind.clone()))),
             );
         }
-        div().flex().flex_col().flex_1().min_h_0().child(header("OUTLINE")).child(list)
+        div().flex().flex_col().flex_1().min_h_0().child(header("OUTLINE")).child(scroll("outline", list))
     }
 }
 
@@ -195,7 +201,7 @@ impl Render for HistoryPanel {
                 cx.listener(|this, _, _, cx| this.toggle_ignore_format(cx)),
             )
             .child(if self.ignore_format { "[x] ignore format" } else { "[ ] ignore format" });
-        let mut body = div().id("history").flex().flex_col().flex_1().overflow_y_scroll().px_2();
+        let mut body = div().flex().flex_col().flex_none().px_2();
         let note = |t: String| div().text_color(rgb(theme::p().dim)).child(SharedString::from(t));
         match &self.state {
             HistoryState::Unavailable(why) => body = body.child(note(why.clone())),
@@ -244,7 +250,7 @@ impl Render for HistoryPanel {
             .flex_1()
             .min_h_0()
             .child(div().flex().flex_row().justify_between().child(header("HISTORY")).child(toggle))
-            .child(body)
+            .child(scroll("history", body))
     }
 }
 
@@ -303,7 +309,7 @@ fn side_column(title: &str, text: &str) -> gpui::Div {
 
 impl Render for ConflictPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div().id("conflicts").flex().flex_col().flex_1().overflow_y_scroll().px_2();
+        let mut list = div().flex().flex_col().flex_none().px_2();
         for (i, b) in self.blocks.iter().enumerate() {
             let start = b.range.start;
             let button = |label: &'static str, choice: Choice| {
@@ -348,6 +354,6 @@ impl Render for ConflictPanel {
             .flex_1()
             .min_h_0()
             .child(header(&format!("CONFLICTS ({n})")))
-            .child(list)
+            .child(scroll("conflicts", list))
     }
 }

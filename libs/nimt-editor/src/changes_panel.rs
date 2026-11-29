@@ -157,7 +157,7 @@ impl ChangesPanel {
 
 impl Render for ChangesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div().id("changes").flex().flex_col().flex_1().overflow_y_scroll();
+        let mut list = div().flex().flex_col().flex_none();
         if self.files.is_empty() {
             let t = if self.root.is_some() { "no changes" } else { "not in a nimt repo" };
             list = list.child(div().px_2().text_color(rgb(theme::p().dim)).child(t));
@@ -249,7 +249,7 @@ impl Render for ChangesPanel {
             .child(
                 div().px_2().py_1().text_color(rgb(theme::p().dim)).child(SharedString::from(format!("CHANGES ({})", self.files.len()))),
             )
-            .child(list)
+            .child(crate::panels::scroll("changes", list))
             .children(self.note.clone().map(|n| div().px_2().text_color(rgb(theme::p().dim)).child(SharedString::from(n))))
             .child(div().flex().flex_row().gap_1().px_2().py_1().child(field).child(button))
     }
