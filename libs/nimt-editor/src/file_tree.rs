@@ -39,14 +39,7 @@ pub fn sort_entries(v: &mut [Entry]) {
 /// node_modules (never `dir` itself). Symlinks to directories count as
 /// directories, unless the link points back at `dir` or one of its ancestors.
 pub fn list_dir(dir: &Path) -> Vec<Entry> {
-    let walker = ignore::WalkBuilder::new(dir)
-        .require_git(false)
-        .hidden(false)
-        .max_depth(Some(1))
-        .filter_entry(|e| {
-            e.depth() == 0 || !matches!(e.file_name().to_str(), Some(".git" | ".nimt" | "target" | "node_modules"))
-        })
-        .build();
+    let walker = nimt_core::walk::walk(dir).max_depth(Some(1)).build();
     let canon_dir = dir.canonicalize().ok();
     let mut out: Vec<Entry> = walker
         .flatten()

@@ -13,3 +13,5 @@ pub mod anchor;
 pub use error::Error;
 pub use language::Language;
 pub type Result<T> = std::result::Result<T, Error>;
+pub mod text;
+pub mod walk;

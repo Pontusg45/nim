@@ -61,7 +61,7 @@ fn route(msg: Value, pending: &Pending, tx: &mpsc::UnboundedSender<Incoming>) {
         }
         (None, Some(id)) => {
             let Some(id) = id.as_i64() else { return };
-            let waiter = pending.lock().unwrap().remove(&id);
+            let waiter = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
             if let Some(w) = waiter {
                 let reply = match msg.get("error") {
                     Some(e) => Err(RpcError {
@@ -169,7 +169,7 @@ impl Client {
                     }
                 }
             }
-            pending2.lock().unwrap().clear();
+            pending2.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
             let _ = tx.unbounded_send(Incoming::Closed);
         });
         Ok((Client { out, next_id: AtomicI64::new(1), pending, child: Mutex::new(child) }, rx))
@@ -184,7 +184,7 @@ impl Client {
     pub fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Reply> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, tx);
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         rx
     }
@@ -214,7 +214,7 @@ impl Client {
             }
         }
         self.notify("exit", Value::Null);
-        let mut child = self.child.lock().unwrap();
+        let mut child = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while Instant::now() < deadline + Duration::from_millis(500) {
             if matches!(child.try_wait(), Ok(Some(_))) {
                 return;
@@ -283,8 +283,8 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded();
         let (a, mut a_rx) = oneshot::channel();
         let (b, mut b_rx) = oneshot::channel();
-        pending.lock().unwrap().insert(1, a);
-        pending.lock().unwrap().insert(2, b);
+        pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(1, a);
+        pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(2, b);
         route(json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}}), &pending, &tx);
         route(json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32601, "message": "nope"}}), &pending, &tx);
         route(json!({"jsonrpc": "2.0", "id": 9, "result": 1}), &pending, &tx); // unknown: ignored

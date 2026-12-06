@@ -27,21 +27,13 @@ fn from_str_invalid() {
 }
 
 #[test]
-fn from_extension_tsx() {
-    let lang = Language::from_extension(Path::new("component.tsx"));
-    assert!(matches!(lang, Language::Tsx));
-}
-
-#[test]
-fn from_extension_ts() {
-    let lang = Language::from_extension(Path::new("module.ts"));
-    assert!(matches!(lang, Language::TypeScript));
-}
-
-#[test]
-fn from_extension_no_extension() {
-    let lang = Language::from_extension(Path::new("Makefile"));
-    assert!(matches!(lang, Language::TypeScript));
+fn detect_extensions() {
+    assert_eq!(Language::detect(Path::new("component.tsx")), Some(Language::Tsx));
+    assert_eq!(Language::detect(Path::new("module.ts")), Some(Language::TypeScript));
+    assert_eq!(Language::detect(Path::new("module.mts")), Some(Language::TypeScript));
+    assert_eq!(Language::detect(Path::new("lib.rs")), Some(Language::Rust));
+    assert_eq!(Language::detect(Path::new("Makefile")), None);
+    assert_eq!(Language::detect(Path::new("foo.py")), None);
 }
 
 #[test]

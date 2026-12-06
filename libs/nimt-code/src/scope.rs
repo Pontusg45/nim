@@ -8,7 +8,7 @@
 use nimt_core::Language;
 use std::ops::Range;
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{Node, Parser, Query, QueryCursor};
+use tree_sitter::{Node, Query, QueryCursor};
 
 const TS_LOCALS: &str = r#"
 [(statement_block) (function_declaration) (generator_function_declaration)
@@ -160,10 +160,12 @@ fn visible_from(n: Node, def_start: usize) -> usize {
 
 /// Scopes, definitions and identifier tokens of a file.
 fn analyze(text: &str, lang: Language) -> Option<Analysis> {
+    let tree = nimt_core::parser::new_parser(lang)?.parse(text, None)?;
+    analyze_tree(text, lang, &tree)
+}
+
+fn analyze_tree(text: &str, lang: Language, tree: &tree_sitter::Tree) -> Option<Analysis> {
     let ts_lang: tree_sitter::Language = (lang.spec().ts_language)();
-    let mut parser = Parser::new();
-    parser.set_language(&ts_lang).ok()?;
-    let tree = parser.parse(text, None)?;
     let root = tree.root_node();
     let src = match lang {
         Language::TypeScript | Language::Tsx => TS_LOCALS,
@@ -332,11 +334,8 @@ fn assigned_idents(root: Node) -> Vec<Range<usize>> {
 
 /// Which locals cross the boundary of the selection `sel` (see [`Captured`]).
 pub fn captures(text: &str, lang: Language, sel: Range<usize>) -> Option<Captured> {
-    let an = analyze(text, lang)?;
-    let ts_lang: tree_sitter::Language = (lang.spec().ts_language)();
-    let mut parser = Parser::new();
-    parser.set_language(&ts_lang).ok()?;
-    let tree = parser.parse(text, None)?;
+    let tree = nimt_core::parser::new_parser(lang)?.parse(text, None)?;
+    let an = analyze_tree(text, lang, &tree)?;
     let assigned = assigned_idents(tree.root_node());
     let inside = |r: &Range<usize>| sel.start <= r.start && r.end <= sel.end;
 

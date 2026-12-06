@@ -12,8 +12,9 @@ use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
+use nimt_core::text::line_start;
 use nimt_core::Language;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use crate::scope::{external_refs, rename_sites};
 use crate::tools::{find_decls, is_ident, parse_file, word_matches, Root};
@@ -36,9 +37,7 @@ impl Files<'_> {
 }
 
 fn parse(text: &str, lang: Language) -> Option<tree_sitter::Tree> {
-    let mut p = Parser::new();
-    p.set_language(&(lang.spec().ts_language)()).ok()?;
-    p.parse(text, None)
+    nimt_core::parser::new_parser(lang)?.parse(text, None)
 }
 
 fn lang_of(rel: &str) -> Option<Language> {
@@ -82,9 +81,6 @@ fn normalize(path: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 // Text helpers
 
-fn line_start(t: &str, off: usize) -> usize {
-    t[..off].rfind('\n').map_or(0, |p| p + 1)
-}
 
 /// Remove `r`; when it leaves its line empty, the whole line goes. Returns the
 /// new text and the position where the removed text was.
@@ -434,19 +430,25 @@ fn ts_add(files: &Files, text: &str, lang: Language, f: &str, t: &Target, bind: 
     if let Some(h) = host {
         match bind {
             Bind::Named { text: b, .. } if h.braces.is_some() => {
-                match h.named.last() {
-                    Some(l) => out.insert_str(l.range.end, &format!(", {b}")),
-                    None => out.replace_range(h.braces.clone().unwrap(), &format!("{{ {b} }}")),
+                if let Some(br) = &h.braces {
+                    match h.named.last() {
+                        Some(l) => out.insert_str(l.range.end, &format!(", {b}")),
+                        None => out.replace_range(br.clone(), &format!("{{ {b} }}")),
+                    }
+                    return out;
                 }
-                return out;
             }
             Bind::Named { text: b, .. } if h.default.is_some() && h.ns.is_none() => {
-                out.insert_str(h.default.as_ref().unwrap().1.end, &format!(", {{ {b} }}"));
-                return out;
+                if let Some(d) = &h.default {
+                    out.insert_str(d.1.end, &format!(", {{ {b} }}"));
+                    return out;
+                }
             }
             Bind::Default(d) if h.default.is_none() && h.ns.is_none() && h.braces.is_some() => {
-                out.insert_str(h.braces.as_ref().unwrap().start, &format!("{d}, "));
-                return out;
+                if let Some(br) = &h.braces {
+                    out.insert_str(br.start, &format!("{d}, "));
+                    return out;
+                }
             }
             _ => {}
         }
@@ -1380,7 +1382,8 @@ fn rewrite_ts(files: &Files, cur: &dyn Fn(&str) -> Option<String>, mv: &Move, la
         } else if imp.ns.as_ref().is_some_and(|d| d.0 == local) {
             Which::Ns
         } else {
-            Which::Named(imp.named.iter().position(|n| n.local == local).unwrap())
+            let Some(i) = imp.named.iter().position(|n| n.local == local) else { continue };
+            Which::Named(i)
         };
         src = ts_remove(&src, imp, which).0;
         rw.notes.push(format!("{src_f}: removed unused import of `{local}`"));

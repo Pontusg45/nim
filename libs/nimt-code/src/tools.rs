@@ -36,6 +36,13 @@ const BODY_KINDS: &[&str] = &[
 // ---------------------------------------------------------------------------
 // Root and paths
 
+/// `p` relative to `root`, `/`-separated. Errors (rather than panics) when `p`
+/// is not under `root`.
+pub(crate) fn rel_path(root: &Path, p: &Path) -> Res<String> {
+    let rel = p.strip_prefix(root).map_err(|_| format!("{}: not under {}", p.display(), root.display()))?;
+    Ok(rel.to_string_lossy().replace('\\', "/"))
+}
+
 /// The directory tools operate in; paths may not escape it.
 #[derive(Debug, Clone)]
 pub struct Root {
@@ -54,6 +61,8 @@ impl Root {
             Ok(r) => r.root().to_path_buf(),
             Err(_) => start,
         };
+        // Canonical once, so `rel_path` can strip it from canonical paths.
+        let dir = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Root { dir })
     }
 
@@ -75,7 +84,7 @@ impl Root {
         if !canon.starts_with(&self.dir) {
             return Err(format!("{p}: outside the root"));
         }
-        let rel = canon.strip_prefix(&self.dir).unwrap().to_string_lossy().replace('\\', "/");
+        let rel = rel_path(&self.dir, &canon)?;
         Ok((canon, if rel.is_empty() { ".".into() } else { rel }))
     }
 
@@ -715,7 +724,7 @@ pub(crate) fn site(rel: &str, lines: &Lines, text: &str, off: usize, exact: bool
 /// the other files of the root (`exact: false`).
 pub fn references(root: &Root, path: &str, target: RefTarget, max_results: usize) -> Res<RefsResult> {
     let (rel, p) = load(root, path)?;
-    let lang = Language::detect(Path::new(&rel)).unwrap();
+    let lang = Language::detect(Path::new(&rel)).ok_or_else(|| format!("{rel}: unsupported file type"))?;
     let (word, anchor_off) = match &target {
         RefTarget::Pos(line, col) => {
             let off = p.lines.offset(*line, *col).filter(|&o| o <= p.text.len()).ok_or_else(|| format!("{rel}: position out of range"))?;

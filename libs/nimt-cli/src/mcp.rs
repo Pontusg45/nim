@@ -281,6 +281,16 @@ fn history_tools() -> Vec<Value> {
 }
 
 /// Tool descriptors for `tools/list`.
+fn tool_names() -> &'static std::collections::HashSet<String> {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        tool_list()
+            .as_array()
+            .map(|a| a.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    })
+}
+
 fn tool_list() -> Value {
     let mut tools = json!([
         {
@@ -506,13 +516,24 @@ fn handle(root: &Root, index: &mut SymbolIndex, msg: &Value) -> Option<Value> {
         "tools/list" => reply(json!({"tools": tool_list()})),
         "tools/call" => {
             let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
-            if !tool_list().as_array().unwrap().iter().any(|t| t["name"] == name) {
+            if !tool_names().contains(name) {
                 return error(-32602, format!("unknown tool `{name}`"));
             }
             let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
-            let (text, is_error) = match call_tool(root, index, name, &args) {
-                Ok(v) => (v.to_string(), false),
-                Err(e) => (e.to_string(), true),
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call_tool(root, index, name, &args)));
+            let (text, is_error) = match caught {
+                Ok(Ok(v)) => (v.to_string(), false),
+                Ok(Err(e)) => (e.to_string(), true),
+                Err(p) => {
+                    let msg = p
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| p.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".into());
+                    // The index may be half-updated; drop cached state.
+                    *index = SymbolIndex::new(root.clone());
+                    (format!("internal error in `{name}`: {msg}"), true)
+                }
             };
             let text = cap_text(text);
             reply(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))

@@ -15,6 +15,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 
+use nimt_core::text::line_start;
 use nimt_core::Language;
 use nimt_diff::anchor::NodeId;
 use nimt_store::fmt::{label_of, write_edit};
@@ -60,9 +61,6 @@ pub struct EditResult {
 // ---------------------------------------------------------------------------
 // Text helpers
 
-fn line_start(t: &str, off: usize) -> usize {
-    t[..off].rfind('\n').map_or(0, |p| p + 1)
-}
 
 /// Offset of the '\n' ending the line of `off` (or the text length).
 fn eol(t: &str, off: usize) -> usize {
@@ -170,7 +168,7 @@ fn siblings<'a>(decls: &'a [Decl], d: &Decl) -> Option<&'a [Decl]> {
 /// Do neighbours of `d` have a blank line between them?
 fn gap_blank(p: &Parsed, d: &Decl, multiline: bool) -> bool {
     let Some(sib) = siblings(&p.decls, d) else { return true };
-    let k = sib.iter().position(|x| x.start == d.start && x.end == d.end).unwrap();
+    let Some(k) = sib.iter().position(|x| x.start == d.start && x.end == d.end) else { return true };
     if let Some(n) = sib.get(k + 1) {
         return p.text[d.end..n.start].matches('\n').count() >= 2;
     }
@@ -297,7 +295,7 @@ fn load_eol(root: &Root, path: &str) -> Res<(String, Parsed, bool)> {
     if !is_crlf(&p.text) {
         return Ok((rel, p, false));
     }
-    let p = parse_file(to_lf(&p.text), lang_of(&rel)).ok_or_else(|| format!("{rel}: could not parse"))?;
+    let p = parse_file(to_lf(&p.text), lang_of(&rel)?).ok_or_else(|| format!("{rel}: could not parse"))?;
     Ok((rel, p, true))
 }
 
@@ -541,7 +539,7 @@ fn commit(root: &Root, changes: Vec<FileChange>, dry_run: bool, focus: Option<(&
     let (diff_kind, diff) = structural_diff(root, &changed);
     let (path, lines) = match focus {
         Some((f, r)) => {
-            let c = changes.iter().find(|c| c.rel == f).unwrap();
+            let c = changes.iter().find(|c| c.rel == f).ok_or_else(|| format!("{f}: not among the changed files"))?;
             let l = Lines::new(&c.new);
             (f.to_string(), Some((l.line(r.start), l.line(r.end.saturating_sub(1).max(r.start)))))
         }
@@ -563,8 +561,8 @@ fn commit(root: &Root, changes: Vec<FileChange>, dry_run: bool, focus: Option<(&
     })
 }
 
-fn lang_of(rel: &str) -> Language {
-    Language::detect(Path::new(rel)).expect("checked by load")
+fn lang_of(rel: &str) -> Res<Language> {
+    Language::detect(Path::new(rel)).ok_or_else(|| format!("{rel}: unsupported file type"))
 }
 
 fn unique<'a>(p: &'a Parsed, rel: &str, name: &str) -> Res<&'a Decl> {
@@ -633,7 +631,7 @@ impl Work {
             return Ok((rel, p));
         }
         let (rel, p, crlf) = load_eol(root, path)?;
-        self.files.push(FileState { rel: rel.clone(), lang: lang_of(&rel), orig: Some(p.text.clone()), cur: p.text.clone(), crlf });
+        self.files.push(FileState { rel: rel.clone(), lang: lang_of(&rel)?, orig: Some(p.text.clone()), cur: p.text.clone(), crlf });
         Ok((rel, p))
     }
 
@@ -807,7 +805,7 @@ fn split_line_sel(s: &str) -> (&str, Option<usize>) {
 
 fn op_insert(w: &mut Work, root: &Root, path: &str, text: &str, at: &InsertAt) -> Res<Focus> {
     let (rel, p) = w.open(root, path)?;
-    let lang = lang_of(&rel);
+    let lang = lang_of(&rel)?;
     let text = to_lf(text);
     let b = Block::Raw(&text);
     let stmt_notes = std::cell::RefCell::new(Vec::<String>::new());
@@ -819,7 +817,8 @@ fn op_insert(w: &mut Work, root: &Root, path: &str, text: &str, at: &InsertAt) -
     let (new, r) = match at {
         InsertAt::After(n) | InsertAt::Before(n) if split_line_sel(n).1.is_some() => {
             let (name, line) = split_line_sel(n);
-            let s = stmt(name, Sel::Line(line.unwrap()))?;
+            let line = line.ok_or_else(|| format!("{n}: missing line selector"))?;
+            let s = stmt(name, Sel::Line(line))?;
             if matches!(at, InsertAt::After(_)) { ins_after_span(&p, s, None, &b) } else { ins_before_span(&p, s, None, &b) }
         }
         InsertAt::After(n) => {
@@ -877,7 +876,7 @@ fn apply_ranges(text: &str, hits: &[Range<usize>], new: &str) -> String {
 fn op_rename(w: &mut Work, root: &Root, path: &str, name: &str, new_name: &str) -> Res<(Focus, String, bool)> {
     check_ident(new_name)?;
     let (rel, p) = w.open(root, path)?;
-    let lang = lang_of(&rel);
+    let lang = lang_of(&rel)?;
     let d = unique(&p, &rel, name)?;
     let base = name.rsplit_once('#').map_or(name, |x| x.0);
     let word = base.rsplit('.').next().unwrap_or(base);
@@ -1007,7 +1006,7 @@ fn op_move(w: &mut Work, root: &Root, path: &str, name: &str, to_path: Option<&s
     let (rel, p) = w.open(root, path)?;
     let crlf = w.get(&rel).is_some_and(|f| f.crlf);
     let pristine = w.pristine(&rel);
-    let lang = lang_of(&rel);
+    let lang = lang_of(&rel)?;
     let d = unique(&p, &rel, name)?;
     let src_indent = indent_at(&p.text, d.start);
     let block = Block::Moved { text: &p.text[d.start..d.end], from: &src_indent };
@@ -1038,7 +1037,7 @@ fn op_move(w: &mut Work, root: &Root, path: &str, name: &str, to_path: Option<&s
         focus_file = rel.clone();
         focus = r;
     } else {
-        let to_rel = to_rel.unwrap();
+        let to_rel = to_rel.ok_or("give `after` (a declaration to move behind) or `to_path`")?;
         let dlang = Language::detect(Path::new(&to_rel)).ok_or_else(|| format!("{to_rel}: unsupported file type"))?;
         if dlang != lang {
             return Err(format!("{to_rel}: cannot move between different languages"));
@@ -1073,8 +1072,8 @@ fn op_move(w: &mut Work, root: &Root, path: &str, name: &str, to_path: Option<&s
             let rw = crate::imports::rewrite_move(root, &cur, &mv, removed, new)?;
             w.notes.extend(rw.notes);
             let mut it = rw.texts.into_iter();
-            removed = it.next().unwrap().1;
-            new = it.next().unwrap().1;
+            removed = it.next().ok_or("rewrite_move: missing source text")?.1;
+            new = it.next().ok_or("rewrite_move: missing destination text")?.1;
             for (f, t) in it {
                 w.ensure(root, &f)?;
                 w.set(&f, t);
@@ -1236,7 +1235,7 @@ fn resolve_dest(root: &Root, to: &str) -> Res<String> {
     let abs = if path.is_absolute() { path.to_path_buf() } else { root.dir().join(path) };
     let parent = abs.parent().and_then(|p| p.canonicalize().ok()).filter(|p| p.starts_with(root.dir())).ok_or_else(|| format!("{to}: outside the root or directory missing"))?;
     let rel = parent.join(abs.file_name().ok_or_else(|| format!("{to}: bad path"))?);
-    Ok(rel.strip_prefix(root.dir()).unwrap().to_string_lossy().replace('\\', "/"))
+    crate::tools::rel_path(root.dir(), &rel)
 }
 
 /// Intent pinning the moved anchor's HEAD identity (None outside a repo or
@@ -1258,7 +1257,7 @@ fn move_intent(root: &Root, rel: &str, p: &Parsed, d: &Decl, dest: &str) -> Opti
 pub fn extract_function(root: &Root, path: &str, start_line: usize, end_line: usize, name: &str, dry_run: bool) -> Res<EditResult> {
     check_ident(name)?;
     let (rel, p, crlf) = load_eol(root, path)?;
-    let lang = lang_of(&rel);
+    let lang = lang_of(&rel)?;
     let n = p.lines.starts.len();
     if start_line == 0 || end_line < start_line || end_line > n {
         return Err(format!("{rel}: line range {start_line}-{end_line} out of range (1-{n})"));

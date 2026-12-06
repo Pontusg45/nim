@@ -23,7 +23,7 @@ use nimt_core::anchor::AnchorTree;
 use nimt_core::Language;
 use nimt_store::Locate;
 use std::ops::Range;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 /// The result of an extraction.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,9 +38,7 @@ pub struct Extraction {
 }
 
 fn ts_parse(text: &str, lang: Language) -> Option<tree_sitter::Tree> {
-    let mut p = Parser::new();
-    p.set_language(&(lang.spec().ts_language)()).ok()?;
-    p.parse(text, None)
+    nimt_core::parser::new_parser(lang)?.parse(text, None)
 }
 
 const FN_KINDS: &[&str] = &[

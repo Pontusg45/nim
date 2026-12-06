@@ -68,19 +68,15 @@ pub fn rank(query: &str, paths: &[String], limit: usize) -> Vec<usize> {
 }
 
 /// Files under `root` (relative, `/`-separated, sorted), respecting
-/// .gitignore and skipping .git / .nimt / target / node_modules. Capped at `cap`.
+/// .gitignore and skipping .git / .nimt / target / node_modules (see
+/// `nimt_core::walk`); dotfiles are included. Capped at `cap`.
 pub fn list_files(root: &Path, cap: usize) -> Vec<String> {
-    let walker = ignore::WalkBuilder::new(root)
-        .require_git(false)
-        .filter_entry(|e| {
-            !matches!(e.file_name().to_str(), Some(".git" | ".nimt" | "target" | "node_modules"))
-        })
-        .build();
+    let walker = nimt_core::walk::walk(root).build();
     let mut out = Vec::new();
     for entry in walker.flatten() {
         if entry.file_type().is_some_and(|t| t.is_file()) {
-            if let Ok(rel) = entry.path().strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+            if let Ok(rel) = crate::tools::rel_path(root, entry.path()) {
+                out.push(rel);
                 if out.len() >= cap {
                     break;
                 }
@@ -134,6 +130,6 @@ mod tests {
         std::fs::write(p.join("skip.log"), "").unwrap();
         std::fs::write(p.join(".gitignore"), "*.log\n").unwrap();
         let f = list_files(p, 100);
-        assert_eq!(f, ["src/a.rs"]); // hidden files skipped too
+        assert_eq!(f, [".gitignore", "src/a.rs"]); // dotfiles shown, except .git/.nimt
     }
 }

@@ -938,18 +938,13 @@ impl Repo {
 
     /// Repo-relative files of the working copy (path components, absolute path).
     pub(crate) fn walk_files(&self) -> Result<Vec<(Vec<String>, PathBuf)>> {
-        let walker = ignore::WalkBuilder::new(&self.root)
-            .hidden(false)
+        let walker = nimt_core::walk::walk(&self.root)
             .git_ignore(true)
             .git_global(false)
             .git_exclude(false)
             .require_git(false)
             .parents(false)
             .ignore(false)
-            .filter_entry(|e| {
-                let n = e.file_name();
-                n != ".git" && n != ".nimt"
-            })
             .build();
         let mut out = Vec::new();
         for entry in walker {

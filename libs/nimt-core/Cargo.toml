@@ -12,6 +12,8 @@ tree-sitter-typescript.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-javascript.workspace = true
 blake3.workspace = true
+ignore.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+tempfile.workspace = true

@@ -23,9 +23,8 @@ fn point(text: &str, offset: usize) -> Point {
 
 impl IncrementalParser {
     pub fn new(language: Language) -> IncrementalParser {
-        let mut parser = Parser::new();
         // The grammar comes from our own registry; a failure is a build bug.
-        parser.set_language(&(language.spec().ts_language)()).expect("grammar ABI matches tree-sitter");
+        let parser = crate::parser::new_parser(language).expect("grammar ABI matches tree-sitter");
         IncrementalParser { parser, tree: None, language }
     }
 

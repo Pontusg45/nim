@@ -37,7 +37,7 @@ impl<'a> TextProvider<&'a [u8]> for BufferText<'a> {
 }
 
 pub struct Highlighter {
-    ts_lang: tree_sitter::Language,
+    lang: Language,
     query: Query,
     classes: Vec<Option<HighlightClass>>,
 }
@@ -81,17 +81,16 @@ impl Highlighter {
             .map(|n| class_for(n))
             .collect();
         Highlighter {
-            ts_lang,
+            lang,
             query,
             classes,
         }
     }
 
     pub fn highlight(&self, source: &str) -> Vec<HighlightSpan> {
-        let mut parser = Parser::new();
-        if parser.set_language(&self.ts_lang).is_err() {
+        let Some(mut parser) = nimt_core::parser::new_parser(self.lang) else {
             return Vec::new();
-        }
+        };
         let Some(tree) = parser.parse(source, None) else {
             return Vec::new();
         };

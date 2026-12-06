@@ -7,7 +7,9 @@ pub fn discover_repo() -> Result<Repository> {
     Repository::discover(".").context("not a git repository (or any parent)")
 }
 
-pub fn resolve_file(repo: &Repository, rev: &str, path: &Path) -> Result<String> {
+/// Read `path` at `rev`. `Ok(None)` means the path does not exist at that
+/// revision; any other failure is an error.
+pub fn resolve_file(repo: &Repository, rev: &str, path: &Path) -> Result<Option<String>> {
     let obj = repo
         .revparse_single(rev)
         .with_context(|| format!("revision '{rev}' not found"))?;
@@ -15,9 +17,13 @@ pub fn resolve_file(repo: &Repository, rev: &str, path: &Path) -> Result<String>
         .peel_to_commit()
         .with_context(|| format!("'{rev}' is not a commit"))?;
     let tree = commit.tree().context("cannot read tree")?;
-    let entry = tree
-        .get_path(path)
-        .with_context(|| format!("'{}' not found at '{rev}'", path.display()))?;
+    let entry = match tree.get_path(path) {
+        Ok(e) => e,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("looking up '{}' at '{rev}'", path.display()))
+        }
+    };
     let blob = entry
         .to_object(repo)
         .context("cannot read object")?
@@ -25,7 +31,7 @@ pub fn resolve_file(repo: &Repository, rev: &str, path: &Path) -> Result<String>
         .map_err(|_| anyhow::anyhow!("'{}' is not a file", path.display()))?;
     let content = std::str::from_utf8(blob.content())
         .with_context(|| format!("'{}' is not valid UTF-8", path.display()))?;
-    Ok(content.to_string())
+    Ok(Some(content.to_string()))
 }
 
 pub fn changed_files(
@@ -45,8 +51,7 @@ pub fn changed_files(
     let mut paths = Vec::new();
     for delta in diff.deltas() {
         if let Some(path) = delta.new_file().path() {
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") {
+            if nimt_core::Language::detect(path).is_some() {
                 paths.push(path.to_path_buf());
             }
         }

@@ -35,28 +35,11 @@ impl Language {
         }
     }
 
-    /// Strictly detect a language from a path's extension.
+    /// Detect a language from a path's extension, using the spec registry
+    /// as the single source of truth. Returns `None` for unknown files.
     pub fn detect(path: &Path) -> Option<Language> {
-        match path.extension()?.to_str()? {
-            "ts" | "mts" | "cts" => Some(Language::TypeScript),
-            "tsx" => Some(Language::Tsx),
-            "rs" => Some(Language::Rust),
-            "js" | "jsx" | "mjs" | "cjs" => Some(Language::JavaScript),
-            _ => None,
-        }
-    }
-
-    /// Detect language from a file extension.
-    ///
-    /// Files with a `.tsx` extension map to `Tsx`, `.rs` to `Rust`; everything
-    /// else (including no extension) defaults to `TypeScript`.
-    pub fn from_extension(path: &Path) -> Self {
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("tsx") => Language::Tsx,
-            Some("rs") => Language::Rust,
-            Some("js" | "jsx" | "mjs" | "cjs") => Language::JavaScript,
-            _ => Language::TypeScript,
-        }
+        let spec = crate::spec::detect(path)?;
+        Language::from_id(spec.id).ok()
     }
 }
 

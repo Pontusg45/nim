@@ -90,13 +90,18 @@ fn cli() -> Command {
         )
 }
 
+fn detect_language(path: &std::path::Path) -> Result<nimt_core::Language> {
+    nimt_core::Language::detect(path)
+        .ok_or_else(|| anyhow::anyhow!("unsupported file type: {}", path.display()))
+}
+
 fn cmd_parse(matches: &ArgMatches) -> Result<()> {
     let input = PathBuf::from(matches.get_one::<String>("input").unwrap());
 
     let source =
         fs::read_to_string(&input).with_context(|| format!("reading {}", input.display()))?;
 
-    let language = nimt_core::Language::from_extension(&input);
+    let language = detect_language(&input)?;
     let ast = nimt_core::parser::parse(&source, language)
         .with_context(|| format!("parsing {}", input.display()))?;
 
@@ -171,9 +176,11 @@ fn execute_diff(input: DiffInput) -> Result<()> {
         }
         DiffInput::GitPair { old_rev, old_path, new_rev, new_path } => {
             let repo = git::discover_repo()?;
-            let old_source = git::resolve_file(&repo, &old_rev, std::path::Path::new(&old_path))?;
-            let new_source = git::resolve_file(&repo, &new_rev, std::path::Path::new(&new_path))?;
-            let lang = nimt_core::Language::from_extension(std::path::Path::new(&old_path));
+            let old_source = git::resolve_file(&repo, &old_rev, std::path::Path::new(&old_path))?
+                .ok_or_else(|| anyhow::anyhow!("'{old_path}' not found at '{old_rev}'"))?;
+            let new_source = git::resolve_file(&repo, &new_rev, std::path::Path::new(&new_path))?
+                .ok_or_else(|| anyhow::anyhow!("'{new_path}' not found at '{new_rev}'"))?;
+            let lang = detect_language(std::path::Path::new(&old_path))?;
             let old_ast = nimt_core::parser::parse(&old_source, lang)
                 .with_context(|| format!("parsing {old_rev}:{old_path}"))?;
             let new_ast = nimt_core::parser::parse(&new_source, lang)
@@ -208,7 +215,7 @@ fn execute_diff_range(old_rev: &str, new_rev: &str) -> Result<()> {
     let changed = git::changed_files(&repo, old_rev, new_rev)?;
 
     if changed.is_empty() {
-        println!("No TypeScript files changed between {old_rev} and {new_rev}");
+        println!("No supported source files changed between {old_rev} and {new_rev}");
         return Ok(());
     }
 
@@ -216,22 +223,20 @@ fn execute_diff_range(old_rev: &str, new_rev: &str) -> Result<()> {
     let mut files_with_changes = 0;
 
     for path in &changed {
-        let old_source = git::resolve_file(&repo, old_rev, path).unwrap_or_default();
-        let new_source = git::resolve_file(&repo, new_rev, path).unwrap_or_default();
-        let lang = nimt_core::Language::from_extension(path);
+        let old_source = git::resolve_file(&repo, old_rev, path)?;
+        let new_source = git::resolve_file(&repo, new_rev, path)?;
+        let lang = detect_language(path)?;
 
-        let old_ast = if old_source.is_empty() {
-            nimt_core::format::AstFile::new(lang.id(), [0u8; 32])
-        } else {
-            nimt_core::parser::parse(&old_source, lang)
-                .with_context(|| format!("parsing {old_rev}:{}", path.display()))?
+        let old_ast = match old_source.filter(|s| !s.is_empty()) {
+            None => nimt_core::format::AstFile::new(lang.id(), [0u8; 32]),
+            Some(src) => nimt_core::parser::parse(&src, lang)
+                .with_context(|| format!("parsing {old_rev}:{}", path.display()))?,
         };
 
-        let new_ast = if new_source.is_empty() {
-            nimt_core::format::AstFile::new(lang.id(), [0u8; 32])
-        } else {
-            nimt_core::parser::parse(&new_source, lang)
-                .with_context(|| format!("parsing {new_rev}:{}", path.display()))?
+        let new_ast = match new_source.filter(|s| !s.is_empty()) {
+            None => nimt_core::format::AstFile::new(lang.id(), [0u8; 32]),
+            Some(src) => nimt_core::parser::parse(&src, lang)
+                .with_context(|| format!("parsing {new_rev}:{}", path.display()))?,
         };
 
         let result = nimt_diff::diff(&old_ast, &new_ast);
@@ -293,7 +298,7 @@ fn load_ast(path: &std::path::Path) -> Result<nimt_core::format::AstFile> {
     let format = if path.extension().is_some_and(|e| e == "ast") {
         nimt_core::load::SourceFormat::AstBinary
     } else {
-        nimt_core::load::SourceFormat::Source(nimt_core::Language::from_extension(path))
+        nimt_core::load::SourceFormat::Source(detect_language(path)?)
     };
     let mut file =
         fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;

@@ -3757,8 +3757,10 @@ name = "nimt-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ignore",
  "insta",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.18",
  "tree-sitter",
  "tree-sitter-javascript",

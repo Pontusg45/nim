@@ -198,9 +198,7 @@ struct LineEdit {
     insert: String,
 }
 
-fn line_start(text: &str, off: usize) -> usize {
-    text[..off].rfind('\n').map_or(0, |i| i + 1)
-}
+use nimt_core::text::line_start;
 
 fn line_end(text: &str, off: usize) -> usize {
     text[off..].find('\n').map_or(text.len(), |i| off + i)

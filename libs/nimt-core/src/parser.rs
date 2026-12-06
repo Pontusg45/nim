@@ -4,13 +4,16 @@ use crate::format::{self, AstFile, Node, Token, FLAG_ANCHOR, FLAG_ERROR, FLAG_EX
 use crate::spec::LanguageSpec;
 use crate::Language;
 
-pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
-    let spec = language.spec();
+/// A tree-sitter parser configured for `lang`. `None` if the grammar cannot
+/// be loaded (an ABI mismatch, i.e. a build bug).
+pub fn new_parser(lang: Language) -> Option<Parser> {
     let mut parser = Parser::new();
-    let ts_lang = (spec.ts_language)();
-    parser
-        .set_language(&ts_lang)
-        .map_err(|e| crate::Error::Parse(e.to_string()))?;
+    parser.set_language(&(lang.spec().ts_language)()).ok()?;
+    Some(parser)
+}
+
+pub fn parse(source: &str, language: Language) -> crate::Result<AstFile> {
+    let mut parser = new_parser(language).ok_or_else(|| crate::Error::Parse("grammar failed to load".into()))?;
 
     let tree = parser
         .parse(source, None)
