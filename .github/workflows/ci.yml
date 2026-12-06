@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    # macOS: nimt-editor depends on gpui, which needs Metal.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # No fmt check yet: the codebase isn't rustfmt-formatted (long lines by design).
+      # Clippy reports warnings without failing until the backlog is cleared.
+      - run: cargo clippy --workspace --all-targets
+      - run: cargo test --workspace
+
+  ui:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: oven-sh/setup-bun@v2
+      - name: Build napi bindings
+        working-directory: libs/nimt-napi
+        run: bun install && bun run build:debug
+      - working-directory: ui
+        run: bun install
+      - working-directory: ui
+        run: bun run typecheck
+      - working-directory: ui
+        run: bun run test
