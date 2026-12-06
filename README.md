@@ -1,13 +1,13 @@
 # nimt
 
-An AST-based version control system that stores diffs of abstract syntax tree nodes instead of raw text lines. Currently supports TypeScript.
+An AST-based version control system that stores diffs of abstract syntax tree nodes instead of raw text lines. Supports TypeScript, TSX, JavaScript (including JSX) and Rust.
 
 Instead of "line 42 changed," nimt tells you "function `getUser` gained a parameter `includeEmail: boolean`."
 
 ## Prerequisites
 
 - [Rust](https://rustup.rs/) (stable)
-- [Bun](https://bun.sh/) (v1.0+)
+- [Bun](https://bun.sh/) (v1.0+), only for the web UI
 
 ## Quick Start
 
@@ -15,14 +15,14 @@ Instead of "line 42 changed," nimt tells you "function `getUser` gained a parame
 # Build the CLI
 cargo build
 
-# Parse a TypeScript file into .ast format
-cargo run -- parse fixtures/sample.ts -o sample.ast
+# Parse a source file into .ast format
+cargo run -p nimt-cli -- parse fixtures/sample.ts -o sample.ast
 
 # View the AST structure
-cargo run -- print sample.ast
+cargo run -p nimt-cli -- print sample.ast
 
-# Structural diff between two files (accepts .ts or .ast)
-cargo run -- diff fixtures/sample.ts fixtures/sample_modified.ts
+# Structural diff between two files (any supported language, or .ast)
+cargo run -p nimt-cli -- diff fixtures/sample.ts fixtures/sample_modified.ts
 ```
 
 ## Project Structure
@@ -30,21 +30,30 @@ cargo run -- diff fixtures/sample.ts fixtures/sample_modified.ts
 ```
 nimt/
 ├── libs/
-│   ├── nimt-core/      # .ast binary format, tree-sitter parser, Merkle hashing
-│   ├── nimt-diff/      # Structural diff engine
-│   ├── nimt-pretty/    # AST tree renderer
-│   └── nimt-cli/       # CLI (nimt parse|diff|print)
+│   ├── nimt-core/      # .ast binary format, tree-sitter parsing, Merkle hashing, languages
+│   ├── nimt-diff/      # Structural diff, statement anchors, three-way merge
+│   ├── nimt-store/     # .nimt/ repository: changes, bookmarks, history, blame, git import/export
+│   ├── nimt-code/      # Declaration-level agent tools (outline, symbol, refs, edits, refactors)
+│   ├── nimt-cli/       # `nimt` binary: parse, diff, print, search, vcs, mcp, code, completions, man
+│   ├── nimt-editor/    # gpui desktop editor (not in default-members; build with -p nimt-editor)
+│   ├── nimt-napi/      # Node bindings (parse, diff) used by the web UI server
+│   └── nimt-bench/     # Benchmarks
 ├── ui/
-│   ├── server/         # Elysia REST API + Effect services
+│   ├── server/         # Elysia REST API, calls @nimt/napi in-process
 │   └── src/            # React + TanStack Router/Query frontend
-└── fixtures/           # Sample TypeScript files
+├── fixtures/           # Sample source files
+└── docs/               # Guides, reference, internals
 ```
+
+Supported languages, detected by extension: TypeScript (`.ts`, `.mts`, `.cts`), TSX (`.tsx`),
+JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`) and Rust (`.rs`). Other extensions are rejected with an
+"unsupported file type" error.
 
 ## CLI
 
 ### `nimt parse <file> [-o output]`
 
-Parse a TypeScript file into the `.ast` binary format. Defaults to writing `<file>.ast` next to the source.
+Parse a source file into the `.ast` binary format. Defaults to writing `<file>.ast` next to the source.
 
 ```bash
 nimt parse src/index.ts
@@ -53,7 +62,7 @@ nimt parse src/app.tsx -o app.ast
 
 ### `nimt print <file>`
 
-Display the AST structure of a `.ts` or `.ast` file as a tree.
+Display the AST structure of a source or `.ast` file as a tree.
 
 ```bash
 nimt print src/index.ts
@@ -76,10 +85,12 @@ program
 
 ### `nimt diff <old> <new>`
 
-Structural diff between two files. Shows semantic changes instead of line-level noise.
+Structural diff between two files, `ref:path` pairs, or every supported file changed between two git revisions (`nimt diff a..b`). Shows semantic changes instead of line-level noise.
 
 ```bash
 nimt diff old.ts new.ts
+nimt diff main:src/a.rs HEAD:src/a.rs
+nimt diff main..HEAD
 ```
 
 ```
@@ -181,7 +192,7 @@ the repo's `.mcp.json` runs this checkout's build via `scripts/nimt-mcp`. See [d
 
 ## Web UI
 
-A React frontend for visualizing AST trees and structural diffs, backed by an Elysia REST API.
+A React frontend for visualizing AST trees and structural diffs, backed by an Elysia REST API that calls `@nimt/napi` in-process (build the addon first; see [the web UI guide](docs/guides/web-ui.md)).
 
 ### Setup
 
@@ -206,8 +217,8 @@ Open http://localhost:5173. The Vite dev server proxies `/api` requests to the E
 
 The UI has two pages:
 
-- **Parse** -- paste TypeScript, view the AST as a collapsible tree
-- **Diff** -- paste old and new TypeScript side-by-side, view structural changes
+- **Parse** -- paste source, view the AST as a collapsible tree
+- **Diff** -- paste old and new source side-by-side, view structural changes
 
 ### Production Build
 
@@ -237,17 +248,18 @@ Compares two AST files by walking the Merkle tree. Matching subtree hashes are s
 
 | Layer | Technology |
 |-------|-----------|
-| Parsing | tree-sitter + tree-sitter-typescript |
+| Parsing | tree-sitter (TypeScript, TSX, JavaScript, Rust grammars) |
 | Binary format | Custom (.ast), SHA-256 + xxh3 hashing |
 | CLI | Rust, clap (builder) |
-| API | Elysia, Effect |
+| Editor | gpui |
+| API | Elysia, `@nimt/napi` (napi-rs) |
 | Frontend | React, TanStack Router, TanStack Query |
 | Runtime | Bun |
 
 ## Development
 
 ```bash
-# Build all Rust crates
+# Build the default Rust crates (excludes nimt-editor)
 cargo build
 
 # Run tests
@@ -260,9 +272,9 @@ cd ui && bunx tsc --noEmit
 ## Design Decisions
 
 - **Standalone with future jj integration in mind** -- core libraries are independent crates
-- **TypeScript first** -- full AST including type annotations
-- **Comments/whitespace skipped** for phase 1
-- **File-based storage** -- no content-addressed object store yet
+- **Language-agnostic core** -- tree-sitter node kinds, one grammar per language
+- **Lossless trees** -- the `.ast` format keeps tokens and trivia (v2+), so text round-trips
+- **Content-addressed store** -- `nimt-store` keeps changes in pack files under `.nimt/`
 - **thiserror in libraries, anyhow in CLI** for error handling
 - **TOML for config, postcard for binary caches** via serde
 
@@ -341,7 +353,7 @@ kind *name*; versions 1 and 2 still load.
 - **Graph Index Layer** -- derived cross-reference edges (calls, references, inherits)
 - **jj (Jujutsu) integration** -- AST-aware split, squash, rebase, revset predicates
 - **Content-addressed store** -- commit graph with .ast snapshots + .asd deltas
-- **Multi-language support** -- tree-sitter parsers for 200+ languages
+- **More languages** -- add a tree-sitter grammar per language
 - **Native editor + AST-native VCS (draft)** -- gpui editor and a `.nimt/` store that diffs, merges and blames syntax nodes, falling back to text where code doesn't parse. See [the design draft](docs/superpowers/specs/2026-11-16-editor-and-ast-vcs-design.md)
 
 ## Prior Art

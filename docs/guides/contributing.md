@@ -10,7 +10,7 @@
 ### Build
 
 ```bash
-# Build all Rust crates
+# Build the default Rust crates (nimt-editor is excluded; use -p nimt-editor)
 cargo build
 
 # Install UI dependencies
@@ -46,32 +46,22 @@ cd ui && bun run dev:web
 nim/
 ├── Cargo.toml                # Rust workspace root
 ├── libs/
-│   ├── nimt-core/            # .ast format, parser, hashing
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── format.rs     # Binary format types + serialization
-│   │       ├── parser.rs     # tree-sitter integration
-│   │       └── error.rs
-│   ├── nimt-diff/            # Structural diff engine
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── diff.rs       # Diff algorithm
-│   │       └── error.rs
-│   ├── nimt-pretty/          # Renderer
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── render.rs     # Tree-text renderer
-│   │       ├── config.rs     # RenderConfig (serde)
-│   │       └── error.rs
-│   └── nimt-cli/             # CLI binary
-│       └── src/
-│           └── main.rs
+│   ├── nimt-core/            # .ast format, tree-sitter parsing, hashing, languages
+│   ├── nimt-diff/            # Structural diff, anchors, three-way merge
+│   ├── nimt-store/           # .nimt/ repo: changes, history, blame, git import/export
+│   ├── nimt-code/            # Declaration-level agent tools
+│   ├── nimt-cli/             # `nimt` binary (main.rs, vcs.rs, mcp.rs, git.rs, import.rs, export.rs)
+│   ├── nimt-editor/          # gpui desktop editor (not in default-members)
+│   ├── nimt-napi/            # Node bindings for the web UI
+│   └── nimt-bench/           # Benchmarks
 ├── ui/                       # Web frontend + API
-│   ├── server/               # Elysia + Effect
+│   ├── server/               # Elysia app calling @nimt/napi
 │   └── src/                  # React + TanStack
-├── fixtures/                 # Test TypeScript files
+├── fixtures/                 # Sample source files
 └── docs/                     # Documentation
 ```
+
+See [Architecture](../internals/architecture.md) for what each crate contains.
 
 ## Conventions
 
@@ -87,7 +77,7 @@ nim/
 - **Runtime**: Bun
 - **Bundler**: Vite
 - **Framework**: React 19 with TanStack Router and TanStack Query
-- **Server**: Elysia with Effect for service composition
+- **Server**: Elysia, calling `@nimt/napi` in-process
 - **Strict mode**: `tsconfig.json` has `"strict": true`
 
 ### General
@@ -98,30 +88,18 @@ nim/
 
 ## Adding a New Language
 
-To add support for a new language (e.g., Python):
+Supported today: TypeScript, TSX, JavaScript and Rust. To add another (e.g. Python):
 
-1. Add the tree-sitter grammar crate to `libs/nimt-core/Cargo.toml` (e.g., `tree-sitter-python`).
-2. Add a new `LANG_*` constant in `format.rs`.
-3. Add a match arm in `parser.rs` to create the parser with the new language.
-4. Add a match arm in `nimt-cli/src/main.rs` `detect_language()` for the file extension.
-5. Add fixture files in `fixtures/`.
+1. Add the tree-sitter grammar crate to `libs/nimt-core/Cargo.toml`.
+2. Add a `Language` variant, its extensions and its name parsing in `libs/nimt-core/src/language.rs`.
+3. Wire the grammar into `parser.rs` and add its per-language spec (`spec.rs`) if the language has declarations.
+4. Add fixture files in `fixtures/` and tests under `libs/nimt-core/tests/`.
 
-The `.ast` format, diff engine, and renderer are language-agnostic -- they operate on tree-sitter node kinds regardless of the source language.
+CLI language detection goes through `Language::detect`, so the CLI needs no change; unknown extensions already fail with "unsupported file type".
 
 ## Adding a New CLI Command
 
-1. Add a new subcommand in `libs/nimt-cli/src/main.rs` using `clap::Command`.
-2. Add a handler function (`cmd_*`).
+1. Add a subcommand in `cli()` in `libs/nimt-cli/src/main.rs` using `clap::Command`.
+2. Add a handler (`cmd_*`, or a module like `vcs.rs`/`mcp.rs` for larger groups).
 3. Wire it in the `match matches.subcommand()` block.
-
-## Phase 1 Scope
-
-Current phase focuses on:
-
-- TypeScript only (`.ts` and `.tsx`)
-- Parse, diff, and print operations
-- File-based storage (no content-addressed store)
-- Comments and whitespace skipped
-- Basic child matching by `(kind, identity)`
-
-See [Architecture](../internals/architecture.md) for the full vision and future phases.
+4. Document it in the [CLI reference](../reference/cli-reference.md).

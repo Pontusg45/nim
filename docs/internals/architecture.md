@@ -2,176 +2,122 @@
 
 ## Overview
 
-nimt is a monorepo with two layers: a Rust backend that handles parsing, diffing, and binary storage, and a TypeScript frontend that provides a web interface.
+nimt is a Rust workspace of layered library crates with several frontends, plus a TypeScript web UI. Dependencies flow downward:
 
 ```
-                    +-----------+
-                    |  Web UI   |  React + TanStack
-                    +-----+-----+
-                          |
-                    +-----+-----+
-                    | REST API  |  Elysia + Effect
-                    +-----+-----+
-                          |
-                    +-----+-----+
-                    |  nimt CLI |  clap
-                    +-----+-----+
-                          |
-          +---------------+---------------+
-          |               |               |
-    +-----+-----+  +-----+-----+  +------+-----+
-    | nimt-core |  | nimt-diff |  | nimt-pretty|
-    +-----+-----+  +-----------+  +------------+
-          |
-    +-----+-----+
-    | tree-sitter|
-    +-----------+
+ nimt-cli      nimt-editor      nimt-napi -> ui/ (React + Elysia)
+     \             |             /
+      +------- nimt-code --------+     agent tools, MCP via `nimt mcp`
+                   |
+              nimt-store                repo, history, blame
+                   |
+              nimt-diff                 structural diff, anchors, merge
+                   |
+              nimt-core                 parse, .ast format, hashing
+                   |
+              tree-sitter
 ```
 
-## Crate Structure
+This is the conceptual flow. Not every frontend depends on every layer: `nimt-napi` uses only core and diff, and `nimt-cli` links all of them.
+
+## Crates
 
 ### `libs/nimt-core`
 
-The foundation crate. Contains:
+Parsing and the `.ast` format.
 
-- **Binary format** (`format.rs`) -- the `.ast` file specification: header, node table, kind table, string table. Handles serialization and deserialization.
-- **Parser** (`parser.rs`) -- tree-sitter integration. Walks the TypeScript CST and produces an `AstFile` with deduplicated strings, interned kind IDs, and bottom-up Merkle hashes.
-- **Error types** (`error.rs`) -- `Parse`, `InvalidFormat`, `UnsupportedLanguage`, `Io`.
-
-Key types: `AstFile`, `Node`, `StringTable`, `KindTable`.
+- `language.rs` -- `Language` (TypeScript, TSX, JavaScript, Rust) and extension detection: `.ts/.mts/.cts`, `.tsx`, `.js/.jsx/.mjs/.cjs`, `.rs`.
+- `parser.rs` -- tree-sitter integration; builds an `AstFile` with deduplicated strings, interned kinds and bottom-up Merkle hashes (xxh3).
+- `format.rs` -- binary `.ast` serialization (see [AST format](ast-format.md)).
+- `anchor.rs`, `incremental.rs`, `load.rs`, `render.rs`, `search.rs`, `source.rs`, `spec.rs`, `walk.rs`, `error.rs` -- anchors, incremental reparse, file loading, tree rendering, node search, source helpers, per-language specs, directory walking and typed errors.
 
 ### `libs/nimt-diff`
 
-Structural diff engine. Depends on `nimt-core`.
+Structural diff and merge. Depends on core. See [diff engine](diff-engine.md).
 
-- **Diff algorithm** (`diff.rs`) -- Merkle-walk comparison of two `AstFile` instances. Matches children by `(kind, identity)` pairs. Reports inserts, deletes, and updates.
+- `diff.rs` -- Merkle-walk comparison of two `AstFile`s; children matched by `(kind, identity)`; reports inserts, deletes and updates.
+- `anchor.rs` -- stable statement/declaration anchors that survive renames, reformatting and moves.
+- `merge.rs` -- three-way merge per anchor and token, with conflicts.
 
-Key types: `DiffResult`, `Edit`, `NodeRef`.
+### `libs/nimt-store`
 
-### `libs/nimt-pretty`
+The `.nimt/` repository. Depends on core and diff.
 
-AST rendering. Depends on `nimt-core`.
+- `repo.rs`, `store.rs`, `object.rs` -- changes, bookmarks, working copy and pack-file object storage.
+- `identity.rs`, `edits.rs`, `intent.rs` -- stable ids and the structural edits stored per change.
+- `history.rs` -- history and blame from stored edits, without re-diffing.
+- `merge.rs`, `fmt.rs`, `cst.rs`, `hash.rs`, `stats.rs`, `error.rs` -- merge application, format-only detection, lossless trees, hashing, store stats.
 
-- **Renderer** (`render.rs`) -- walks the AST depth-first and produces an indented tree-text representation.
-- **Config** (`config.rs`) -- `RenderConfig` with indent style and line length (serde-serializable, TOML-ready).
+### `libs/nimt-code`
+
+Declaration-level tools for coding agents. Depends on core, diff and store.
+
+- Read: outline, symbol, find, context, refs, history, blame, changes.
+- Edit: replace/delete/insert symbol, edit in symbol, atomic apply-edits, rename, move symbol (with import rewriting), extract function.
+- The same tool set is served over MCP by `nimt mcp` and run from the shell by `nimt code`. See [agent tools](../agents/nimt-tools.md).
 
 ### `libs/nimt-cli`
 
-User-facing CLI binary. Depends on all three library crates.
+The `nimt` binary (clap, `anyhow`). Subcommands: `parse`, `diff`, `print`, `search`, `vcs`, `mcp`, `code`, `completions`, `man`. See the [CLI reference](../reference/cli-reference.md). `import.rs`/`export.rs`/`git.rs` bridge to git.
 
-- Subcommands: `parse`, `diff`, `print`.
-- Uses `anyhow` for error handling (library crates use `thiserror`).
-- Auto-detects language from file extension.
-- Transparently handles both `.ts` and `.ast` inputs.
+### `libs/nimt-editor`
+
+A gpui desktop editor with structural editing, outline, history, blame and conflict panels. It is a workspace member but not in `default-members`; build it with `-p nimt-editor`.
+
+### `libs/nimt-napi`
+
+napi-rs Node bindings exposing `parse` and `diff`, used by the web UI server.
+
+### `libs/nimt-bench`
+
+Benchmarks and synthetic source generators.
 
 ### `ui/`
 
-Web frontend and API server. A single Bun project.
+A single Bun project.
 
-- **`server/`** -- Elysia REST API with Effect-based service layer. Calls the `nimt` binary via temp files.
-- **`src/`** -- React SPA with TanStack Router (two routes) and TanStack Query (API mutations).
+- `server/` -- Elysia REST API (`/api/parse`, `/api/diff`) that calls `@nimt/napi` in-process. No subprocess and no temp files.
+- `src/` -- React SPA with TanStack Router and TanStack Query.
 
 ## Data Flow
 
 ### Parse
 
 ```
-TypeScript source (text)
-    |
-    v
-tree-sitter parser (CST)
-    |
-    v
-Node builder (walks named children, extracts identities)
-    |
-    v
-Merkle hash computation (bottom-up, xxh3)
-    |
-    v
-AstFile (in-memory)
-    |
-    v
-Binary serialization (.ast file)
+source text -> tree-sitter CST -> node builder (kinds, identities)
+            -> Merkle hashes (xxh3, bottom-up) -> AstFile -> .ast bytes
 ```
 
 ### Diff
 
 ```
-old.ast + new.ast
-    |
-    v
-Compare root hashes
-    |
-    +-- equal? -> skip (no changes)
-    |
-    +-- differ? -> collect children of both
-                    |
-                    v
-                  Match by (kind, identity)
-                    |
-                    +-- matched pairs -> recurse
-                    +-- unmatched old  -> Delete edit
-                    +-- unmatched new  -> Insert edit
+old + new AstFile
+   |
+   equal root hash? -> no changes
+   |
+   differ -> match children by (kind, identity)
+             matched   -> recurse
+             unmatched -> delete (old) / insert (new)
+```
+
+### Version control
+
+```
+working copy -> parse -> anchors -> edits vs HEAD -> change in pack file (.nimt/)
+blame / history read the stored edits; merge is three-way per anchor and token
 ```
 
 ### Web UI
 
 ```
-Browser (React)
-    |
-    | POST /api/parse  { source, language }
-    | POST /api/diff   { old, new, language }
-    v
-Vite dev proxy (:5173 -> :3000)
-    |
-    v
-Elysia API server (:3000)
-    |
-    v
-Effect service layer
-    |  - creates temp dir
-    |  - writes source to temp files
-    |  - spawns `nimt` binary
-    |  - captures stdout
-    |  - cleans up temp dir
-    v
-nimt CLI (Rust binary)
-    |
-    v
-JSON response -> React renders tree / diff
+React -> POST /api/parse | /api/diff -> Elysia (:3000) -> @nimt/napi -> JSON
 ```
+
+The Vite dev server (:5173) proxies `/api` to Elysia.
 
 ## Design Principles
 
-- **Library-first**: core logic lives in library crates with typed errors. The CLI and API are thin wrappers.
-- **Standalone with jj in mind**: no VCS coupling yet, but crate boundaries are designed so a jj extension can consume `nimt-core` and `nimt-diff` directly.
-- **File-based**: no content-addressed store in phase 1. The `.ast` format is self-contained.
-- **Merkle optimization**: the diff engine skips entire subtrees when hashes match, making small-change diffs very fast.
-
-## Dependency Graph
-
-```
-nimt-cli
-  ├── nimt-core
-  ├── nimt-diff ──> nimt-core
-  ├── nimt-pretty ──> nimt-core
-  ├── anyhow
-  └── clap
-
-nimt-core
-  ├── tree-sitter
-  ├── tree-sitter-typescript
-  ├── sha2
-  ├── xxhash-rust
-  └── thiserror
-
-nimt-diff
-  ├── nimt-core
-  └── thiserror
-
-nimt-pretty
-  ├── nimt-core
-  ├── thiserror
-  ├── serde
-  └── toml
-```
+- **Library-first**: logic lives in library crates with typed errors (`thiserror`); the CLI, editor and API are thin frontends.
+- **Merkle optimization**: the diff skips subtrees whose hashes match.
+- **Stable identity**: anchors let blame, history and merge follow code across renames, reformatting and moves.
+- **Self-contained `.ast`**: usable without a repository.
