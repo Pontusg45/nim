@@ -40,6 +40,10 @@ export interface DiffResult {
   summary: DiffSummary
 }
 
+export const LANGUAGES = ["ts", "tsx", "js", "jsx", "rs"] as const
+
+export type Language = (typeof LANGUAGES)[number]
+
 export const ErrorCodes = {
   PARSE_ERROR: "PARSE_ERROR",
   INVALID_FORMAT: "INVALID_FORMAT",

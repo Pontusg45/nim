@@ -1,5 +1,5 @@
 import { useMutation } from "@tanstack/react-query"
-import type { AstResult, DiffResult, ApiError } from "../types/nimt"
+import type { AstResult, DiffResult, ApiError, Language } from "../types/nimt"
 
 export class NimtApiError extends Error {
   code: string
@@ -29,7 +29,7 @@ async function apiPost<T>(path: string, body: unknown): Promise<T> {
 
 export function useParse() {
   return useMutation({
-    mutationFn: (params: { source: string; language: "ts" | "tsx" }) =>
+    mutationFn: (params: { source: string; language: Language }) =>
       apiPost<AstResult>("/api/parse", params),
   })
 }
@@ -39,7 +39,7 @@ export function useDiff() {
     mutationFn: (params: {
       old: string
       new: string
-      language: "ts" | "tsx"
+      language: Language
     }) => apiPost<DiffResult>("/api/diff", params),
   })
 }

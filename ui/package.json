@@ -8,6 +8,7 @@
     "dev:api": "bun run --watch server/index.ts",
     "build": "vite build",
     "test": "vitest run",
+    "typecheck": "tsc --noEmit",
     "test:watch": "vitest",
     "test:e2e": "playwright test"
   },

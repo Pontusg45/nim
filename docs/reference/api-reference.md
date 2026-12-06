@@ -18,7 +18,7 @@ Parse TypeScript source and return the AST tree representation.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `source` | `string` | Yes | TypeScript source code |
-| `language` | `"ts"` \| `"tsx"` | Yes | Source language |
+| `language` | `"ts"` \| `"tsx"` \| `"js"` \| `"jsx"` \| `"rs"` | Yes | Source language |
 
 ### Response (200)
 
@@ -36,8 +36,9 @@ Parse TypeScript source and return the AST tree representation.
 
 | Status | Cause |
 |--------|-------|
-| 422 | Invalid request body (missing fields, wrong types) |
-| 500 | Parse failure or CLI error |
+| 400 | Invalid request body (missing fields, wrong types, oversized source, unsupported language) — `VALIDATION_ERROR` |
+| 404 | Unknown route |
+| 500 | Internal error |
 
 ---
 
@@ -59,7 +60,7 @@ Structural diff between two TypeScript sources.
 |-------|------|----------|-------------|
 | `old` | `string` | Yes | Old TypeScript source |
 | `new` | `string` | Yes | New TypeScript source |
-| `language` | `"ts"` \| `"tsx"` | Yes | Source language |
+| `language` | `"ts"` \| `"tsx"` \| `"js"` \| `"jsx"` \| `"rs"` | Yes | Source language |
 
 ### Response (200)
 
@@ -77,8 +78,8 @@ Structural diff between two TypeScript sources.
 
 | Status | Cause |
 |--------|-------|
-| 422 | Invalid request body |
-| 500 | Parse or diff failure |
+| 400 | Invalid request body (see above) — `VALIDATION_ERROR` |
+| 500 | Internal error |
 
 ---
 
@@ -105,4 +106,4 @@ The service resolves the `nimt` binary path in this order:
 
 ### Request Validation
 
-Elysia validates request bodies using TypeBox schemas. Invalid requests are rejected with 422 before reaching the handler.
+Elysia validates request bodies using TypeBox schemas. Invalid requests are rejected with 400 (`VALIDATION_ERROR`) before reaching the handler.
