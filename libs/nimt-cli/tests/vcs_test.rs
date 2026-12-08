@@ -26,9 +26,11 @@ fn init_commit_log_cat() {
     fs::write(d.path().join("a.ts"), src).unwrap();
     let out = stdout_of(nimt(d.path()).args(["vcs", "commit", "-m", "first"]));
     assert!(predicate::str::is_match(r"^\[[0-9a-f]{12}\] first\n$").unwrap().eval(&out), "{out:?}");
-    let log = stdout_of(nimt(d.path()).args(["vcs", "log"]));
+    let log = stdout_of(nimt(d.path()).args(["vcs", "log", "--oneline"]));
     assert_eq!(log.lines().count(), 1);
     assert!(log.trim_end().ends_with("unknown first"), "{log:?}");
+    let log = stdout_of(nimt(d.path()).args(["vcs", "log"]));
+    assert_eq!(log.lines().nth(1), Some("    1 file · A a.ts"), "{log:?}");
     let cat = nimt(d.path()).args(["vcs", "cat", "a.ts"]).assert().success().get_output().stdout.clone();
     assert_eq!(cat, src);
 }
@@ -596,10 +598,10 @@ fn log_limit_all_and_dates() {
     run(&["vcs", "checkout", "side"]);
     fs::write(p.join("b.ts"), "let y = 1;\n").unwrap();
     run(&["vcs", "commit", "-m", "side"]);
-    let log = run(&["vcs", "log", "-n", "1"]);
+    let log = run(&["vcs", "log", "--oneline", "-n", "1"]);
     assert_eq!(log.lines().count(), 1);
     assert!(predicate::str::is_match(r"^[0-9a-f]{12} \d{4}-\d{2}-\d{2} \[side\] unknown side\n$").unwrap().eval(&log), "{log:?}");
-    let all = run(&["vcs", "log", "--all"]);
+    let all = run(&["vcs", "log", "--oneline", "--all"]);
     assert_eq!(all.lines().count(), 4, "{all}");
     run(&["vcs", "bookmark", "main", "-d"]);
     let stats = run(&["vcs", "stats"]);
@@ -621,6 +623,9 @@ fn show_a_change() {
     let out = run(&["vcs", "show", "HEAD"]);
     assert!(out.contains("parents ") && out.contains("    second") && out.contains("    body"), "{out}");
     assert!(out.contains("M a.ts") && out.contains("return_statement"), "{out}");
+    assert!(out.contains("summary 1 file · ~fn f\n"), "{out}");
+    let log = run(&["vcs", "log", "-n", "1"]);
+    assert_eq!(log.lines().nth(1), Some("    1 file · ~fn f"), "{log}");
     let stat = run(&["vcs", "show", "--stat"]);
     assert!(stat.contains("M a.ts (1 edit(s))"), "{stat}");
 }
@@ -645,7 +650,7 @@ fn path_filters_for_diff_status_log() {
     let diff = run(&["vcs", "diff", "--", "api"]);
     assert!(diff.contains("M api/a.ts") && !diff.contains("web/"), "{diff}");
     run(&["vcs", "commit", "-m", "both"]);
-    let log = run(&["vcs", "log", "--", "web"]);
+    let log = run(&["vcs", "log", "--oneline", "--", "web"]);
     let msgs: Vec<&str> = log.lines().map(|l| l.rsplit(' ').next().unwrap()).collect();
     assert_eq!(msgs, ["both", "base"], "{log}");
 }

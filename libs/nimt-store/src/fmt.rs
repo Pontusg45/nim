@@ -87,3 +87,36 @@ pub fn status_char(s: FileStatus) -> char {
     }
 }
 
+/// One line describing a change: file count, then its changed declarations
+/// (`+` added, `-` deleted, `~` modified, `>` moved, `old→new` renamed), then
+/// files without declaration-level changes. At most `max` items are listed.
+///
+/// `3 files · +fn getUser, ~fn parse, -const OLD, M README.md`
+pub fn summary_line(s: &crate::ChangeSummary, max: usize) -> String {
+    use crate::DeclChange;
+    let n = s.files.len();
+    let mut line = format!("{n} file{}", if n == 1 { "" } else { "s" });
+    let mut items: Vec<String> = s
+        .decls()
+        .map(|d| match &d.change {
+            DeclChange::Added => format!("+{} {}", d.kind, d.name),
+            DeclChange::Deleted => format!("-{} {}", d.kind, d.name),
+            DeclChange::Modified => format!("~{} {}", d.kind, d.name),
+            DeclChange::Format => format!("~{} {} (format)", d.kind, d.name),
+            DeclChange::Moved => format!(">{} {}", d.kind, d.name),
+            DeclChange::Renamed { old } => format!("{} {old}→{}", d.kind, d.name),
+        })
+        .collect();
+    items.extend(s.files.iter().filter(|f| f.decls.is_empty()).map(|f| format!("{} {}", status_char(f.status), f.path)));
+    if items.is_empty() {
+        return line;
+    }
+    let extra = items.len().saturating_sub(max);
+    items.truncate(max);
+    line.push_str(" · ");
+    line.push_str(&items.join(", "));
+    if extra > 0 {
+        line.push_str(&format!(" (+{extra} more)"));
+    }
+    line
+}

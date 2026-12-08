@@ -4,9 +4,13 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
 use nimt_diff::anchor::NodeId;
-use nimt_store::fmt::{status_char, label_of, write_edit, write_file_diff};
+use nimt_store::fmt::{status_char, label_of, summary_line, write_edit, write_file_diff};
 use nimt_store::{ Hash, HistoryOptions, MergeOutcome, Repo};
 use std::collections::HashMap;
+
+/// Declarations/files listed in a change summary by `log` and `show`.
+const LOG_SUMMARY_ITEMS: usize = 5;
+const SHOW_SUMMARY_ITEMS: usize = 20;
 
 pub fn command() -> Command {
     Command::new("vcs")
@@ -47,6 +51,12 @@ pub fn command() -> Command {
                         .long("all")
                         .action(clap::ArgAction::SetTrue)
                         .help("Every change reachable from HEAD and the bookmarks, all parents"),
+                )
+                .arg(
+                    Arg::new("oneline")
+                        .long("oneline")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("One line per change, without the summary of changed declarations"),
                 )
                 .arg(paths_arg()),
         )
@@ -216,6 +226,9 @@ pub fn run(m: &ArgMatches) -> Result<()> {
                     deco.push_str(&format!(" (merge {})", others.join(" ")));
                 }
                 println!("{}{deco} {} {}", h.short(), c.author, first_line(&c.message));
+                if !sub.get_flag("oneline") {
+                    println!("    {}", summary_line(&repo.summary(&h)?, LOG_SUMMARY_ITEMS));
+                }
             }
         }
         Some(("stats", _)) => {
@@ -302,6 +315,7 @@ pub fn run(m: &ArgMatches) -> Result<()> {
             }
             writeln!(out, "author  {}", c.author)?;
             writeln!(out, "date    {}", date(c.timestamp))?;
+            writeln!(out, "summary {}", summary_line(&repo.summary(&rev)?, SHOW_SUMMARY_ITEMS))?;
             writeln!(out)?;
             for l in c.message.lines() {
                 writeln!(out, "    {l}")?;

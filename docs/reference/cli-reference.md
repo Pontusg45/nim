@@ -167,9 +167,9 @@ AST-native version control. The store lives in `.nimt/`; every declaration and s
 |---------|-------------|
 | `vcs init` | Create an empty repository in the current directory |
 | `vcs commit -m <MSG> [--author <NAME>]` | Record the working copy as a change. Author defaults to `$NIMT_AUTHOR`, then `vcs config user.name`, then git's `user.name` |
-| `vcs show [REV] [--stat]` | One change with its structural edits against the first parent (`--stat`: only changed files) |
+| `vcs show [REV] [--stat]` | One change with a `summary` line of changed declarations and its structural edits against the first parent (`--stat`: only changed files) |
 | `vcs config <KEY> [VALUE] [--unset]` | Get, set or remove a setting such as `user.name` |
-| `vcs log [-n N] [--all]` | Changes, newest first; `--all` includes every change reachable from HEAD and bookmarks |
+| `vcs log [-n N] [--all] [--oneline]` | Changes, newest first, each with a summary of changed declarations (`+` added, `-` deleted, `~` modified, `>` moved, `old→new` renamed; `--oneline` omits it); `--all` includes every change reachable from HEAD and bookmarks |
 | `vcs status [PATHS...]` | Changed files and unresolved conflicts |
 | `vcs diff [FROM] [TO]` | Structural changes (default: HEAD vs working copy) |
 | `vcs cat <PATH> [--rev REV]` | Print a file as of a revision |

@@ -186,7 +186,7 @@ pub struct HistoryEntry {
 }
 
 /// Parse `bytes` as a lossless CST file.
-fn parse_cst(path: &str, bytes: &[u8]) -> Result<(AstFile, AnchorTree)> {
+pub(crate) fn parse_cst(path: &str, bytes: &[u8]) -> Result<(AstFile, AnchorTree)> {
     let not_cst = || Error::NotStructural(path.to_string());
     let lang = Language::detect(Path::new(path)).ok_or_else(not_cst)?;
     let text = std::str::from_utf8(bytes).map_err(|_| not_cst())?;
@@ -225,7 +225,7 @@ pub fn working_anchors_from(
 }
 
 impl FileAnchors {
-    fn new(ast: &AstFile, tree: AnchorTree, ids: Vec<NodeId>) -> FileAnchors {
+    pub(crate) fn new(ast: &AstFile, tree: AnchorTree, ids: Vec<NodeId>) -> FileAnchors {
         let spec = nimt_core::spec::by_id(ast.language);
         let anchors = tree
             .anchors

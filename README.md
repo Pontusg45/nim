@@ -114,6 +114,13 @@ nimt vcs diff                 # HEAD vs working copy
 nimt vcs diff HEAD~1 HEAD
 ```
 
+`nimt vcs log` lists each change with the declarations it touched:
+
+```
+a9434e58f9d9 2026-12-08 ann rework user api
+    2 files · ~fn getUser, +fn format, fn area→surface, -method put, M README.md
+```
+
 ```
 M a.ts
   R function_declaration greet → hello #c6920813

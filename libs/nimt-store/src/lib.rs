@@ -11,6 +11,7 @@ pub mod object;
 pub mod repo;
 pub mod stats;
 pub mod store;
+pub mod summary;
 
 pub use cst::{render_file, render_markers, render_view, store_cst, store_cst_anchors};
 pub use error::{Error, Result};
@@ -22,3 +23,4 @@ pub use object::*;
 pub use repo::{init_jobs_from_env, path_matches, AnchorLabel, FileDiff, FileInput, FileStatus, InputFile, Repo};
 pub use stats::{Bucket, RepoStats};
 pub use store::{Store, StoreStats};
+pub use summary::{ChangeSummary, DeclChange, DeclSummary, FileSummary};
